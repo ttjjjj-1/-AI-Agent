@@ -62,3 +62,66 @@ flowchart TD
     style LLM fill:#f5e1ff
     style Cross fill:#f0f0f0
 ```
+
+## 快速开始（Day 1：项目基础设施）
+
+### 环境要求
+
+- Python 3.12+（conda 环境：`agentops`）
+- Git
+
+> 当前阶段仅包含 FastAPI 基础项目、`/health` API、Pydantic Settings 和 pytest 测试。
+> Agent / RAG / 数据库等组件将在后续 Phase 逐步引入。
+
+### 安装
+
+```bash
+conda activate agentops
+pip install -r requirements.txt
+```
+
+### 配置
+
+```bash
+copy .env.example .env   # Windows；按需修改配置项
+```
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `APP_NAME` | `SmartOps-Agent` | 应用名称 |
+| `VERSION` | `0.1.0` | 版本号 |
+| `DEBUG` | `false` | 调试模式 |
+| `HOST` | `0.0.0.0` | 监听地址 |
+| `PORT` | `8000` | 监听端口 |
+
+### 运行
+
+```bash
+uvicorn app.main:app --reload
+```
+
+### API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/health` | 健康检查，返回 `{"status": "ok", "app_name": ..., "version": ...}` |
+| GET | `/docs` | Swagger UI（FastAPI 内置） |
+
+### 测试
+
+```bash
+python -m pytest tests -v
+```
+
+### 项目结构
+
+```
+app/
+├── main.py          # FastAPI 应用工厂
+├── api/
+│   └── health.py    # /health 路由
+└── core/
+    └── config.py    # Pydantic Settings（读取 .env）
+tests/
+└── test_health.py   # health API 测试
+```
