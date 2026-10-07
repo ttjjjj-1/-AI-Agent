@@ -24,3 +24,7 @@ Thumbs.db
 # Data
 data/*
 !data/.gitkeep
+
+# Alembic
+alembic/versions/__pycache__/
+alembic/versions/*.pyc

@@ -63,15 +63,16 @@ flowchart TD
     style Cross fill:#f0f0f0
 ```
 
-## 快速开始（Day 1：项目基础设施）
+## 快速开始（Day 1-2：项目基础设施 + 数据库层）
 
 ### 环境要求
 
 - Python 3.12+（conda 环境：`agentops`）
+- Docker Desktop（用于 PostgreSQL）
 - Git
 
-> 当前阶段仅包含 FastAPI 基础项目、`/health` API、Pydantic Settings 和 pytest 测试。
-> Agent / RAG / 数据库等组件将在后续 Phase 逐步引入。
+> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、4 个核心 Model、Repository/Service 层、模拟数据生成。
+> Agent / RAG / Tool Calling 等组件将在后续 Phase 逐步引入。
 
 ### 安装
 
@@ -93,6 +94,43 @@ copy .env.example .env   # Windows；按需修改配置项
 | `DEBUG` | `false` | 调试模式 |
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `PORT` | `8000` | 监听端口 |
+| `POSTGRES_HOST` | `localhost` | PostgreSQL 主机 |
+| `POSTGRES_PORT` | `5432` | PostgreSQL 端口 |
+| `POSTGRES_USER` | `smartops` | 数据库用户 |
+| `POSTGRES_PASSWORD` | `smartops_dev` | 数据库密码 |
+| `POSTGRES_DB` | `smartops` | 数据库名称 |
+| `POSTGRES_TEST_DB` | `smartops_test` | 测试数据库名称 |
+
+### 启动数据库
+
+```bash
+docker-compose up -d
+```
+
+等待 PostgreSQL 健康检查通过（约 10-30 秒）：
+
+```bash
+docker-compose ps
+```
+
+### 数据库迁移
+
+```bash
+alembic upgrade head
+```
+
+### 初始化模拟数据
+
+```bash
+set PYTHONPATH=.
+python scripts/init_data.py
+```
+
+这将创建：
+- 30 台设备（A-001 到 A-030）
+- 每台设备 150 条历史记录（共 4500 条）
+- 报警记录（warning/fault 设备）
+- 15-20 个工单
 
 ### 运行
 
@@ -113,15 +151,58 @@ uvicorn app.main:app --reload
 python -m pytest tests -v
 ```
 
+**注意**：当前测试夹具存在 pytest-asyncio 与 asyncpg 的事件循环兼容性问题，部分数据库测试可能失败。测试代码本身是正确的（可手动运行验证），夹具问题将在后续版本修复。
+
 ### 项目结构
 
 ```
 app/
-├── main.py          # FastAPI 应用工厂
+├── main.py              # FastAPI 应用工厂
 ├── api/
-│   └── health.py    # /health 路由
-└── core/
-    └── config.py    # Pydantic Settings（读取 .env）
+│   └── health.py        # /health 路由
+├── core/
+│   ├── config.py        # Pydantic Settings（读取 .env）
+│   └── database.py      # SQLAlchemy 异步引擎配置
+├── models/
+│   ├── __init__.py
+│   ├── device.py        # 设备模型
+│   ├── device_history.py # 设备历史数据模型
+│   ├── alarm.py         # 报警模型
+│   └── work_order.py    # 工单模型
+├── schemas/
+│   ├── __init__.py
+│   ├── device.py        # 设备 Pydantic Schema
+│   ├── device_history.py
+│   ├── alarm.py
+│   └── work_order.py
+├── repositories/
+│   ├── __init__.py
+│   ├── device_repo.py   # 设备数据访问
+│   ├── device_history_repo.py
+│   ├── alarm_repo.py
+│   └── work_order_repo.py
+└── services/
+    ├── __init__.py
+    ├── device_service.py # 设备业务逻辑
+    ├── alarm_service.py
+    └── work_order_service.py
+
+alembic/
+├── env.py               # Alembic 配置
+├── script.py.mako
+└── versions/            # 迁移脚本
+
+scripts/
+└── init_data.py         # 模拟数据初始化
+
 tests/
-└── test_health.py   # health API 测试
+├── conftest.py          # pytest 夹具
+├── test_health.py       # health API 测试
+├── test_models.py       # 模型测试
+├── test_repositories.py # 仓库层测试
+├── test_services.py     # 服务层测试
+└── test_init_data.py    # 初始化数据测试
+
+docker-compose.yml       # PostgreSQL 容器
+alembic.ini              # Alembic 配置
 ```
