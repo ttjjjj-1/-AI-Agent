@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session
+from app.core.enums import AlarmSeverity, DeviceStatus, Priority, WorkOrderStatus
 from app.models.device import Device
 from app.models.device_history import DeviceHistory
 from app.models.alarm import Alarm
@@ -35,8 +36,6 @@ ALARM_CODES = {
     "high_vibration": "ALM-V001",
     "low_pressure": "ALM-P002",
 }
-
-SEVERITIES = ["low", "medium", "high", "critical"]
 
 
 def generate_device_code(index: int) -> str:
@@ -64,8 +63,10 @@ async def check_existing_devices(factory: SessionFactory = async_session) -> set
 async def create_devices(existing_codes: set[str], factory: SessionFactory = async_session) -> list[Device]:
     # 确定性保证场景覆盖：至少 3 台 fault、5 台 warning，
     # 避免纯随机导致重复告警/紧急工单等关键场景缺失。
-    statuses = ["fault"] * 3 + ["warning"] * 5
-    statuses += random.choices(["normal", "warning"], weights=[0.85, 0.15], k=22)
+    statuses: list[DeviceStatus] = [DeviceStatus.fault] * 3 + [DeviceStatus.warning] * 5
+    statuses += random.choices(
+        [DeviceStatus.normal, DeviceStatus.warning], weights=[0.85, 0.15], k=22
+    )
     random.shuffle(statuses)
 
     devices = []
@@ -114,16 +115,22 @@ async def create_histories(devices: list[Device], factory: SessionFactory = asyn
             if existing.scalar_one_or_none():
                 continue
 
-            base_temp = 45.0 if device.status == "normal" else 65.0 if device.status == "warning" else 85.0
+            base_temp = (
+                45.0
+                if device.status == DeviceStatus.normal
+                else 65.0
+                if device.status == DeviceStatus.warning
+                else 85.0
+            )
             base_pressure = 2.5
             base_vibration = 0.5
 
             for j in range(150):
                 timestamp = now - timedelta(minutes=150 - j)
 
-                if device.status == "fault" and j > 100:
+                if device.status == DeviceStatus.fault and j > 100:
                     trend = (j - 100) * 0.5
-                elif device.status == "warning" and j > 80:
+                elif device.status == DeviceStatus.warning and j > 80:
                     trend = (j - 80) * 0.2
                 else:
                     trend = 0.0
@@ -132,11 +139,11 @@ async def create_histories(devices: list[Device], factory: SessionFactory = asyn
                 pressure = generate_pressure(base_pressure, 0.3)
                 vibration = generate_vibration(base_vibration, 0.1)
 
-                history_status = "normal"
+                history_status = DeviceStatus.normal
                 if temp > 80:
-                    history_status = "fault"
+                    history_status = DeviceStatus.fault
                 elif temp > 60:
-                    history_status = "warning"
+                    history_status = DeviceStatus.warning
 
                 history = DeviceHistory(
                     device_id=device.id,
@@ -160,12 +167,16 @@ async def create_alarms(devices: list[Device], factory: SessionFactory = async_s
         now = datetime.now(timezone.utc)
 
         for device in devices:
-            if device.status in ("warning", "fault"):
+            if device.status in (DeviceStatus.warning, DeviceStatus.fault):
                 num_alarms = random.randint(2, 5)
 
                 for k in range(num_alarms):
                     alarm_code = random.choice(list(ALARM_CODES.values()))
-                    severity = "high" if device.status == "fault" else "medium"
+                    severity = (
+                        AlarmSeverity.high
+                        if device.status == DeviceStatus.fault
+                        else AlarmSeverity.medium
+                    )
                     triggered_at = now - timedelta(hours=random.randint(1, 48))
                     resolved = random.random() > 0.3
                     resolved_at = triggered_at + timedelta(minutes=random.randint(10, 120)) if resolved else None
@@ -180,12 +191,12 @@ async def create_alarms(devices: list[Device], factory: SessionFactory = async_s
                     )
                     session.add(alarm)
 
-                if device.status == "fault":
+                if device.status == DeviceStatus.fault:
                     for _ in range(3):
                         alarm = Alarm(
                             device_id=device.id,
                             alarm_code=ALARM_CODES["high_temp"],
-                            severity="critical",
+                            severity=AlarmSeverity.critical,
                             message=f"Device {device.device_code} repeated high temperature alarm",
                             triggered_at=now - timedelta(hours=random.randint(1, 12)),
                             resolved_at=None,
@@ -202,8 +213,8 @@ async def create_work_orders(devices: list[Device], factory: SessionFactory = as
             return
 
         now = datetime.now(timezone.utc)
-        fault_devices = [d for d in devices if d.status == "fault"]
-        warning_devices = [d for d in devices if d.status == "warning"]
+        fault_devices = [d for d in devices if d.status == DeviceStatus.fault]
+        warning_devices = [d for d in devices if d.status == DeviceStatus.warning]
 
         work_orders_data = []
 
@@ -212,8 +223,8 @@ async def create_work_orders(devices: list[Device], factory: SessionFactory = as
                 "device_id": device.id,
                 "title": f"紧急维修 {device.name}",
                 "description": f"设备 {device.device_code} 发生故障，需要立即维修",
-                "status": random.choice(["pending", "in_progress"]),
-                "priority": "critical",
+                "status": random.choice([WorkOrderStatus.pending, WorkOrderStatus.in_progress]),
+                "priority": Priority.critical,
             })
 
         for device in warning_devices[:5]:
@@ -221,8 +232,10 @@ async def create_work_orders(devices: list[Device], factory: SessionFactory = as
                 "device_id": device.id,
                 "title": f"预防性维护 {device.name}",
                 "description": f"设备 {device.device_code} 状态异常，需要检查",
-                "status": random.choice(["pending", "in_progress", "completed"]),
-                "priority": "high",
+                "status": random.choice(
+                    [WorkOrderStatus.pending, WorkOrderStatus.in_progress, WorkOrderStatus.completed]
+                ),
+                "priority": Priority.high,
             })
 
         for device in random.sample(devices, min(10, len(devices))):
@@ -230,14 +243,14 @@ async def create_work_orders(devices: list[Device], factory: SessionFactory = as
                 "device_id": device.id,
                 "title": f"定期保养 {device.name}",
                 "description": f"设备 {device.device_code} 定期保养",
-                "status": random.choice(["pending", "completed"]),
-                "priority": random.choice(["low", "medium"]),
+                "status": random.choice([WorkOrderStatus.pending, WorkOrderStatus.completed]),
+                "priority": random.choice([Priority.low, Priority.medium]),
             })
 
         for wo_data in work_orders_data[:20]:
             created_at = now - timedelta(days=random.randint(1, 30))
             completed_at = None
-            if wo_data["status"] == "completed":
+            if wo_data["status"] == WorkOrderStatus.completed:
                 completed_at = created_at + timedelta(days=random.randint(1, 7))
 
             work_order = WorkOrder(
