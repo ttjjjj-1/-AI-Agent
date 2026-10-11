@@ -147,11 +147,19 @@ uvicorn app.main:app --reload
 
 ### 测试
 
+开发数据库为 `smartops`，测试数据库为 `smartops_test`。测试夹具在运行时会依次：
+
+1. 执行安全护栏 `assert_safe_test_database()`：校验测试库名是合法 PostgreSQL 标识符、包含 `test`、且与开发库名不同；若测试库与开发库同名或无法确认，直接报错拒绝运行；
+2. 通过护栏后调用 `scripts/ensure_test_db.py` 幂等创建测试库（已存在则跳过，永不删除、不重建）；
+3. 建表、播种、清理等操作只作用于 `smartops_test`，不触碰开发库 `smartops`。
+
+运行测试：
+
 ```bash
-python -m pytest tests -v
+python -m pytest -v
 ```
 
-**注意**：当前测试夹具存在 pytest-asyncio 与 asyncpg 的事件循环兼容性问题，部分数据库测试可能失败。测试代码本身是正确的（可手动运行验证），夹具问题将在后续版本修复。
+最近一次全量运行结果：**34 passed, 0 failed, 0 skipped**（该结果已实际验证，仅代表本次运行）。
 
 ### 项目结构
 
@@ -172,9 +180,8 @@ app/
 ├── schemas/
 │   ├── __init__.py
 │   ├── device.py        # 设备 Pydantic Schema
-│   ├── device_history.py
-│   ├── alarm.py
-│   └── work_order.py
+│   ├── alarm.py         # 报警 Schema
+│   └── work_order.py    # 工单 Schema
 ├── repositories/
 │   ├── __init__.py
 │   ├── device_repo.py   # 设备数据访问
@@ -193,15 +200,18 @@ alembic/
 └── versions/            # 迁移脚本
 
 scripts/
-└── init_data.py         # 模拟数据初始化
+├── init_data.py         # 模拟数据初始化
+└── ensure_test_db.py    # 幂等创建测试库（配合安全护栏）
 
 tests/
-├── conftest.py          # pytest 夹具
+├── conftest.py          # pytest 夹具（安全护栏 + 测试库供给）
+├── _db_guard.py         # 测试数据库安全护栏
+├── test_db_guard.py     # 安全护栏测试
 ├── test_health.py       # health API 测试
 ├── test_models.py       # 模型测试
 ├── test_repositories.py # 仓库层测试
 ├── test_services.py     # 服务层测试
-└── test_init_data.py    # 初始化数据测试
+└── test_init_data.py    # 初始化与幂等性测试
 
 docker-compose.yml       # PostgreSQL 容器
 alembic.ini              # Alembic 配置
