@@ -101,3 +101,22 @@ async def test_work_order_service_create_and_get(db_session: AsyncSession) -> No
     work_orders = await work_order_service.get_device_work_orders(db_session, device.id)
     assert len(work_orders) == 1
     assert work_orders[0].title == "Emergency Repair"
+
+
+@pytest.mark.asyncio
+async def test_work_order_service_rolls_back_on_error(db_session: AsyncSession) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    wo_data = WorkOrderCreate(
+        device_id=999999,
+        title="Bad WO",
+        description=None,
+        status="pending",
+        priority="medium",
+    )
+    with pytest.raises(IntegrityError):
+        await work_order_service.create_work_order(db_session, wo_data)
+
+    # 回滚后会话仍可用，且无残留数据
+    work_orders = await work_order_service.get_device_work_orders(db_session, 999999)
+    assert work_orders == []

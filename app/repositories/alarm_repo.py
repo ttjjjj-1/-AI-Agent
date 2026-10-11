@@ -21,6 +21,6 @@ async def get_alarms_by_device(
 async def create_alarm(db: AsyncSession, alarm_data: AlarmCreate) -> Alarm:
     alarm = Alarm(**alarm_data.model_dump())
     db.add(alarm)
-    await db.commit()
+    await db.flush()
     await db.refresh(alarm)
     return alarm

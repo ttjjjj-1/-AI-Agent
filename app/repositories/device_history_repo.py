@@ -47,6 +47,6 @@ async def create_history(
         status=status,
     )
     db.add(history)
-    await db.commit()
+    await db.flush()
     await db.refresh(history)
     return history

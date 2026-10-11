@@ -21,6 +21,6 @@ async def get_work_orders_by_device(
 async def create_work_order(db: AsyncSession, work_order_data: WorkOrderCreate) -> WorkOrder:
     work_order = WorkOrder(**work_order_data.model_dump())
     db.add(work_order)
-    await db.commit()
+    await db.flush()
     await db.refresh(work_order)
     return work_order

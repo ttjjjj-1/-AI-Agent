@@ -12,4 +12,11 @@ async def get_device_work_orders(
 
 
 async def create_work_order(db: AsyncSession, work_order_data: WorkOrderCreate) -> WorkOrder:
-    return await work_order_repo.create_work_order(db, work_order_data)
+    # 事务边界在 Service：repo 只 flush，此处统一 commit/rollback。
+    try:
+        work_order = await work_order_repo.create_work_order(db, work_order_data)
+        await db.commit()
+        return work_order
+    except Exception:
+        await db.rollback()
+        raise

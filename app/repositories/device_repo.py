@@ -23,6 +23,6 @@ async def list_devices(db: AsyncSession, skip: int = 0, limit: int = 100) -> lis
 async def create_device(db: AsyncSession, device_data: DeviceCreate) -> Device:
     device = Device(**device_data.model_dump())
     db.add(device)
-    await db.commit()
+    await db.flush()
     await db.refresh(device)
     return device
