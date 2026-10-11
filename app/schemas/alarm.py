@@ -1,13 +1,15 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.core.enums import AlarmSeverity
 
 
 class AlarmBase(BaseModel):
     device_id: int
-    alarm_code: str
-    severity: str
-    message: str
+    alarm_code: str = Field(min_length=1, max_length=50)
+    severity: AlarmSeverity
+    message: str = Field(min_length=1, max_length=500)
     triggered_at: datetime
 
 

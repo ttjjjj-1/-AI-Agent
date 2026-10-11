@@ -1,9 +1,10 @@
 from datetime import datetime
 
-from sqlalchemy import Float, DateTime, ForeignKey, String, func
+from sqlalchemy import DateTime, Enum, Float, ForeignKey, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+from app.core.enums import DeviceStatus
 
 
 class DeviceHistory(Base):
@@ -15,7 +16,18 @@ class DeviceHistory(Base):
     temperature: Mapped[float] = mapped_column(Float, nullable=False)
     pressure: Mapped[float] = mapped_column(Float, nullable=False)
     vibration: Mapped[float] = mapped_column(Float, nullable=False)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="normal")
+    status: Mapped[DeviceStatus] = mapped_column(
+        Enum(
+            DeviceStatus,
+            native_enum=False,
+            length=20,
+            create_constraint=True,
+            name="ck_device_histories_status",
+        ),
+        nullable=False,
+        default=DeviceStatus.normal,
+        server_default=DeviceStatus.normal.value,
+    )
 
     device: Mapped["Device"] = relationship(back_populates="histories")
 

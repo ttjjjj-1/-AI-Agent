@@ -3,6 +3,7 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums import DeviceStatus
 from app.models.device_history import DeviceHistory
 
 
@@ -36,7 +37,7 @@ async def create_history(
     temperature: float,
     pressure: float,
     vibration: float,
-    status: str = "normal",
+    status: DeviceStatus = DeviceStatus.normal,
 ) -> DeviceHistory:
     history = DeviceHistory(
         device_id=device_id,

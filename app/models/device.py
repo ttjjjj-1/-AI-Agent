@@ -1,9 +1,10 @@
 from datetime import datetime
 
-from sqlalchemy import String, DateTime, func
+from sqlalchemy import DateTime, Enum, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+from app.core.enums import DeviceStatus
 
 
 class Device(Base):
@@ -14,7 +15,18 @@ class Device(Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     type: Mapped[str] = mapped_column(String(50), nullable=False)
     location: Mapped[str] = mapped_column(String(100), nullable=False)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="normal")
+    status: Mapped[DeviceStatus] = mapped_column(
+        Enum(
+            DeviceStatus,
+            native_enum=False,
+            length=20,
+            create_constraint=True,
+            name="ck_devices_status",
+        ),
+        nullable=False,
+        default=DeviceStatus.normal,
+        server_default=DeviceStatus.normal.value,
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

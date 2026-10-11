@@ -1,14 +1,16 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.core.enums import DeviceStatus
 
 
 class DeviceBase(BaseModel):
-    device_code: str
-    name: str
-    type: str
-    location: str
-    status: str = "normal"
+    device_code: str = Field(min_length=1, max_length=20)
+    name: str = Field(min_length=1, max_length=100)
+    type: str = Field(min_length=1, max_length=50)
+    location: str = Field(min_length=1, max_length=100)
+    status: DeviceStatus = DeviceStatus.normal
 
 
 class DeviceCreate(DeviceBase):
@@ -16,10 +18,10 @@ class DeviceCreate(DeviceBase):
 
 
 class DeviceUpdate(BaseModel):
-    name: str | None = None
-    type: str | None = None
-    location: str | None = None
-    status: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    type: str | None = Field(default=None, min_length=1, max_length=50)
+    location: str | None = Field(default=None, min_length=1, max_length=100)
+    status: DeviceStatus | None = None
 
 
 class DeviceResponse(DeviceBase):
