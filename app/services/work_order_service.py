@@ -11,6 +11,10 @@ async def get_device_work_orders(
     return await work_order_repo.get_work_orders_by_device(db, device_id, skip=skip, limit=limit)
 
 
+async def count_active_work_orders(db: AsyncSession, device_id: int) -> int:
+    return await work_order_repo.count_active_by_device(db, device_id)
+
+
 async def create_work_order(db: AsyncSession, work_order_data: WorkOrderCreate) -> WorkOrder:
     # 事务边界在 Service：repo 只 flush，此处统一 commit/rollback。
     try:

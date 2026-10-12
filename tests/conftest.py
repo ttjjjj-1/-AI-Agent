@@ -1,6 +1,7 @@
 from collections.abc import AsyncGenerator
 
 import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -10,7 +11,8 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
-from app.core.database import Base
+from app.core.database import Base, get_db
+from app.main import app as fastapi_app
 from app.models import Device, DeviceHistory, Alarm, WorkOrder
 from scripts import init_data
 from scripts.ensure_test_db import ensure_test_db
@@ -19,6 +21,14 @@ from tests._db_guard import assert_safe_test_database
 settings = get_settings()
 # 纯逻辑护栏：不连接数据库，导入 conftest 即校验配置安全，失败则直接抛异常。
 assert_safe_test_database(settings.database_url, settings.test_database_url)
+
+
+async def _truncate(sessionmaker: async_sessionmaker[AsyncSession]) -> None:
+    # 按外键逆序删除，避免子表先于父表清空时的约束冲突。仅作用于测试库。
+    async with sessionmaker() as session:
+        for table in reversed(Base.metadata.sorted_tables):
+            await session.execute(table.delete())
+        await session.commit()
 
 
 @pytest_asyncio.fixture(scope="session")
@@ -71,3 +81,41 @@ async def seeded_db(
     await init_data.main(test_sessionmaker)
     async with test_sessionmaker() as session:
         yield session
+
+
+@pytest_asyncio.fixture
+async def api_db(
+    api_client: AsyncClient,
+    test_sessionmaker: async_sessionmaker[AsyncSession],
+) -> AsyncGenerator[AsyncSession, None]:
+    # 提交型会话：API 请求走 override 出来的独立连接，只 flush 未 commit 的数据对它不可见。
+    # 依赖 api_client 是为了固定装配顺序——先清表再播种，且清表收尾在会话关闭之后。
+    async with test_sessionmaker() as session:
+        yield session
+
+
+@pytest_asyncio.fixture
+async def api_client(
+    test_schema: None,
+    test_sessionmaker: async_sessionmaker[AsyncSession],
+) -> AsyncGenerator[AsyncClient, None]:
+    # test_schema 是 session 级且不逐用例清理，前面用例 commit 过的行会残留，
+    # 使 total / 计数无法精确断言；按外键逆序清空四张表。
+    # 收尾再清一次：init_data 的 create_alarms/create_work_orders 见到任意已存在行
+    # 就整体跳过播种，残留会污染后续 test_init_data 的断言。
+    await _truncate(test_sessionmaker)
+
+    async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+        async with test_sessionmaker() as session:
+            yield session
+
+    # 覆盖 get_db 是第二道护栏：API 测试的连接只可能来自 test_sessionmaker。
+    fastapi_app.dependency_overrides[get_db] = override_get_db
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=fastapi_app), base_url="http://test"
+        ) as client:
+            yield client
+    finally:
+        fastapi_app.dependency_overrides.clear()
+        await _truncate(test_sessionmaker)

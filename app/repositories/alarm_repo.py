@@ -1,4 +1,6 @@
-from sqlalchemy import select
+from datetime import datetime
+
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.alarm import Alarm
@@ -16,6 +18,16 @@ async def get_alarms_by_device(
         .limit(limit)
     )
     return list(result.scalars().all())
+
+
+async def count_alarms_since(db: AsyncSession, device_id: int, since: datetime) -> int:
+    stmt = (
+        select(func.count())
+        .select_from(Alarm)
+        .where(Alarm.device_id == device_id, Alarm.triggered_at >= since)
+    )
+    result = await db.execute(stmt)
+    return int(result.scalar_one())
 
 
 async def create_alarm(db: AsyncSession, alarm_data: AlarmCreate) -> Alarm:

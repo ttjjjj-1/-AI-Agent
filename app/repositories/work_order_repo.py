@@ -1,6 +1,7 @@
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums import WorkOrderStatus
 from app.models.work_order import WorkOrder
 from app.schemas.work_order import WorkOrderCreate
 
@@ -16,6 +17,19 @@ async def get_work_orders_by_device(
         .limit(limit)
     )
     return list(result.scalars().all())
+
+
+async def count_active_by_device(db: AsyncSession, device_id: int) -> int:
+    stmt = (
+        select(func.count())
+        .select_from(WorkOrder)
+        .where(
+            WorkOrder.device_id == device_id,
+            WorkOrder.status != WorkOrderStatus.completed,
+        )
+    )
+    result = await db.execute(stmt)
+    return int(result.scalar_one())
 
 
 async def create_work_order(db: AsyncSession, work_order_data: WorkOrderCreate) -> WorkOrder:

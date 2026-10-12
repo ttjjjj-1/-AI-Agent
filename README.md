@@ -63,16 +63,17 @@ flowchart TD
     style Cross fill:#f0f0f0
 ```
 
-## 快速开始（Day 1-2：项目基础设施 + 数据库层）
+## 快速开始（Day 1-3：项目基础设施 + 数据库层 + 设备查询 API）
 
 ### 环境要求
 
 - Python 3.12+（conda 环境：`agentops`）
 - Docker Desktop（用于 PostgreSQL）
 - Git
+- `.env` 为可选项：`app/core/config.py` 的默认值即可连上本地 `docker-compose` 起的 PostgreSQL
 
-> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、4 个核心 Model、Repository/Service 层、模拟数据生成。
-> Agent / RAG / Tool Calling 等组件将在后续 Phase 逐步引入。
+> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、4 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，以及 **4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要）。
+> 分层为 `API → Service → Repository → Database`，Agent / RAG / Tool Calling 将在后续 Phase 接入；`device_service.get_device_health_summary()` 已按"参数简单、返回结构稳定、不返回 ORM"的约束设计，可直接被未来的 Agent Tool 复用。
 
 ### 安装
 
@@ -143,7 +144,60 @@ uvicorn app.main:app --reload
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/health` | 健康检查，返回 `{"status": "ok", "app_name": ..., "version": ...}` |
+| GET | `/api/v1/devices` | 设备分页列表 |
+| GET | `/api/v1/devices/{device_id}` | 设备详情 |
+| GET | `/api/v1/devices/{device_id}/history` | 设备历史数据（按 `timestamp` 倒序） |
+| GET | `/api/v1/devices/{device_id}/health-summary` | 设备健康摘要 |
 | GET | `/docs` | Swagger UI（FastAPI 内置） |
+
+参数与返回契约：
+
+| 端点 | 入参 | 返回 |
+|---|---|---|
+| `/api/v1/devices` | `page`（≥1，默认 1）、`page_size`（1–100，默认 20）、`status`（可选，`normal`/`warning`/`fault`） | `{items, total, page, page_size}`；`items` 按 `Device.id` 升序，保证翻页不重不漏 |
+| `/api/v1/devices/{id}` | `device_id`（路径，≥1） | `id, device_code, name, type, location, status, created_at, updated_at` |
+| `/api/v1/devices/{id}/history` | `device_id`（≥1）、`limit`（1–500，默认 100） | `[{timestamp, temperature, pressure, status}]`，最近 N 条 |
+| `/api/v1/devices/{id}/health-summary` | `device_id`（≥1） | `device_id, status, latest_temperature, latest_pressure, recent_alarm_count, active_work_order_count` |
+
+错误语义：
+
+- 设备不存在 → `404 {"detail": "Device not found: <id>"}`（由 `app/core/exceptions.py` 的 `DeviceNotFoundError` 经 `app/api/error_handlers.py` 翻译）；
+- 参数越界 / 非法枚举 → FastAPI 标准 `422`；
+- 未预期异常 → `500 {"detail": "Internal server error"}`，固定文案，原始异常只进服务端日志，响应体不含 DSN 或凭据。
+
+`recent_alarm_count` 统计最近 30 天的告警，`active_work_order_count` 统计 `status != completed` 的工单；设备尚无读数时 `latest_temperature` / `latest_pressure` 返回 `null`，不用 `0.0` 冒充"读数为零"。
+
+#### 演示路径
+
+```bash
+# 分页列表（第 1 页 3 条）
+curl "http://127.0.0.1:8000/api/v1/devices?page=1&page_size=3"
+
+# 只看故障设备
+curl "http://127.0.0.1:8000/api/v1/devices?status=fault"
+
+# 设备详情 / 最近 5 条历史 / 健康摘要
+curl http://127.0.0.1:8000/api/v1/devices/3
+curl "http://127.0.0.1:8000/api/v1/devices/3/history?limit=5"
+curl http://127.0.0.1:8000/api/v1/devices/3/health-summary
+
+# 不存在的设备 → 404；page_size=101 → 422
+curl http://127.0.0.1:8000/api/v1/devices/999999
+curl "http://127.0.0.1:8000/api/v1/devices?page_size=101"
+```
+
+健康摘要示例（`id=3`，数据可用 `scripts/init_data.py` 播种后复现）：
+
+```json
+{
+  "device_id": 3,
+  "status": "fault",
+  "latest_temperature": 109.68,
+  "latest_pressure": 2.47,
+  "recent_alarm_count": 6,
+  "active_work_order_count": 1
+}
+```
 
 ### 测试
 
@@ -159,18 +213,30 @@ uvicorn app.main:app --reload
 python -m pytest -v
 ```
 
-最近一次全量运行结果：**34 passed, 0 failed, 0 skipped**（该结果已实际验证，仅代表本次运行）。
+最近一次全量运行结果：**99 passed, 0 failed, 0 skipped**（该结果已实际验证，仅代表本次运行）。
+
+夹具分两种会话语义，写新测试前先确认自己需要哪一种：
+
+- `db_session` —— Service / Repository 层测试用。只 `flush` 不 `commit`，会话关闭时自动回滚，零残留；
+- `api_client` + `api_db` —— HTTP 层测试用。API 请求走 `dependency_overrides` 出来的**独立连接**，未提交的数据对它不可见，所以 `tests/_seed.py` 的 helper 必须 `commit`；`api_client` 在用例前后各清一次表，避免残留影响 `total` 断言，也避免污染 `test_init_data.py`（`init_data` 的告警/工单播种是"见任意已存在行即整体跳过"的粗粒度幂等）。
 
 ### 项目结构
 
 ```
 app/
-├── main.py              # FastAPI 应用工厂
+├── main.py              # FastAPI 应用工厂：装配路由与异常处理器
 ├── api/
-│   └── health.py        # /health 路由
+│   ├── health.py        # /health 路由
+│   ├── deps.py          # get_db 注入、page/page_size → skip/limit 转换、history limit 校验
+│   ├── error_handlers.py# NotFoundError → 404、未预期异常 → 500 固定文案
+│   └── routes/
+│       ├── __init__.py  # /api/v1 聚合路由
+│       └── devices.py   # 4 个设备查询端点（薄，只调 Service）
 ├── core/
 │   ├── config.py        # Pydantic Settings（读取 .env）
-│   └── database.py      # SQLAlchemy 异步引擎配置
+│   ├── database.py      # SQLAlchemy 异步引擎配置
+│   ├── enums.py         # DeviceStatus / AlarmSeverity / WorkOrderStatus / Priority
+│   └── exceptions.py    # 领域异常 NotFoundError / DeviceNotFoundError
 ├── models/
 │   ├── __init__.py
 │   ├── device.py        # 设备模型
@@ -179,40 +245,47 @@ app/
 │   └── work_order.py    # 工单模型
 ├── schemas/
 │   ├── __init__.py
-│   ├── device.py        # 设备 Pydantic Schema
+│   ├── device.py        # 设备请求/响应 Schema（含 DeviceListResponse、DeviceHealthSummary）
 │   ├── alarm.py         # 报警 Schema
 │   └── work_order.py    # 工单 Schema
 ├── repositories/
 │   ├── __init__.py
-│   ├── device_repo.py   # 设备数据访问
+│   ├── device_repo.py   # 设备数据访问（分页含 ORDER BY Device.id）
 │   ├── device_history_repo.py
-│   ├── alarm_repo.py
-│   └── work_order_repo.py
+│   ├── alarm_repo.py    # 含 count_alarms_since
+│   └── work_order_repo.py # 含 count_active_by_device
 └── services/
     ├── __init__.py
-    ├── device_service.py # 设备业务逻辑
+    ├── device_service.py # 设备业务逻辑（唯一业务入口，含 get_device_health_summary）
     ├── alarm_service.py
     └── work_order_service.py
 
 alembic/
 ├── env.py               # Alembic 配置
 ├── script.py.mako
-└── versions/            # 迁移脚本
+└── versions/            # initial_schema + 枚举 CHECK 约束/server_default
 
 scripts/
 ├── init_data.py         # 模拟数据初始化
 └── ensure_test_db.py    # 幂等创建测试库（配合安全护栏）
 
 tests/
-├── conftest.py          # pytest 夹具（安全护栏 + 测试库供给）
+├── conftest.py          # pytest 夹具（安全护栏 + 测试库供给 + api_client）
 ├── _db_guard.py         # 测试数据库安全护栏
+├── _seed.py             # HTTP 层测试的提交型播种 helper
 ├── test_db_guard.py     # 安全护栏测试
 ├── test_health.py       # health API 测试
 ├── test_models.py       # 模型测试
 ├── test_repositories.py # 仓库层测试
 ├── test_services.py     # 服务层测试
-└── test_init_data.py    # 初始化与幂等性测试
+├── test_schema_validation.py     # 枚举与 Schema 输入校验
+├── test_transaction_boundary.py  # 多仓写事务原子回滚
+├── test_init_data.py    # 初始化与幂等性测试
+├── test_api_devices.py  # 设备查询 API（HTTP 层，23 例）
+├── test_device_health_summary.py # 健康摘要业务语义（Service 层，14 例）
+└── test_error_handlers.py        # 异常翻译与凭据不泄露（7 例）
 
 docker-compose.yml       # PostgreSQL 容器
 alembic.ini              # Alembic 配置
+pytest.ini               # asyncio_mode=auto，夹具/测试事件循环 scope=session
 ```
