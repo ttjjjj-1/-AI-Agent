@@ -2,6 +2,11 @@
 An enterprise-grade AI Agent for intelligent device operations and maintenance, featuring RAG knowledge retrieval, Tool Calling, fault diagnosis, work-order automation, device control, memory, and observability.
 基于 LangGraph 构建面向智能设备运维场景的企业级 AI Agent，通过 RAG、Tool Calling、Memory 和 Human-in-the-loop 实现设备查询、故障诊断、SOP 检索、工单管理、运维报告及高风险设备控制，并结合 PostgreSQL、Redis、Milvus 和 Prometheus/Grafana 构建完整的数据与可观测性体系。
 
+> **⚠️ 上面和下面那张图都是目标蓝图，不是当前实现。**
+> 截至 Day 4，仓库里真正跑起来的只有：FastAPI 应用工厂与 `/health`、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移、4 个只读设备查询端点、模拟数据脚本，以及 Agent 地基（状态契约 + 1 个只读 Tool + LLM 初始化封装）。
+> **尚未实现**：LangGraph 图与节点/条件路由、Tool Calling、RAG、Milvus、Redis Memory、设备控制与 Human-in-the-loop、Prometheus/Grafana。图中的 `Tool[6 个工具函数]` 目前只有 1 个。
+> 请按"规划中"阅读该图，实现进度以下方「快速开始」和「Agent 地基」两节为准。
+
 ```mermaid
 flowchart TD
     User[👤 用户 / Client] -->|HTTP / JSON| API
@@ -63,17 +68,17 @@ flowchart TD
     style Cross fill:#f0f0f0
 ```
 
-## 快速开始（Day 1-3：项目基础设施 + 数据库层 + 设备查询 API）
+## 快速开始（Day 1-4：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基）
 
 ### 环境要求
 
 - Python 3.12+（conda 环境：`agentops`）
 - Docker Desktop（用于 PostgreSQL）
 - Git
-- `.env` 为可选项：`app/core/config.py` 的默认值即可连上本地 `docker-compose` 起的 PostgreSQL
+- `.env` 对数据库层是可选项：`app/core/config.py` 的默认值即可连上本地 `docker-compose` 起的 PostgreSQL。要用 LLM 则必须提供 `ZHIPUAI_API_KEY`，写在 `.env` 或环境变量里都行——**但环境变量优先级更高，同名时 `.env` 会被覆盖**（见下方「配置」）。
 
-> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、4 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，以及 **4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要）。
-> 分层为 `API → Service → Repository → Database`，Agent / RAG / Tool Calling 将在后续 Phase 接入；`device_service.get_device_health_summary()` 已按"参数简单、返回结构稳定、不返回 ORM"的约束设计，可直接被未来的 Agent Tool 复用。
+> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、4 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，**4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要），`device_histories` 的复合索引迁移（Day 3.5），以及 **Agent 地基**（Day 4：`AgentState` 状态契约 + 1 个只读 Tool + 集中式 LLM 初始化封装）。
+> 分层为 `API → Agent → Tool → Service → Repository → Database`，其中 Agent 层目前只有状态契约与提示词，**图、节点、条件路由都还没写**；RAG / Tool Calling / Memory / Human-in-the-loop 属后续 Phase。`device_service.get_device_health_summary()` 按"参数简单、返回结构稳定、不返回 ORM"设计，已被 `app/tools/device_tools.py` 包装成 Agent 可用的 Tool。
 
 ### 安装
 
@@ -101,6 +106,17 @@ copy .env.example .env   # Windows；按需修改配置项
 | `POSTGRES_PASSWORD` | `smartops_dev` | 数据库密码 |
 | `POSTGRES_DB` | `smartops` | 数据库名称 |
 | `POSTGRES_TEST_DB` | `smartops_test` | 测试数据库名称 |
+| `LLM_MODEL` | `glm-4-plus` | LLM 模型名（Day 4 仅落到配置，尚无消费方） |
+| `ZHIPUAI_API_KEY` | *（无默认值 = 未配置）* | 智谱 API Key，`SecretStr` 类型；缺失或空串时 `get_llm()` 抛 `LLMConfigError` |
+| `ZHIPUAI_API_BASE` | `https://open.bigmodel.cn/api/paas/v4` | OpenAI-compatible 端点 |
+
+关于 `.env` 的三个已知坑，配置不生效时按这个顺序排查：
+
+1. **优先级**：pydantic-settings 里**环境变量 > `.env`**。如果 `ZHIPUAI_API_KEY` 已经设进 Windows 的用户/系统级环境变量，改 `.env` 不会有任何效果，`get_settings()` 拿到的仍是环境变量那个值。轮换 Key 后只更新 `.env` 却依旧 401，多半是这个原因。
+2. **工作目录**：`Settings` 里写的是 `env_file=".env"`（相对路径）。只有从仓库根目录启动才会读到它；在 `app/`、`scripts/` 等子目录下起 `uvicorn` / `alembic` / `pytest`，`.env` 会**静默不加载**，且不报错（`extra="ignore"`）。
+3. **空串不等于未配置**：`.env` 里写 `ZHIPUAI_API_KEY=`（留空）会被解析成 `SecretStr("")` 而不是 `None`。`get_llm()` 对两者一律拒绝——放出去一个必然 401 的客户端比当场报错更难定位。
+
+密钥不要提交：`.gitignore` 第 9 行的 `.env` 模式没有前导斜杠，因此**任意层级**的 `.env` 都被忽略（`app/.env` 之类同理），也不要往 `.env.example` 里写真实值。
 
 ### 启动数据库
 
@@ -317,6 +333,37 @@ curl "http://127.0.0.1:8000/api/v1/devices?page_size=101"
 }
 ```
 
+### Agent 地基（Day 4：State / Tool / LLM 封装）
+
+**这一节只做地基，没有做 Agent。** `app/agent/` 里目前**没有 LangGraph 图、没有节点、没有条件路由**，也**没有任何对外的聊天端点**——`/docs` 里看不到新接口。落地的四件东西都可以被独立测试：
+
+| 文件 | 作用 | 关键约束 |
+|---|---|---|
+| `app/agent/state.py` | `AgentState`（`TypedDict`）+ `new_agent_state()` | 只依赖标准库 `typing`，不绑任何框架类型；`plan` / `tool_calls` / `observations` 每次新建，避免多次运行共享同一个可变 list |
+| `app/agent/prompts.py` | `SYSTEM_PROMPT` | 职责与限制集中一处，节点内不拼接长文本 |
+| `app/tools/device_tools.py` | `get_device_health_summary_tool(device_id, session_factory)` | 只调 `device_service`；返回 JSON 安全的 `dict`，不外泄 ORM；`session_factory` **必填无默认值**；**不做入参校验** |
+| `app/core/llm.py` | `get_llm()` + `LLMConfigError` | 全项目唯一的模型客户端初始化点；`openai` 在函数体内**延迟导入**；异常消息不含密钥与连接信息 |
+
+两条最容易被追问的设计决定：
+
+- **`session_factory` 为什么不给默认值**：默认指向 `app/core/database.py` 的全局工厂，忘记注入的调用会**静默读写开发库**，而且测试照样全绿——这类错误看不出来。改成必填后，漏传直接 `TypeError`，实测两个参数都是 REQUIRED、导入 Tool 模块后开发库 engine 的连接数为 0。
+  需要知道边界：`Base` 仍住在 `app/core/database.py`，`Tool → Service → Model` 的链条会间接 import 到那个全局 engine；SQLAlchemy 是惰性建连，所以"对象被构造"不等于"连上了库"。要彻底断开得把 `Base` 拆成独立模块，属于另一项重构。
+- **Tool 为什么不校验 `device_id`**：入参校验归调用方（未来的 Agent 参数解析、或 API Schema）。`device_id=0/-1` 会一路走到 Service，由 `get_device_or_raise` 抛 `DeviceNotFoundError`。测试用"异常类型必须是 `DeviceNotFoundError` 而不是 `ValidationError`"来锁这一层归属——断言异常类型，就等于断言校验发生在哪一层。
+
+前置依赖与未覆盖项（诚实列出）：
+
+```bash
+conda activate agentops
+pip install -r requirements.txt   # Day 4 起需要 openai>=1.40
+```
+
+- `requirements.txt` 已声明 `openai>=1.40`，但**当前开发环境尚未安装**（该包按人工指令只改文件、不自动安装）。
+- 因为缺包，`get_llm()` 的"真返回 SDK 客户端"这条路径**没有实测**：测试用 `sys.modules` 注入桩客户端，验证的是配置→客户端的参数接线，不是真实 SDK 的兼容性。装上 `openai` 后应补一条 `base_url` 断言。
+- `langgraph` **既没安装也没进 requirements**，所以图本身留到 Day 5；届时第一件事是"先跑一个两节点空图冒烟"，确认版本的 `StateGraph` / 条件边签名后再填业务节点。
+- `LLM_MODEL` 配置项已存在但**尚无消费方**，Day 5 的节点才会真正读它。
+
+`get_llm()` 的行为是 **fail closed**：`ZHIPUAI_API_KEY` 缺失或为空串都抛 `LLMConfigError`，绝不构造一个必然 401 的客户端。空串也要拦，是因为 `.env` 里留空的 `KEY=` 会被解析成 `SecretStr("")` 而非 `None`。
+
 ### 测试
 
 开发数据库为 `smartops`，测试数据库为 `smartops_test`。测试夹具在运行时会依次：
@@ -331,7 +378,7 @@ curl "http://127.0.0.1:8000/api/v1/devices?page_size=101"
 python -m pytest -v
 ```
 
-最近一次全量运行结果：**99 passed, 0 failed, 0 skipped**（该结果已实际验证，仅代表本次运行）。
+最近一次全量运行结果：**118 passed, 0 failed, 0 skipped**（= 99 条业务/API 基线 + 19 条 Day 4 Agent 地基用例；该结果已实际验证，仅代表本次运行）。
 
 夹具分两种会话语义，写新测试前先确认自己需要哪一种：
 
@@ -350,8 +397,14 @@ app/
 │   └── routes/
 │       ├── __init__.py  # /api/v1 聚合路由
 │       └── devices.py   # 4 个设备查询端点（薄，只调 Service）
+├── agent/
+│   ├── state.py         # AgentState（TypedDict）+ new_agent_state，只依赖标准库 typing
+│   └── prompts.py       # SYSTEM_PROMPT（职责与限制集中在此）
+├── tools/
+│   └── device_tools.py  # get_device_health_summary_tool：只调 Service、返回 dict、工厂必填
 ├── core/
 │   ├── config.py        # Pydantic Settings（读取 .env）
+│   ├── llm.py           # get_llm()：全项目唯一的模型客户端初始化点（SDK 延迟导入）
 │   ├── database.py      # SQLAlchemy 异步引擎配置
 │   ├── enums.py         # DeviceStatus / AlarmSeverity / WorkOrderStatus / Priority
 │   └── exceptions.py    # 领域异常 NotFoundError / DeviceNotFoundError
@@ -381,7 +434,7 @@ app/
 alembic/
 ├── env.py               # Alembic 配置
 ├── script.py.mako
-└── versions/            # initial_schema + 枚举 CHECK 约束/server_default
+└── versions/            # initial_schema → 枚举 CHECK 约束/server_default → 复合索引 6de0ed8a7bba
 
 scripts/
 ├── init_data.py         # 模拟数据初始化
@@ -401,6 +454,7 @@ tests/
 ├── test_init_data.py    # 初始化与幂等性测试
 ├── test_api_devices.py  # 设备查询 API（HTTP 层，23 例）
 ├── test_device_health_summary.py # 健康摘要业务语义（Service 层，14 例）
+├── test_agent_foundation.py      # Agent 地基：状态契约 / Tool 分层 / LLM 配置（19 例）
 └── test_error_handlers.py        # 异常翻译与凭据不泄露（7 例）
 
 docker-compose.yml       # PostgreSQL 容器
