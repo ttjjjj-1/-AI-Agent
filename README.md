@@ -120,11 +120,126 @@ docker-compose ps
 alembic upgrade head
 ```
 
-### 初始化模拟数据
+### 数据库性能优化与迁移验证（Day 3.5）
+
+#### 复合索引 `idx_device_histories_device_timestamp`
+
+迁移文件 `alembic/versions/6de0ed8a7bba_add_device_history_query_index.py`
+（`revision = 6de0ed8a7bba`，`down_revision = 257f01981ed6`）新增一个索引：
+
+```sql
+CREATE INDEX idx_device_histories_device_timestamp
+    ON public.device_histories USING btree (device_id, "timestamp" DESC);
+```
+
+优化对象是 `app/repositories/device_history_repo.py` 中两个同形状查询：
+
+```sql
+WHERE device_id = ?
+ORDER BY timestamp DESC
+[LIMIT ?]
+```
+
+即 `get_history_by_device()`（设备历史端点）与 `get_latest_history()`（健康摘要的
+`latest_temperature` / `latest_pressure` 依赖它）。
+
+收益：
+
+- **消除排序节点**。`device_histories` 原先只有两个单列索引
+  （`ix_device_histories_device_id`、`ix_device_histories_timestamp`），走前者必须把该设备
+  全部历史取出后再 `Sort`。复合索引直接按 `(device_id, timestamp DESC)` 有序，计划里不再出现 Sort。
+- **减少无效扫描**。走 `timestamp` 索引倒着扫再过滤 `device_id` 时，代价与**设备数量**成正比
+  （每匹配一条要跳过约"设备数"行）；复合索引让扫描量固定在 `LIMIT` 上。
+- 因此历史查询与 latest reading 查询都受益，且设备规模越大收益越明显。
+
+实测对照（`smartops_migrate_test`，30 台设备按分钟均匀交错的 204,500 行，
+`EXPLAIN (ANALYZE, BUFFERS)`，未修改任何 planner 配置）：
+
+| 查询 | 有复合索引 | 无复合索引 |
+|---|---|---|
+| `LIMIT 10` | 5 buffers / 0.081 ms，扫描 10 行 | 253 buffers / 0.124 ms，`Rows Removed by Filter: 248` |
+| `LIMIT 500` | 117 buffers / 0.244 ms，扫描 500 行 | 4,856 buffers / 1.806 ms，`Rows Removed by Filter: 14,472` |
+
+在与开发库相同的数据量（4500 行 / 每设备约 150 行）下也已复测：planner 同样自然选中该索引，
+扫描行数从 150 降到 10，`Sort` 节点消失。上述测量全部在 `smartops_migrate_test` 上完成，
+开发库 `smartops` 未被建索引、未被迁移。
+
+> 造验证数据时注意：若把大量行都塞给同一台设备，等于让它垄断最近时间区间，
+> planner 会改走 `timestamp` 反向扫描而完全不碰新索引——那看起来像"索引无效"，
+> 实为数据分布偏袒了备选路径。
+
+#### 迁移可逆性验证
+
+`smartops_migrate_test` 是**独立的迁移验证库**，不承载业务代码，也不参与 pytest：
+测试库 `smartops_test` 的表由 `Base.metadata.create_all` 建立、不含 `alembic_version`，
+无法用来验证迁移。该库由 `scripts/ensure_test_db.py`（幂等、只创建不删除）建出并长期保留。
+
+验证流程与结论（**均已在该库上真实执行通过**）：
+
+| 步骤 | 结果 |
+|---|---|
+| `alembic upgrade head`（从空库重放全链） | `ff2fe8269d05` → `257f01981ed6` → `6de0ed8a7bba` 全部成功 |
+| 检查 `pg_indexes.indexdef` | 含 `device_id` 与 `"timestamp" DESC`，顺序与方向正确 |
+| `alembic downgrade -1` | 只执行 `6de0ed8a7bba → 257f01981ed6`；本索引消失，其余 3 个索引、5 个 `ck_*` 约束、3 个外键、列默认值、5 张表全部完好 |
+| 再次 `alembic upgrade head` | 索引重建，`indexdef` 与第一次**逐字节一致**（可重放） |
+
+⚠️ `alembic/env.py` 默认把 `sqlalchemy.url` 指向**开发库 `smartops`**。要在其他库上跑迁移，
+须给每条命令加环境变量前缀（**不要用 `export`**——`docker-compose.yml` 也读 `POSTGRES_DB`，
+它在那里的含义是"容器初始化建哪个库"）：
 
 ```bash
+POSTGRES_DB=smartops_migrate_test alembic upgrade head
+POSTGRES_DB=smartops_migrate_test alembic downgrade -1
+```
+
+迁移的可逆性也可以在不连库的情况下先检查 SQL：
+
+```bash
+POSTGRES_DB=smartops_migrate_test alembic upgrade 257f01981ed6:6de0ed8a7bba --sql
+POSTGRES_DB=smartops_migrate_test alembic downgrade 6de0ed8a7bba:257f01981ed6 --sql
+```
+
+#### `alembic check` 已知误报（重要）
+
+`idx_device_histories_device_timestamp` 属于**数据库优化层**，刻意**没有**写进 ORM metadata
+（`app/models/device_history.py` 里没有对应的 `Index` / `__table_args__`）。
+
+因此执行 `alembic check` 或使用 `--autogenerate` 时，会报告：
+
+```
+Detected removed index 'idx_device_histories_device_timestamp' on 'device_histories'
+New upgrade operations detected: [('remove_index', ...)]
+```
+
+**这是已知误报，不是真实的 schema 漂移。** 不要据此自动生成 `drop_index` 迁移——
+那会删掉一个有意存在的性能索引。此警告也已写进该迁移文件的 `upgrade()` 注释里。
+
+除这一条之外，`alembic check` 不报任何其他差异，说明存量迁移链与 `Base.metadata` 是对齐的。
+
+连带影响：测试库 `smartops_test` 由 `create_all` 建表，**不会带上这个索引**，
+所以任何依赖索引的 `EXPLAIN` 验证只能在由迁移建出的库（如 `smartops_migrate_test`）上做。
+
+### 初始化模拟数据
+
+同一份脚本在 Windows CMD 与 Git Bash 下的 `PYTHONPATH` 写法不同（脚本需要从仓库根导入 `app` 包）：
+
+Windows CMD：
+
+```bat
 set PYTHONPATH=.
 python scripts/init_data.py
+```
+
+Git Bash / POSIX shell：
+
+```bash
+PYTHONPATH=. python scripts/init_data.py
+```
+
+要在迁移验证库上复现 EXPLAIN 场景，把库名一并指定（不污染开发库）：
+
+```bash
+PYTHONPATH=. POSTGRES_DB=smartops_migrate_test python scripts/init_data.py
 ```
 
 这将创建：
@@ -132,6 +247,9 @@ python scripts/init_data.py
 - 每台设备 150 条历史记录（共 4500 条）
 - 报警记录（warning/fault 设备）
 - 15-20 个工单
+
+> `scripts/init_data.py` 不调用 `random.seed()`，因此告警数与工单数**每次运行都不同**
+> （例如开发库 61 条告警、验证库 45 条），只有设备数与历史条数是确定的。
 
 ### 运行
 
