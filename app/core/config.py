@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +19,12 @@ class Settings(BaseSettings):
     postgres_password: str = "smartops_dev"
     postgres_db: str = "smartops"
     postgres_test_db: str = "smartops_test"
+
+    # LLM 配置。api_key 用 SecretStr：repr/日志里只会看到 **********，不会露出明文。
+    # 默认 None 表示"未配置"，由 app/core/llm.py 在使用点拒绝，而不是在导入期失败。
+    llm_model: str = "glm-4-plus"
+    zhipuai_api_key: SecretStr | None = None
+    zhipuai_api_base: str = "https://open.bigmodel.cn/api/paas/v4"
 
     @property
     def database_url(self) -> str:
