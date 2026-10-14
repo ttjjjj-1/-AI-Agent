@@ -4,6 +4,7 @@
 本模块不发起网络请求：构造 OpenAI-compatible 客户端是纯本地动作。
 """
 
+import asyncio
 from functools import lru_cache
 from typing import Any
 
@@ -38,3 +39,25 @@ def get_llm() -> Any:
         api_key=api_key.get_secret_value(),
         base_url=settings.zhipuai_api_base,
     )
+
+
+async def chat(client: Any, *, system: str, user: str, model: str) -> str:
+    """单次对话补全：只封装 SDK 调用，不含任何业务判断。
+
+    之所以是 async 却又用 to_thread：get_llm() 返回的是同步 OpenAI 客户端，
+    在 async 节点里直接同步调用会阻塞事件循环。把阻塞点收在这一处，节点只管 await；
+    换成 AsyncOpenAI 要改 get_llm() 的返回契约，那是单独一次决定。
+
+    content 非字符串（推理模型可能只给 reasoning）时返回空串，由调用方判失败——
+    这里不做重试，也不替业务层决定怎么解释模型输出。
+    """
+    response = await asyncio.to_thread(
+        client.chat.completions.create,
+        model=model,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+    )
+    content = response.choices[0].message.content
+    return content if isinstance(content, str) else ""

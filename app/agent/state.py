@@ -16,6 +16,8 @@ class AgentState(TypedDict):
     plan: Planner 产出的步骤，按执行顺序追加
     tool_calls: 已调用工具名，按调用顺序追加（审计与重复调用去重）
     observations: 工具返回的文本摘要，按调用顺序追加
+    risk_level: Risk Check 的判定结果，"low" / "high"，未判定时为 None
+    errors: 本轮发生过的失败说明（意图不识别、参数缺失、Tool 失败等）
     final_answer: 结果分析汇总出的回复，未生成时为 None
     """
 
@@ -25,6 +27,8 @@ class AgentState(TypedDict):
     plan: list[str]
     tool_calls: list[str]
     observations: list[str]
+    risk_level: str | None
+    errors: list[str]
     final_answer: str | None
 
 
@@ -41,5 +45,7 @@ def new_agent_state(user_input: str) -> AgentState:
         plan=[],
         tool_calls=[],
         observations=[],
+        risk_level=None,
+        errors=[],
         final_answer=None,
     )

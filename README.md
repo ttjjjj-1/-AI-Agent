@@ -2,10 +2,10 @@
 An enterprise-grade AI Agent for intelligent device operations and maintenance, featuring RAG knowledge retrieval, Tool Calling, fault diagnosis, work-order automation, device control, memory, and observability.
 基于 LangGraph 构建面向智能设备运维场景的企业级 AI Agent，通过 RAG、Tool Calling、Memory 和 Human-in-the-loop 实现设备查询、故障诊断、SOP 检索、工单管理、运维报告及高风险设备控制，并结合 PostgreSQL、Redis、Milvus 和 Prometheus/Grafana 构建完整的数据与可观测性体系。
 
-> **⚠️ 上面和下面那张图都是目标蓝图，不是当前实现。**
-> 截至 Day 4，仓库里真正跑起来的只有：FastAPI 应用工厂与 `/health`、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移、4 个只读设备查询端点、模拟数据脚本，以及 Agent 地基（状态契约 + 1 个只读 Tool + LLM 初始化封装）。
-> **尚未实现**：LangGraph 图与节点/条件路由、Tool Calling、RAG、Milvus、Redis Memory、设备控制与 Human-in-the-loop、Prometheus/Grafana。图中的 `Tool[6 个工具函数]` 目前只有 1 个。
-> 请按"规划中"阅读该图，实现进度以下方「快速开始」和「Agent 地基」两节为准。
+> **⚠️ 上面和下面那张图是目标蓝图，范围大于当前实现。**
+> 截至 Day 5，仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，以及 **LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由与高风险闸门）。
+> **尚未实现**：LLM 自主 Tool Calling（工具仍由意图→步骤查表决定）、RAG、Milvus、Redis Memory、高风险操作的执行与人工确认闭环、Prometheus/Grafana。图中的 `Tool[6 个工具函数]` 目前只有 1 个只读工具。
+> 请按"规划中"阅读该图，实现进度以下方「快速开始」「Agent 地基」「Agent 图」三节为准。
 
 ```mermaid
 flowchart TD
@@ -68,7 +68,7 @@ flowchart TD
     style Cross fill:#f0f0f0
 ```
 
-## 快速开始（Day 1-4：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基）
+## 快速开始（Day 1-5：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基 + LangGraph 图）
 
 ### 环境要求
 
@@ -77,8 +77,8 @@ flowchart TD
 - Git
 - `.env` 对数据库层是可选项：`app/core/config.py` 的默认值即可连上本地 `docker-compose` 起的 PostgreSQL。要用 LLM 则必须提供 `ZHIPUAI_API_KEY`，写在 `.env` 或环境变量里都行——**但环境变量优先级更高，同名时 `.env` 会被覆盖**（见下方「配置」）。
 
-> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、4 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，**4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要），`device_histories` 的复合索引迁移（Day 3.5），以及 **Agent 地基**（Day 4：`AgentState` 状态契约 + 1 个只读 Tool + 集中式 LLM 初始化封装）。
-> 分层为 `API → Agent → Tool → Service → Repository → Database`，其中 Agent 层目前只有状态契约与提示词，**图、节点、条件路由都还没写**；RAG / Tool Calling / Memory / Human-in-the-loop 属后续 Phase。`device_service.get_device_health_summary()` 按"参数简单、返回结构稳定、不返回 ORM"设计，已被 `app/tools/device_tools.py` 包装成 Agent 可用的 Tool。
+> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、4 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，**4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要），`device_histories` 的复合索引迁移（Day 3.5），**Agent 地基**（Day 4：`AgentState` 状态契约 + 1 个只读 Tool + 集中式 LLM 初始化封装），以及 **LangGraph Agent 图**（Day 5：6 个节点 + 4 条条件路由 + 高风险闸门）。
+> 分层为 `API → Agent → Tool → Service → Repository → Database`。图的入口是 `app.agent.graph.build_agent_graph(llm=..., session_factory=...)`，**目前没有任何 HTTP 端点暴露它**（刻意不为了展示效果硬接聊天接口）。`device_service.get_device_health_summary()` 按"参数简单、返回结构稳定、不返回 ORM"设计，已被 `app/tools/device_tools.py` 包装成 Agent 可用的 Tool。
 
 ### 安装
 
@@ -106,7 +106,7 @@ copy .env.example .env   # Windows；按需修改配置项
 | `POSTGRES_PASSWORD` | `smartops_dev` | 数据库密码 |
 | `POSTGRES_DB` | `smartops` | 数据库名称 |
 | `POSTGRES_TEST_DB` | `smartops_test` | 测试数据库名称 |
-| `LLM_MODEL` | `glm-4-plus` | LLM 模型名（Day 4 仅落到配置，尚无消费方） |
+| `LLM_MODEL` | `glm-4-plus` | LLM 模型名；由 `build_agent_graph()` 消费（调用处可用 `model=` 覆盖） |
 | `ZHIPUAI_API_KEY` | *（无默认值 = 未配置）* | 智谱 API Key，`SecretStr` 类型；缺失或空串时 `get_llm()` 抛 `LLMConfigError` |
 | `ZHIPUAI_API_BASE` | `https://open.bigmodel.cn/api/paas/v4` | OpenAI-compatible 端点 |
 
@@ -354,15 +354,74 @@ curl "http://127.0.0.1:8000/api/v1/devices?page_size=101"
 
 ```bash
 conda activate agentops
-pip install -r requirements.txt   # Day 4 起需要 openai>=1.40
+pip install -r requirements.txt   # Day 4 起需要 openai>=1.40，Day 5 起需要 langgraph>=1.2
 ```
 
-- `requirements.txt` 已声明 `openai>=1.40`，但**当前开发环境尚未安装**（该包按人工指令只改文件、不自动安装）。
-- 因为缺包，`get_llm()` 的"真返回 SDK 客户端"这条路径**没有实测**：测试用 `sys.modules` 注入桩客户端，验证的是配置→客户端的参数接线，不是真实 SDK 的兼容性。装上 `openai` 后应补一条 `base_url` 断言。
-- `langgraph` **既没安装也没进 requirements**，所以图本身留到 Day 5；届时第一件事是"先跑一个两节点空图冒烟"，确认版本的 `StateGraph` / 条件边签名后再填业务节点。
-- `LLM_MODEL` 配置项已存在但**尚无消费方**，Day 5 的节点才会真正读它。
+Day 4 当时留下的三个缺口，现在的状态：
+
+- ~~`openai` 未安装~~ → Day 5 已安装（实测 `openai==3.29.0`、`langgraph==1.2.15`）。
+- ~~`get_llm()` 真实返回 SDK 客户端的路径未实测~~ → Day 5 已用真 Key 做过端到端冒烟（见「Agent 图」一节），但**它仍不在 pytest 里**：测试只吃注入的桩客户端，一次网都不出。
+- ~~`LLM_MODEL` 尚无消费方~~ → 现在由 `build_agent_graph()` 读取。
+- `requirements.txt` 用的是下限（`>=`）而不是锁版本；要可复现的部署还需 `pip freeze` 出一份锁定清单，本项目暂未做。
 
 `get_llm()` 的行为是 **fail closed**：`ZHIPUAI_API_KEY` 缺失或为空串都抛 `LLMConfigError`，绝不构造一个必然 401 的客户端。空串也要拦，是因为 `.env` 里留空的 `KEY=` 会被解析成 `SecretStr("")` 而非 `None`。
+
+### Agent 图（Day 5：LangGraph 条件路由与风险闸门）
+
+入口只有一个：
+
+```python
+from app.agent.graph import build_agent_graph
+from app.agent.state import new_agent_state
+
+graph = build_agent_graph(llm=get_llm(), session_factory=async_session)
+state = await graph.ainvoke(new_agent_state("3 号机现在健康吗"))
+print(state["final_answer"])
+```
+
+`llm` 与 `session_factory` **都必填、无默认值**，理由与 Day 4 的 Tool 层同一条：给了默认值，忘记注入的调用会静默用上真实模型和开发库，而测试照样全绿。
+
+图的形状（**不是固定链**，每个岔口都由 state 决定）：
+
+```
+START            → intent
+intent     → { planner | analysis }        # 意图未识别 → 直接 analysis 澄清
+planner    → { risk_check | analysis }     # plan 为空 → 不执行
+risk_check → { executor | confirm_gate }    # risk_level=high → 闸门，不进 executor
+executor         → analysis
+confirm_gate     → analysis
+analysis         → END
+```
+
+| 节点 | 用 LLM | 依据 | 写入 |
+|---|---|---|---|
+| `intent` | ✅ | 模型输出必须是白名单内的意图 + 数字 `device_id` | `intent`, `device_id`, `errors` |
+| `planner` | ❌ 规则查表 | 意图 → 步骤名；参数缺失则空 `plan` | `plan`, `errors` |
+| `risk_check` | ❌ | 只读意图 → `low`；`device_control` / `threshold_change` → `high` | `risk_level` |
+| `executor` | ❌ | 遍历 `plan`，只执行 `TOOL_BY_STEP` 里存在的步骤 | `tool_calls`, `observations`, `errors` |
+| `confirm_gate` | ❌ | 高风险拦停：**不建会话、不调工具**，只留一条说明 | `observations` |
+| `analysis` | ✅ | 把 `observations` + `errors` 交给模型总结 | `final_answer`, `errors` |
+
+四条设计决定，都是被实测逼出来的：
+
+- **Risk Check 放在 executor 之前**。AGENTS.md §5 的示意图把它画在结果分析之后，但同文件 §7 要求高风险走 `Risk Check → Human Confirmation → Tool`。只有放在执行前才可能拦得住，故取安全侧解释。拦截有**两道独立的门**：路由把高风险带去闸门，而 `TOOL_BY_STEP` 里根本没有高风险条目——就算路由写错也执行不了。
+- **节点用覆盖式写 state，不用 LangGraph 的 reducer**。实测无 reducer 的字段是"最后写入者胜"，节点返回 `state["observations"] + [x]` 即可；`Annotated[list, add]` 那套追加语义会让"节点该返回什么"变成隐式约定，写重复了不报错、只累加。
+- **节点用 `state.get(...)` 而不是 `state[...]`**。实测输入缺字段时 LangGraph 不补默认值，直接 `KeyError`。
+- **写往未声明通道的数据会被静默丢弃**。把 `observations` 拼错一个字母不报错，只让数据消失。所以有一条用例断言"跑完的键集合恰好等于 `AgentState` 声明的集合"，把这类静默丢失变成可见失败。
+
+错误处理遵循"不崩、不猜、留痕"：模型输出不是 JSON、意图不在白名单、Tool 抛领域异常，一律写进 `state["errors"]` 并让路由改道，`final_answer` 仍会生成。`errors` 里**只记异常类型名，不记 `str(exc)`**——SDK 与驱动的错误文本可能带连接信息。`confirm_gate` 只能拦停并说明，**不能恢复执行**：真正"暂停等人工确认后继续"需要 `interrupt()` + checkpointer，属 Phase 8。
+
+#### 冒烟证据（真 Key、真库，只读）
+
+```
+Q「3 号机现在健康状态怎么样」→ intent=device_health_summary, device_id=3, risk=low
+  tool_calls=[get_device_health_summary]，observation 含 status=fault / 109.68 / 2.47（2.49s）
+Q「帮我把 5 号机组重新启动一下」→ intent=device_control, device_id=5, risk=high
+  plan=[device_control]，tool_calls=[]，observations 记录"已被风险检查拦下…本轮未调用任何工具"（1.17s）
+```
+第二条的关键是 `tool_calls == []`：停机请求被分类为高风险后，**没有任何工具被调用**。随后独立请求 `GET /api/v1/devices/3/health-summary` 得到与 Agent observation 逐字一致的 JSON，证明模型的中文总结是忠实转述而非编造数字——光看模型自述不算证据。
+
+Day 5 明确**没有**做的事：LLM 自主选工具与填参（Phase 4 Tool Calling）、按 `device_code` 查询（`A-007` 会被拒绝并要求给数字 ID）、意图准确率评测、任何 HTTP 端点。
 
 ### 测试
 
@@ -378,7 +437,7 @@ pip install -r requirements.txt   # Day 4 起需要 openai>=1.40
 python -m pytest -v
 ```
 
-最近一次全量运行结果：**118 passed, 0 failed, 0 skipped**（= 99 条业务/API 基线 + 19 条 Day 4 Agent 地基用例；该结果已实际验证，仅代表本次运行）。
+最近一次全量运行结果：**155 passed, 0 failed, 0 skipped**（= 99 条业务/API 基线 + 19 条 Day 4 Agent 地基用例 + 37 条 Day 5 图用例；该结果已实际验证，仅代表本次运行）。
 
 夹具分两种会话语义，写新测试前先确认自己需要哪一种：
 
@@ -399,7 +458,9 @@ app/
 │       └── devices.py   # 4 个设备查询端点（薄，只调 Service）
 ├── agent/
 │   ├── state.py         # AgentState（TypedDict）+ new_agent_state，只依赖标准库 typing
-│   └── prompts.py       # SYSTEM_PROMPT（职责与限制集中在此）
+│   ├── prompts.py       # SYSTEM_PROMPT / INTENT_SYSTEM_PROMPT / ANALYSIS_SYSTEM_PROMPT
+│   ├── nodes.py         # 6 个节点 + 3 个路由函数 + TOOL_BY_STEP 授权表
+│   └── graph.py         # build_agent_graph()：StateGraph 装配与条件边
 ├── tools/
 │   └── device_tools.py  # get_device_health_summary_tool：只调 Service、返回 dict、工厂必填
 ├── core/
@@ -455,6 +516,7 @@ tests/
 ├── test_api_devices.py  # 设备查询 API（HTTP 层，23 例）
 ├── test_device_health_summary.py # 健康摘要业务语义（Service 层，14 例）
 ├── test_agent_foundation.py      # Agent 地基：状态契约 / Tool 分层 / LLM 配置（19 例）
+├── test_agent_graph.py           # LangGraph 图：条件路由 / 风险闸门 / 失败处理（37 例）
 └── test_error_handlers.py        # 异常翻译与凭据不泄露（7 例）
 
 docker-compose.yml       # PostgreSQL 容器
