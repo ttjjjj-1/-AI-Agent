@@ -6,9 +6,26 @@
 
 from typing import Any
 
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.schemas.device import DeviceResponse
 from app.services import device_service
+
+
+class DeviceIdParams(BaseModel):
+    """工具入参契约，用于校验**模型给出的**参数（不是 Python 调用方的）。
+
+    Python 侧调用仍然不做入参校验——那是 Day 5 定下的边界：device_id=0 要走到
+    Service 抛 DeviceNotFoundError。这里加约束只作用于 LLM Tool Calling 那条路径，
+    让明显非法的参数在进数据库之前就被拦下并回喂给模型纠正。
+    """
+
+    device_id: int = Field(ge=1)
+
+
+class DeviceCodeParams(BaseModel):
+    device_code: str = Field(min_length=1, max_length=20)
 
 
 async def get_device_health_summary_tool(
@@ -22,10 +39,21 @@ async def get_device_health_summary_tool(
 
     返回 dict 而不是 Schema 或 ORM 实例：observation 要被拼进 Prompt，必须可直接
     序列化；同时避免把带数据库状态的 ORM 对象泄漏给 Agent 层。
-
-    Tool 不做入参校验：设备不存在由 Service 抛 DeviceNotFoundError，调用方按异常
-    分支处理。这里预校验只会多拦一次 SELECT，并把同一件事变成两种错误类型。
     """
     async with session_factory() as session:
         summary = await device_service.get_device_health_summary(session, device_id)
     return summary.model_dump(mode="json")
+
+
+async def get_device_by_code_tool(
+    device_code: str,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> dict[str, Any]:
+    """按设备编号定位设备，返回数字 id 与基本信息。
+
+    有了它，"A-007 怎么样" 才能被拆成两步：先 code→id，再取健康摘要。
+    "查不到"的行为由 Service 决定（抛 DeviceCodeNotFoundError），Tool 只转结构。
+    """
+    async with session_factory() as session:
+        device = await device_service.get_device_by_code_or_raise(session, device_code)
+    return DeviceResponse.model_validate(device).model_dump(mode="json")

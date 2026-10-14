@@ -1,13 +1,12 @@
-"""Day 5 LangGraph 图：条件路由、风险闸门、Tool 失败处理与分层守卫。
+"""Day 5 图结构测试：条件路由、风险闸门、失败处理、分层守卫。
 
-真实 LLM 一律不碰：图里的模型客户端由参数注入桩实现，一次网络请求都不发。
-数据库用测试库工厂注入，与 Day 4 Tool 层同一套 fail-closed 约定。
+Day 6 之后 executor 改由模型驱动，工具调用相关的用例移到 tests/test_tool_calling.py；
+本文件只保留"图的形状与守卫"这一层，并用最少的工具轮次跑通端到端。
 """
 
 import ast
 import json
 import re
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,11 +16,11 @@ from app.agent import graph as graph_module
 from app.agent import nodes as nodes_module
 from app.agent.graph import build_agent_graph
 from app.agent.nodes import (
-    TOOL_BY_STEP,
+    TOOL_PERMISSION,
     _parse_device_id,
     _parse_json_object,
     make_analysis_node,
-    make_executor_node,
+    route_after_executor,
     route_after_intent,
     route_after_planner,
     route_after_risk_check,
@@ -30,7 +29,9 @@ from app.agent.state import AgentState, new_agent_state
 from app.core.enums import DeviceStatus, WorkOrderStatus
 from app.core.llm import chat
 from app.main import app as fastapi_app
+from app.tools.registry import TOOL_SPECS
 from tests import _seed
+from tests._llm_stub import StubLLM, text, tool_calls
 from tests.conftest import _truncate
 
 ANALYSIS_REPLY = "设备处于 fault 状态，30 天内 1 条告警，1 个未完成工单。"
@@ -53,6 +54,16 @@ def intent_json(name: str, device_id: int | None) -> str:
     return json.dumps({"intent": name, "device_id": device_id})
 
 
+# 一轮完整运行需要的脚本：意图 → 要求调工具 → 不再要工具 → 结论
+def full_run_script(device_id: int) -> list:
+    return [
+        intent_json("device_health_summary", device_id),
+        tool_calls(("get_device_health_summary", {"device_id": device_id})),
+        text(""),
+        ANALYSIS_REPLY,
+    ]
+
+
 def _imported_modules(source: str) -> set[str]:
     modules: set[str] = set()
     for node in ast.walk(ast.parse(source)):
@@ -69,27 +80,10 @@ def _referenced_attributes(source: str) -> set[str]:
     }
 
 
-class StubLLM:
-    """实现 `.chat.completions.create` 的桩客户端：按调用顺序返回预设内容。"""
-
-    def __init__(self, replies: list[str]) -> None:
-        self.replies = replies
-        self.calls: list[dict] = []
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
-
-    def _create(self, **kwargs: object) -> SimpleNamespace:
-        self.calls.append(kwargs)
-        return SimpleNamespace(
-            choices=[
-                SimpleNamespace(message=SimpleNamespace(content=self.replies[len(self.calls) - 1]))
-            ]
-        )
-
-
 class ForbiddenSessionFactory:
     """被调用即失败：用于证明某条路径确实没碰数据库。"""
 
-    def __call__(self) -> Callable:
+    def __call__(self) -> SimpleNamespace:
         raise AssertionError("这条路径不应创建数据库会话")
 
 
@@ -120,29 +114,30 @@ async def _seeded_device(factory) -> int:
 # --- 一轮完整运行 ----------------------------------------------------------
 
 
-async def test_happy_path_walks_all_four_stages(graph_db):
+async def test_happy_path_walks_all_stages(graph_db):
     device_id = await _seeded_device(graph_db)
-    llm = StubLLM([intent_json("device_health_summary", device_id), ANALYSIS_REPLY])
+    llm = StubLLM(full_run_script(device_id))
 
     out = await build_agent_graph(
         llm=llm, session_factory=graph_db, model="glm-test"
     ).ainvoke(new_agent_state("3 号机现在健康吗"))
 
     assert out["intent"] == "device_health_summary"
-    assert out["plan"] == ["get_device_health_summary"]
+    assert out["plan"] == [TOOL_PERMISSION]
     assert out["risk_level"] == "low"
     assert out["tool_calls"] == ["get_device_health_summary"]
     assert out["errors"] == []
     assert out["final_answer"] == ANALYSIS_REPLY
-    # 只有两个 LLM 调用点：intent 与 analysis，不多不少
-    assert [call["model"] for call in llm.calls] == ["glm-test", "glm-test"]
-    assert "意图识别器" in llm.calls[0]["messages"][0]["content"]
-    assert "结果分析器" in llm.calls[1]["messages"][0]["content"]
+    # 模型被调用 4 次：意图、第一轮工具、第二轮（不再要工具）、结论
+    assert len(llm.requests) == 4
+    assert "意图识别器" in llm.system_prompt(0)
+    assert "可以调用随本消息一起给出的工具" in llm.system_prompt(1)
+    assert "结果分析器" in llm.system_prompt(3)
 
 
 async def test_executor_writes_the_tool_dict_as_json(graph_db):
     device_id = await _seeded_device(graph_db)
-    llm = StubLLM([intent_json("device_health_summary", device_id), "ok"])
+    llm = StubLLM(full_run_script(device_id))
 
     out = await build_agent_graph(llm=llm, session_factory=graph_db).ainvoke(
         new_agent_state("看健康")
@@ -165,7 +160,7 @@ async def test_state_after_run_contains_only_declared_channels(graph_db):
     把这类静默丢失变成可见失败。
     """
     device_id = await _seeded_device(graph_db)
-    llm = StubLLM([intent_json("device_health_summary", device_id), "ok"])
+    llm = StubLLM(full_run_script(device_id))
 
     out = await build_agent_graph(llm=llm, session_factory=graph_db).ainvoke(new_agent_state("看健康"))
 
@@ -185,7 +180,7 @@ def test_route_after_intent(state: dict, expected: str):
 
 @pytest.mark.parametrize(
     ("state", "expected"),
-    [({"plan": ["get_device_health_summary"]}, "risk_check"), ({"plan": []}, "analysis"), ({}, "analysis")],
+    [({"plan": [TOOL_PERMISSION]}, "risk_check"), ({"plan": ["device_control"]}, "risk_check"), ({"plan": []}, "analysis"), ({}, "analysis")],
 )
 def test_route_after_planner(state: dict, expected: str):
     assert route_after_planner(state) == expected
@@ -197,6 +192,25 @@ def test_route_after_planner(state: dict, expected: str):
 )
 def test_route_after_risk_check(state: dict, expected: str):
     assert route_after_risk_check(state) == expected
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        # 上一轮执行过工具 → 必须回 executor 把结果喂给模型
+        ({"tool_round": 1, "tool_inputs": [{"round": 1}], "risk_level": "low"}, "executor"),
+        # 本轮没要工具 → 结束
+        ({"tool_round": 1, "tool_inputs": [], "risk_level": "low"}, "analysis"),
+        # 轮数用满 → 即使还想调也停
+        ({"tool_round": 4, "tool_inputs": [{"round": 4}], "risk_level": "low"}, "analysis"),
+        # 上一轮的动作发生在更早的轮次 → 不算"本轮有动作"
+        ({"tool_round": 2, "tool_inputs": [{"round": 1}], "risk_level": "low"}, "analysis"),
+        # 风险优先于回环
+        ({"tool_round": 1, "tool_inputs": [{"round": 1}], "risk_level": "high"}, "confirm_gate"),
+    ],
+)
+def test_route_after_executor(state: dict, expected: str):
+    assert route_after_executor(state) == expected
 
 
 async def test_unparsable_llm_output_reroutes_to_clarify_path():
@@ -231,7 +245,8 @@ async def test_unauthorized_intent_is_dropped_by_intent_node():
 async def test_high_risk_intent_never_reaches_executor():
     """停机请求被分类成 high → 闸门拦停，全程没创建过数据库会话。
 
-    session_factory 用的是"被调用即失败"的桩，配合 tool_calls == [] 双重证明没绕过。
+    脚本里只放两条响应：如果 executor 真跑了，它会要第三条而 IndexError —— 这本身就是
+    "没执行"的证据。
     """
     llm = StubLLM([intent_json("device_control", 3), "该操作需要人工确认"])
 
@@ -244,6 +259,7 @@ async def test_high_risk_intent_never_reaches_executor():
     assert out["plan"] == ["device_control"]
     assert any("已被风险检查拦下" in note for note in out["observations"])
     assert out["final_answer"] == "该操作需要人工确认"
+    assert len(llm.requests) == 2
 
 
 async def test_threshold_change_is_also_high_risk():
@@ -257,41 +273,43 @@ async def test_threshold_change_is_also_high_risk():
     assert out["tool_calls"] == []
 
 
-def test_high_risk_has_no_path_into_the_tool_table():
-    """两道独立防线：路由把高风险带去闸门，工具表里根本没有对应条目。"""
+def test_high_risk_intents_have_no_registered_tool():
+    """两道独立门：路由把高风险带去闸门，注册表里也没有对应条目。"""
     assert route_after_risk_check({"risk_level": "high"}) == "confirm_gate"
     assert "device_control" in nodes_module.HIGH_RISK_INTENTS
-    assert set(TOOL_BY_STEP) == {"get_device_health_summary"}
+    registered = {spec.name for spec in TOOL_SPECS}
+    assert registered == {"get_device_health_summary", "get_device_by_code"}
+    assert all(spec.risk == "low" for spec in TOOL_SPECS)
 
 
-# --- 参数与授权边界 --------------------------------------------------------
+# --- 参数边界 --------------------------------------------------------------
 
 
-async def test_missing_device_id_stops_before_risk_check():
-    llm = StubLLM([intent_json("device_health_summary", None), "请给我数字设备 ID"])
+async def test_missing_device_id_no_longer_blocks_execution(graph_db):
+    """Day 6 的语义变更：没有数字 ID 不再被 planner 拒绝。
 
-    out = await build_agent_graph(llm=llm, session_factory=ForbiddenSessionFactory()).ainvoke(
+    Day 5 里 planner 见 device_id 为空就返回空 plan；Day 6 模型可以自己先调
+    get_device_by_code 换 ID，所以"缺 ID"不再是拒绝执行的理由。这里锁住新语义：
+    plan 是执行许可，risk_check 会被进入。
+    """
+    device_id = await _seeded_device(graph_db)
+    llm = StubLLM(
+        [
+            intent_json("device_health_summary", None),
+            tool_calls(("get_device_health_summary", {"device_id": device_id})),
+            text(""),
+            "已按 ID 查询",
+        ]
+    )
+
+    out = await build_agent_graph(llm=llm, session_factory=graph_db).ainvoke(
         new_agent_state("A-007 怎么样")
     )
 
     assert out["intent"] == "device_health_summary"
-    assert out["plan"] == []
-    assert any("需要数字 device_id" in error for error in out["errors"])
-    assert out["tool_calls"] == []
-    # plan 为空 → 根本没进 risk_check
-    assert out["risk_level"] is None
-
-
-async def test_unauthorized_step_is_skipped_by_executor():
-    """直接喂 executor 一个高风险步骤：没有已授权工具，只能记 error，不能执行。"""
-    executor = make_executor_node(ForbiddenSessionFactory())
-
-    out = await executor(
-        new_agent_state("x") | {"intent": "device_control", "device_id": 3, "plan": ["device_control"]}
-    )
-
-    assert out["tool_calls"] == []
-    assert any("没有已授权的工具" in error for error in out["errors"])
+    assert out["plan"] == [TOOL_PERMISSION]
+    assert out["risk_level"] == "low"
+    assert out["tool_round"] == 2
 
 
 @pytest.mark.parametrize(
@@ -325,7 +343,14 @@ def test_parse_json_object_tolerates_fences_but_not_junk():
 
 
 async def test_tool_failure_is_recorded_and_answer_still_produced(graph_db):
-    llm = StubLLM([intent_json("device_health_summary", 999999), "没取到数据"])
+    llm = StubLLM(
+        [
+            intent_json("device_health_summary", 999999),
+            tool_calls(("get_device_health_summary", {"device_id": 999999})),
+            text(""),
+            "没取到数据",
+        ]
+    )
 
     out = await build_agent_graph(llm=llm, session_factory=graph_db).ainvoke(
         new_agent_state("看 999999 号机")
@@ -340,7 +365,14 @@ async def test_tool_failure_is_recorded_and_answer_still_produced(graph_db):
 
 async def test_state_never_carries_exception_details(graph_db):
     """state 里只写异常类型名，不写 str(exc)：驱动/SDK 的错误文本可能带连接信息。"""
-    llm = StubLLM([intent_json("device_health_summary", 999999), "x"])
+    llm = StubLLM(
+        [
+            intent_json("device_health_summary", 999999),
+            tool_calls(("get_device_health_summary", {"device_id": 999999})),
+            text(""),
+            "x",
+        ]
+    )
 
     out = await build_agent_graph(llm=llm, session_factory=graph_db).ainvoke(new_agent_state("不存在的设备"))
 
@@ -358,15 +390,23 @@ async def test_chat_passes_model_and_both_messages():
     result = await chat(llm, system="你是分析器", user="设备 3", model="glm-4-plus")
 
     assert result == "回答"
-    assert llm.calls[0]["model"] == "glm-4-plus"
-    assert [message["role"] for message in llm.calls[0]["messages"]] == ["system", "user"]
+    assert llm.requests[0]["model"] == "glm-4-plus"
+    assert [message["role"] for message in llm.requests[0]["messages"]] == ["system", "user"]
 
 
 async def test_chat_returns_empty_string_when_content_is_not_text():
     """推理模型可能只给 reasoning、content 为 None：统一成空串，由调用方判失败。"""
 
-    def create(**kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None))])
+    def create(**kwargs: object) -> object:
+        from openai.types.chat import ChatCompletionMessage
+
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=ChatCompletionMessage(role="assistant", content=None, tool_calls=None)
+                )
+            ]
+        )
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
@@ -409,6 +449,13 @@ def test_agent_layer_never_builds_its_own_llm_client():
         assert "OpenAI(" not in source, name
 
 
+def test_nodes_do_not_touch_sdk_response_shapes():
+    """SDK 的字段形状只允许出现在 app/core/llm.py。"""
+    for name, source in AGENT_SOURCES.items():
+        for forbidden in ("choices[0]", ".message", "tool_calls[", "function.arguments"):
+            assert forbidden not in source, f"{name} 出现了 {forbidden}"
+
+
 def test_nodes_do_not_contain_business_rules():
     """节点里不许出现业务口径：统计窗口、状态语义只能有一个来源，就是 Service。"""
     for name, source in AGENT_SOURCES.items():
@@ -418,11 +465,11 @@ def test_nodes_do_not_contain_business_rules():
 
 
 def test_no_http_endpoint_was_added_for_the_agent():
-    """Day 5 明确"不为展示效果硬接聊天接口"：对外 API 面不许多出 agent/chat/graph。
+    """Day 5/6 明确"不为展示效果硬接聊天接口"：对外 API 面不许多出 agent/chat/graph。
 
     取路径用 app.openapi() 而不是遍历 app.routes：FastAPI 0.142 把 include_router 的
-    结果包成 `_IncludedRouter`，`app.routes` 里没有平铺的 APIRoute，靠遍历得到的会是
-    空集合——那种断言会对着空集"绿"，什么都没检查。
+    结果包成 `_IncludedRouter`，遍历 app.routes 过滤 APIRoute 会得到空集合，断言会
+    对着空集"绿"，什么都没检查。
     """
     paths = set(fastapi_app.openapi()["paths"])
     assert not [path for path in paths if re.search(r"agent|chat|graph", path)]

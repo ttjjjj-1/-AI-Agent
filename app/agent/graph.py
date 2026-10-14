@@ -3,8 +3,9 @@
     START → intent → (planner | analysis)
     planner → (risk_check | analysis)
     risk_check → (executor | confirm_gate)
-    executor → analysis → END
+    executor → (executor | confirm_gate | analysis)     # Day 6 的回环，受 MAX_TOOL_ROUNDS 约束
     confirm_gate → analysis
+    analysis → END
 
 Risk Check 刻意放在 executor **之前**。AGENTS.md §5 的示意图把它画在结果分析之后，
 但同文件 §7 要求高风险走 `Risk Check → Human Confirmation → Tool`。只有放在执行前
@@ -26,12 +27,18 @@ from app.agent.nodes import (
     make_intent_node,
     make_planner_node,
     make_risk_check_node,
+    route_after_executor,
     route_after_intent,
     route_after_planner,
     route_after_risk_check,
 )
-from app.agent.state import AgentState
+from app.agent.state import MAX_TOOL_ROUNDS, AgentState
 from app.core.config import get_settings
+
+# recursion_limit 只是最后保险：LangGraph 1.2.15 的默认值是 10007，等于不设防。
+# 真正的上限是 MAX_TOOL_ROUNDS（在 route_after_executor 里判）。这里按"每轮 executor
+# 约 2 个 superstep + 首尾节点"折算，留一点余量，越界时能早一步报错而不是烧上万次调用。
+RECURSION_LIMIT = 2 * MAX_TOOL_ROUNDS + 8
 
 
 def build_agent_graph(
@@ -55,7 +62,7 @@ def build_agent_graph(
     graph.add_node("planner", make_planner_node())
     graph.add_node("risk_check", make_risk_check_node())
     graph.add_node("confirm_gate", make_confirm_gate_node())
-    graph.add_node("executor", make_executor_node(session_factory))
+    graph.add_node("executor", make_executor_node(llm, resolved_model, session_factory))
     graph.add_node("analysis", make_analysis_node(llm, resolved_model))
 
     graph.add_edge(START, "intent")
@@ -74,8 +81,14 @@ def build_agent_graph(
         route_after_risk_check,
         {"executor": "executor", "confirm_gate": "confirm_gate"},
     )
-    graph.add_edge("executor", "analysis")
+    graph.add_conditional_edges(
+        "executor",
+        route_after_executor,
+        {"executor": "executor", "confirm_gate": "confirm_gate", "analysis": "analysis"},
+    )
     graph.add_edge("confirm_gate", "analysis")
     graph.add_edge("analysis", END)
 
-    return graph.compile()
+    # with_config 把 recursion_limit 绑进图本身：调用方忘记传 config 也仍有兜底，
+    # 而 LangGraph 的默认值（10007）在这个量级上等同于没有兜底。
+    return graph.compile().with_config({"recursion_limit": RECURSION_LIMIT})

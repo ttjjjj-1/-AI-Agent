@@ -1,31 +1,38 @@
 """Agent 节点：读 state → 决定做什么 → 调 Tool/LLM → 写回 state。
 
-本模块**不写业务规则**（统计口径、窗口、状态语义全在 Service），也**不 import
+本模块**不写业务规则**（统计口径、状态语义全在 Service），也**不 import
 app.core.database / openai**：LLM 客户端、会话工厂、模型名一律由 build_agent_graph
-注入。所有依赖都从参数来，节点才是可单测的纯异步函数。
+注入。SDK 的响应字段形状只在 app/core/llm.py 里出现，这里只看见 ToolCallResult。
 """
 
 import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from app.agent.prompts import ANALYSIS_SYSTEM_PROMPT, INTENT_SYSTEM_PROMPT
-from app.agent.state import AgentState
-from app.core.llm import chat
-from app.tools.device_tools import get_device_health_summary_tool
+from app.agent.prompts import (
+    ANALYSIS_SYSTEM_PROMPT,
+    INTENT_SYSTEM_PROMPT,
+    TOOL_SYSTEM_PROMPT,
+)
+from app.agent.state import MAX_TOOL_ROUNDS, AgentState
+from app.core.llm import ToolTurn, chat, chat_with_tools
+from app.tools.registry import TOOL_SCHEMAS, resolve
 
-# Day 5 只有一个只读 Tool 能真执行。
 READ_ONLY_INTENTS = frozenset({"device_health_summary"})
 HIGH_RISK_INTENTS = frozenset({"device_control", "threshold_change"})
 KNOWN_INTENTS = READ_ONLY_INTENTS | HIGH_RISK_INTENTS | {"unknown"}
 
-# 步骤名 → 工具。**这张表就是授权边界**：不在表里的步骤，即使路由出错也执行不了，
-# executor 只会记一条 error。风险拦截靠路由，"能执行什么"靠这张表，两道都必须在。
-TOOL_BY_STEP: dict[str, Callable[..., Awaitable[dict[str, Any]]]] = {
-    "get_device_health_summary": get_device_health_summary_tool,
-}
+# Day 6 起 plan 的语义是"执行许可标记"，不再是步骤清单：executor 改由模型决定
+# 调哪个工具，planner 只回答"这一轮允不允许尝试工具"。
+TOOL_PERMISSION = "tool_attempt"
 
 NodeFn = Callable[[AgentState], Awaitable[dict[str, Any]]]
+
+# tool_inputs 每条记录的 status，route_after_executor 靠它判断要不要再来一轮
+EXECUTED = "executed"
+REJECTED = "rejected_args"
+FAILED = "failed"
+BLOCKED = "blocked"
 
 
 def _restated(state: AgentState, key: str) -> list[Any]:
@@ -70,30 +77,35 @@ def make_intent_node(llm: Any, model: str) -> NodeFn:
         except Exception as exc:
             # 模型不可用或输出不是 JSON：不崩、不猜，写进 errors 让路由改道。
             # 只记异常类型名：SDK 的异常文本可能带请求 URL 等信息，不进 state。
-            return {"intent": None, "errors": _restated(state, "errors") + [f"意图识别失败：{type(exc).__name__}"]}
+            return {
+                "intent": None,
+                "errors": _restated(state, "errors") + [f"意图识别失败：{type(exc).__name__}"],
+            }
         name = parsed.get("intent")
         if name not in KNOWN_INTENTS:
-            return {"intent": None, "errors": _restated(state, "errors") + [f"未授权的意图：{name}"]}
+            return {
+                "intent": None,
+                "errors": _restated(state, "errors") + [f"未授权的意图：{name}"],
+            }
         return {"intent": name, "device_id": _parse_device_id(parsed.get("device_id"))}
 
     return intent_node
 
 
 def make_planner_node() -> NodeFn:
-    """规则映射（Day 5 刻意不用 LLM 做 planning）。"""
+    """规则映射：只决定"允不允许尝试工具"，不排步骤、不用 LLM。
+
+    Day 6 起不再要求 device_id 已解析出来——模型现在可以自己调 get_device_by_code
+    把编号换成 ID，所以"没有数字 ID"不再是拒绝执行的理由。
+    """
 
     async def planner_node(state: AgentState) -> dict[str, Any]:
         intent = state.get("intent")
         errors = _restated(state, "errors")
         if intent in READ_ONLY_INTENTS:
-            if state.get("device_id") is None:
-                return {
-                    "plan": [],
-                    "errors": errors + [f"意图 {intent} 需要数字 device_id，但未从输入中解析到"],
-                }
-            return {"plan": ["get_device_health_summary"], "errors": errors}
+            return {"plan": [TOOL_PERMISSION], "errors": errors}
         if intent in HIGH_RISK_INTENTS:
-            # 步骤名沿用 intent 名：它不在 TOOL_BY_STEP 里，Risk Check 也应在前面拦住。
+            # 步骤名沿用意图名：它不在 registry 里，Risk Check 也应在前面拦住。
             return {"plan": [intent], "errors": errors}
         return {"plan": [], "errors": errors + ["没有可执行的意图"]}
 
@@ -101,7 +113,7 @@ def make_planner_node() -> NodeFn:
 
 
 def make_risk_check_node() -> NodeFn:
-    """按意图判定风险等级。判定依据是分类结果，不是"当前恰好没有写工具"。"""
+    """第一道风险门：按意图判定。executor 里还有第二道（按工具判定）。"""
 
     async def risk_check_node(state: AgentState) -> dict[str, Any]:
         risk = "high" if state.get("intent") in HIGH_RISK_INTENTS else "low"
@@ -118,10 +130,16 @@ def make_confirm_gate_node() -> NodeFn:
     """
 
     async def confirm_gate_node(state: AgentState) -> dict[str, Any]:
-        steps = state.get("plan") or [state.get("intent")]
-        blocked = ", ".join(str(step) for step in steps)
+        blocked = [
+            entry.get("tool")
+            for entry in state.get("tool_inputs", [])
+            if entry.get("status") == BLOCKED
+        ]
+        subject = ", ".join(str(name) for name in blocked if name) or ", ".join(
+            state.get("plan") or []
+        ) or str(state.get("intent"))
         note = (
-            f"高风险操作（{blocked}）已被风险检查拦下：需要人工确认后才能执行，"
+            f"高风险或未授权的操作（{subject}）已被风险检查拦下：需要人工确认后才能执行，"
             "本轮未调用任何工具。"
         )
         return {"observations": _restated(state, "observations") + [note]}
@@ -129,29 +147,149 @@ def make_confirm_gate_node() -> NodeFn:
     return confirm_gate_node
 
 
-def make_executor_node(
-    session_factory: Callable[[], Any],
-) -> NodeFn:
+def _task_brief(state: AgentState) -> str:
+    return json.dumps(
+        {
+            "user_input": state["user_input"],
+            "intent": state.get("intent"),
+            "device_id": state.get("device_id"),
+        },
+        ensure_ascii=False,
+    )
+
+
+def _turns_from_state(state: AgentState) -> list[ToolTurn]:
+    """从 tool_inputs 重建已发生的工具往返。
+
+    刻意不新增 messages 字段：State 保持全可序列化、可逐字段断言，也不把框架的
+    消息类型拖进来。重建只需要 call_id / 工具名 / 原始参数 / 结果文本四样，
+    它们都已经在 tool_inputs 里。
+    """
+    return [
+        ToolTurn(
+            call_id=str(entry.get("call_id", "")),
+            name=str(entry.get("tool", "")),
+            arguments=str(entry.get("args_raw", "")),
+            result=str(entry.get("result", "")),
+        )
+        for entry in state.get("tool_inputs", [])
+    ]
+
+
+def _acted_in_round(entries: list[dict], round_no: int) -> bool:
+    return any(entry.get("round") == round_no for entry in entries)
+
+
+def _executed_in_round(entries: list[dict], round_no: int) -> bool:
+    return any(
+        entry.get("round") == round_no and entry.get("status") == EXECUTED
+        for entry in entries
+    )
+
+
+def _stalled_at(entries: list[dict], round_no: int) -> bool:
+    """连续两轮都没能成功执行任何工具 → 不该再给第三次机会。
+
+    判据只有一份：executor 用它写 errors，路由用它决定停不停。分成两份的话，
+    迟早会出现"错误说停了、路由还在循环"。
+    """
+    return (
+        round_no >= 2
+        and _acted_in_round(entries, round_no)
+        and not _executed_in_round(entries, round_no)
+        and not _executed_in_round(entries, round_no - 1)
+    )
+
+
+def make_executor_node(llm: Any, model: str, session_factory: Callable[[], Any]) -> NodeFn:
+    """执行器：模型决定调哪个工具，这里负责授权判定、参数校验、执行与留痕。
+
+    顺序不能换：先 resolve（注册表=唯一授权来源）→ 再 risk → 再解析参数 → 再
+    model_validate → 最后才真调用。任何一步不过就记 error 并跳过，绝不"顺手执行"。
+    """
+
     async def executor_node(state: AgentState) -> dict[str, Any]:
+        round_no = state.get("tool_round", 0) + 1
         observations = _restated(state, "observations")
         tool_calls = _restated(state, "tool_calls")
+        tool_inputs = _restated(state, "tool_inputs")
         errors = _restated(state, "errors")
-        for step in state.get("plan", []):
-            tool = TOOL_BY_STEP.get(step)
-            if tool is None:
-                errors = errors + [f"步骤 {step} 没有已授权的工具，跳过"]
+        risk_level = state.get("risk_level")
+
+        result = await chat_with_tools(
+            llm,
+            system=TOOL_SYSTEM_PROMPT,
+            user=_task_brief(state),
+            tools=TOOL_SCHEMAS,
+            model=model,
+            turns=_turns_from_state(state),
+        )
+
+        acted = False
+        for call in result.tool_calls:
+            acted = True
+            entry: dict[str, Any] = {
+                "round": round_no,
+                "call_id": call.call_id,
+                "tool": call.name,
+                "args_raw": call.arguments,
+            }
+            spec = resolve(call.name)
+            if spec is None:
+                # 模型点名了一个不存在的工具：按高风险处理，交给闸门留痕。
+                entry.update(status=BLOCKED, result="未注册的工具，未执行")
+                tool_inputs = tool_inputs + [entry]
+                errors = errors + [f"模型请求了未注册的工具：{call.name}"]
+                risk_level = "high"
                 continue
-            tool_calls = tool_calls + [step]  # 调用发生过就要留痕，失败也一样
+            if spec.risk == "high":
+                entry.update(status=BLOCKED, result="高风险工具，未经人工确认不得执行")
+                tool_inputs = tool_inputs + [entry]
+                errors = errors + [f"工具 {call.name} 属高风险，已拒绝执行"]
+                risk_level = "high"
+                continue
+
+            tool_calls = tool_calls + [call.name]
             try:
-                result = await tool(
-                    state.get("device_id"), session_factory=session_factory
-                )
+                params = spec.params_model.model_validate(json.loads(call.arguments))
             except Exception as exc:
-                observations = observations + [f"{step} 执行失败"]
-                errors = errors + [f"{step} 失败：{type(exc).__name__}"]
+                entry.update(status=REJECTED, result=f"参数不合法：{type(exc).__name__}")
+                tool_inputs = tool_inputs + [entry]
+                observations = observations + [f"{call.name} 参数被拒绝，未执行"]
+                errors = errors + [f"{call.name} 参数不合法：{type(exc).__name__}"]
                 continue
-            observations = observations + [f"{step} 结果：{json.dumps(result, ensure_ascii=False)}"]
-        return {"observations": observations, "tool_calls": tool_calls, "errors": errors}
+
+            try:
+                payload = await spec.fn(**params.model_dump(), session_factory=session_factory)
+            except Exception as exc:
+                entry.update(status=FAILED, result="执行失败")
+                tool_inputs = tool_inputs + [entry]
+                observations = observations + [f"{call.name} 执行失败"]
+                errors = errors + [f"{call.name} 失败：{type(exc).__name__}"]
+                continue
+
+            rendered = json.dumps(payload, ensure_ascii=False)
+            entry.update(status=EXECUTED, result=rendered)
+            tool_inputs = tool_inputs + [entry]
+            observations = observations + [f"{call.name} 结果：{rendered}"]
+
+        if acted and _stalled_at(tool_inputs, round_no):
+            errors = errors + [
+                f"连续两轮（{round_no - 1}-{round_no}）未成功执行任何工具，停止继续尝试"
+            ]
+        elif acted and round_no >= MAX_TOOL_ROUNDS:
+            errors = errors + [
+                f"已达工具调用轮数上限（MAX_TOOL_ROUNDS={MAX_TOOL_ROUNDS}），停止继续"
+            ]
+
+        return {
+            "tool_round": round_no,
+            "observations": observations,
+            "tool_calls": tool_calls,
+            "tool_inputs": tool_inputs,
+            "errors": errors,
+            "risk_level": risk_level,
+        }
 
     return executor_node
 
@@ -197,3 +335,22 @@ def route_after_planner(state: AgentState) -> str:
 
 def route_after_risk_check(state: AgentState) -> str:
     return "confirm_gate" if state.get("risk_level") == "high" else "executor"
+
+
+def route_after_executor(state: AgentState) -> str:
+    """回环的唯一出口控制器。四条规则按优先级：
+
+    1. executor 发现未知/高风险工具 → confirm_gate（拦停，绝不继续执行）
+    2. 上一轮真的动了工具（执行/被拒/失败）→ 回 executor，把结果喂回模型再决定
+    3. 但受两个上限约束：MAX_TOOL_ROUNDS 硬轮数，以及"连续两轮没成功执行"即停
+    4. 其余（模型没再要工具、或撞上上限）→ analysis
+    """
+    if state.get("risk_level") == "high":
+        return "confirm_gate"
+    round_no = state.get("tool_round", 0)
+    entries = state.get("tool_inputs", [])
+    if not _acted_in_round(entries, round_no):
+        return "analysis"
+    if round_no >= MAX_TOOL_ROUNDS or _stalled_at(entries, round_no):
+        return "analysis"
+    return "executor"

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import DeviceStatus
-from app.core.exceptions import DeviceNotFoundError
+from app.core.exceptions import DeviceCodeNotFoundError, DeviceNotFoundError
 from app.models.device import Device
 from app.models.device_history import DeviceHistory
 from app.repositories import device_history_repo, device_repo
@@ -27,6 +27,15 @@ async def get_device_or_raise(db: AsyncSession, device_id: int) -> Device:
 
 async def get_device_by_code(db: AsyncSession, device_code: str) -> Device | None:
     return await device_repo.get_device_by_code(db, device_code)
+
+
+async def get_device_by_code_or_raise(db: AsyncSession, device_code: str) -> Device:
+    # "查不到就算失败"是业务判断，留在 Service；Repository 仍返回 Optional，
+    # Tool 只转结构、不做这个决定。
+    device = await get_device_by_code(db, device_code)
+    if device is None:
+        raise DeviceCodeNotFoundError(device_code)
+    return device
 
 
 async def list_devices(

@@ -5,8 +5,9 @@
 """
 
 import asyncio
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import Any, Sequence
 
 from app.core.config import get_settings
 
@@ -61,3 +62,93 @@ async def chat(client: Any, *, system: str, user: str, model: str) -> str:
     )
     content = response.choices[0].message.content
     return content if isinstance(content, str) else ""
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """模型请求的一次工具调用。arguments 保持**原始字符串**：解析与校验是调用方的事。"""
+
+    call_id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True)
+class ToolCallResult:
+    content: str
+    tool_calls: tuple[ToolCall, ...]
+
+
+@dataclass(frozen=True)
+class ToolTurn:
+    """一次已经发生的工具往返，由调用方填语义内容。
+
+    有了它，模型才能看见"我上一轮要了什么、拿到什么/错在哪"，参数纠正才有意义。
+    节点只传这些数据，不碰 SDK 的消息字典形状。
+    """
+
+    call_id: str
+    name: str
+    arguments: str
+    result: str
+
+
+def _to_tool_messages(
+    system: str, user: str, turns: Sequence[ToolTurn]
+) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+    for turn in turns:
+        messages.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": turn.call_id,
+                        "type": "function",
+                        "function": {"name": turn.name, "arguments": turn.arguments},
+                    }
+                ],
+            }
+        )
+        messages.append({"role": "tool", "tool_call_id": turn.call_id, "content": turn.result})
+    return messages
+
+
+async def chat_with_tools(
+    client: Any,
+    *,
+    system: str,
+    user: str,
+    tools: Sequence[dict[str, Any]],
+    model: str,
+    turns: Sequence[ToolTurn] = (),
+) -> ToolCallResult:
+    """带工具的一次补全。SDK 的字段形状只在这个函数里出现。
+
+    只负责发请求、把响应归一成 ToolCallResult；不解析 arguments、不判断授权、
+    不执行任何东西——那些属于 Agent 层。
+    """
+    response = await asyncio.to_thread(
+        client.chat.completions.create,
+        model=model,
+        messages=_to_tool_messages(system, user, turns),
+        tools=list(tools),
+        tool_choice="auto",
+    )
+    message = response.choices[0].message
+    raw_calls = getattr(message, "tool_calls", None) or []
+    return ToolCallResult(
+        content=message.content if isinstance(message.content, str) else "",
+        tool_calls=tuple(
+            ToolCall(
+                call_id=call.id,
+                name=call.function.name,
+                arguments=call.function.arguments,
+            )
+            for call in raw_calls
+        ),
+    )

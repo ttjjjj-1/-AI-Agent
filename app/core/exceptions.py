@@ -13,3 +13,14 @@ class NotFoundError(Exception):
 class DeviceNotFoundError(NotFoundError):
     def __init__(self, device_id: int) -> None:
         super().__init__("Device", device_id)
+
+
+class DeviceCodeNotFoundError(NotFoundError):
+    """按设备编号（device_code）查询失败。
+
+    单独一个类而不是复用 DeviceNotFoundError：后者会打出 "Device not found: A-007"，
+    把编号显示成 id，排查时会误导。继承 NotFoundError 即可被既有的 404 处理器接住。
+    """
+
+    def __init__(self, device_code: str) -> None:
+        super().__init__("Device by code", device_code)
