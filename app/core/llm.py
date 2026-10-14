@@ -7,6 +7,7 @@
 import asyncio
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import groupby
 from typing import Any, Sequence
 
 from app.core.config import get_settings
@@ -85,8 +86,13 @@ class ToolTurn:
 
     有了它，模型才能看见"我上一轮要了什么、拿到什么/错在哪"，参数纠正才有意义。
     节点只传这些数据，不碰 SDK 的消息字典形状。
+
+    round_no 是**分组键**：协议要求同一轮里模型发起的 N 个调用，必须是
+    "1 条 assistant 消息（含 N 个 tool_calls） + N 条 tool 消息"。没有轮次信息就
+    无法判断哪些调用同源，只能错拆成 N 组。
     """
 
+    round_no: int
     call_id: str
     name: str
     arguments: str
@@ -100,21 +106,28 @@ def _to_tool_messages(
         {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
-    for turn in turns:
+    # 按 round_no 相邻分组：tool_inputs 是按轮次整批追加的，同轮必然相邻，
+    # 所以这里用 groupby 而不是先排序——排序会悄悄掩盖"记录顺序不等于调用顺序"的问题。
+    for _, group in groupby(turns, key=lambda turn: turn.round_no):
+        calls = list(group)
         messages.append(
             {
                 "role": "assistant",
                 "content": None,
                 "tool_calls": [
                     {
-                        "id": turn.call_id,
+                        "id": call.call_id,
                         "type": "function",
-                        "function": {"name": turn.name, "arguments": turn.arguments},
+                        "function": {"name": call.name, "arguments": call.arguments},
                     }
+                    for call in calls
                 ],
             }
         )
-        messages.append({"role": "tool", "tool_call_id": turn.call_id, "content": turn.result})
+        messages.extend(
+            {"role": "tool", "tool_call_id": call.call_id, "content": call.result}
+            for call in calls
+        )
     return messages
 
 

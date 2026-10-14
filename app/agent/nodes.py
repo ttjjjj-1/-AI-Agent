@@ -9,6 +9,8 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from pydantic import ValidationError
+
 from app.agent.prompts import (
     ANALYSIS_SYSTEM_PROMPT,
     INTENT_SYSTEM_PROMPT,
@@ -167,6 +169,7 @@ def _turns_from_state(state: AgentState) -> list[ToolTurn]:
     """
     return [
         ToolTurn(
+            round_no=int(entry.get("round", 0)),
             call_id=str(entry.get("call_id", "")),
             name=str(entry.get("tool", "")),
             arguments=str(entry.get("args_raw", "")),
@@ -174,6 +177,29 @@ def _turns_from_state(state: AgentState) -> list[ToolTurn]:
         )
         for entry in state.get("tool_inputs", [])
     ]
+
+
+def _failure_detail(exc: Exception) -> str:
+    """回喂给模型的失败原因，按异常类型分级。
+
+    - ValidationError：给字段级 `loc: msg`。这是模型唯一能据此自我纠正的信息，
+      且只含字段名与规则文本，不含任何服务端内容。
+    - 其它异常：只给类型名。沿用既有脱敏规则——驱动与 SDK 的异常文本可能带
+      连接信息，宁可让模型少知道一点。
+
+    刻意不用 str(exc)：pydantic 会附上 input_value=...，那是模型自己给的值，
+    回喂等于把它的话抄回去，白占上下文。
+    """
+    if not isinstance(exc, ValidationError):
+        return type(exc).__name__
+    errors = exc.errors()
+    parts = [
+        f"{'.'.join(str(part) for part in error['loc']) or '<root>'}: {error['msg']}"
+        for error in errors[:3]
+    ]
+    if len(errors) > 3:
+        parts.append(f"（另有 {len(errors) - 3} 项未列出）")
+    return "; ".join(parts)
 
 
 def _acted_in_round(entries: list[dict], round_no: int) -> bool:
@@ -253,7 +279,7 @@ def make_executor_node(llm: Any, model: str, session_factory: Callable[[], Any])
             try:
                 params = spec.params_model.model_validate(json.loads(call.arguments))
             except Exception as exc:
-                entry.update(status=REJECTED, result=f"参数不合法：{type(exc).__name__}")
+                entry.update(status=REJECTED, result=f"参数不合法：{_failure_detail(exc)}")
                 tool_inputs = tool_inputs + [entry]
                 observations = observations + [f"{call.name} 参数被拒绝，未执行"]
                 errors = errors + [f"{call.name} 参数不合法：{type(exc).__name__}"]
@@ -262,7 +288,7 @@ def make_executor_node(llm: Any, model: str, session_factory: Callable[[], Any])
             try:
                 payload = await spec.fn(**params.model_dump(), session_factory=session_factory)
             except Exception as exc:
-                entry.update(status=FAILED, result="执行失败")
+                entry.update(status=FAILED, result=f"执行失败：{_failure_detail(exc)}")
                 tool_inputs = tool_inputs + [entry]
                 observations = observations + [f"{call.name} 执行失败"]
                 errors = errors + [f"{call.name} 失败：{type(exc).__name__}"]

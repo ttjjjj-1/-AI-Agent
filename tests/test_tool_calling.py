@@ -10,11 +10,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from app.agent import nodes as nodes_module
 from app.agent.graph import build_agent_graph
-from app.agent.nodes import EXECUTED, FAILED, REJECTED
+from app.agent.nodes import EXECUTED, FAILED, REJECTED, _failure_detail
 from app.agent.state import MAX_TOOL_ROUNDS, AgentState, new_agent_state
 from app.core.enums import DeviceStatus
 from app.core.exceptions import DeviceCodeNotFoundError
@@ -427,6 +427,248 @@ async def test_eval_cases_verify_system_behavior_only(tool_db, question, expecte
     assert out["tool_calls"] == [expected_tool]
     assert json.loads(out["tool_inputs"][0]["args_raw"]) == expected_args
     assert out["tool_inputs"][0]["status"] == EXECUTED
+
+
+async def test_alternating_rejection_is_bounded_by_max_rounds_not_by_the_stall_rule(tool_db):
+    """记录当前真实语义：停止条件是"**连续**两轮无成功执行"，不是"累计两次失败"。
+
+    Day 6 文档写的是"允许纠正一次"，与实现的判据并不相同——只要中间成功过一次，
+    连续计数就被清零。这条用例把行为钉住，免得以后拿文档当规格去读代码。
+    """
+    device_id, _ = await _seeded_device(tool_db)
+    bad = tool_calls(("get_device_health_summary", {"device_id": "abc"}))
+    good = tool_calls(("get_device_health_summary", {"device_id": device_id}))
+    llm = StubLLM(
+        [
+            json.dumps({"intent": "device_health_summary", "device_id": device_id}),
+            bad,    # round1 参数不合法
+            good,   # round2 成功 → 连续计数被清零
+            bad,    # round3 又不合法：此时 round2 成功过，stall 规则不该触发
+            good,   # round4 成功，随后被 MAX_TOOL_ROUNDS 截停
+            "到上限了",
+        ]
+    )
+
+    out = await build_agent_graph(llm=llm, session_factory=tool_db).ainvoke(
+        new_agent_state("看健康")
+    )
+
+    assert [entry["status"] for entry in out["tool_inputs"]] == [
+        REJECTED,
+        EXECUTED,
+        REJECTED,
+        EXECUTED,
+    ]
+    assert out["tool_round"] == MAX_TOOL_ROUNDS
+    assert not any("连续两轮" in error for error in out["errors"]), "交替模式下不应触发 stall 停止"
+    assert any("已达工具调用轮数上限" in error for error in out["errors"])
+    assert sum("参数不合法" in error for error in out["errors"]) == 2
+    # 意图 + 4 轮 executor + 分析：MAX_TOOL_ROUNDS 是唯一真正生效的闸
+    assert len(llm.requests) == MAX_TOOL_ROUNDS + 2
+
+
+# --- Step 4：executor 状态机闭合性 ----------------------------------------
+
+# 期望的完整边集。写成"恰好等于"而不是"不包含某条"，是为了让**任何新增边**都必须
+# 显式改动这里——回环、旁路、捷径这类问题都属于"多一条边"，宽松断言看不见。
+EXPECTED_EDGES = {
+    ("__start__", "intent"),
+    ("intent", "planner"),
+    ("intent", "analysis"),
+    ("planner", "risk_check"),
+    ("planner", "analysis"),
+    ("risk_check", "executor"),
+    ("risk_check", "confirm_gate"),
+    ("executor", "executor"),
+    ("executor", "confirm_gate"),
+    ("executor", "analysis"),
+    ("confirm_gate", "analysis"),
+    ("analysis", "__end__"),
+}
+
+
+def test_state_machine_edges_are_exactly_the_intended_set():
+    app = build_agent_graph(llm=StubLLM([]), session_factory=CountingSessionFactory())
+    edges = {(edge.source, edge.target) for edge in app.get_graph().edges}
+    assert edges == EXPECTED_EDGES
+
+
+def test_confirm_gate_has_no_way_back_into_the_executor():
+    """闸门之后只能去 analysis：高风险一旦判定，就不许再有第二次执行机会。
+
+    这条是结构断言，比"跑一遍看它有没有再调工具"更强——它不看模型行为，
+    直接证明图上不存在那条路。
+    """
+    app = build_agent_graph(llm=StubLLM([]), session_factory=CountingSessionFactory())
+    edges = {(edge.source, edge.target) for edge in app.get_graph().edges}
+    assert ("confirm_gate", "executor") not in edges
+    assert {target for source, target in edges if source == "confirm_gate"} == {"analysis"}
+
+
+async def test_repeated_unknown_tools_exit_after_a_single_executor_visit():
+    """路径 B（连续请求未知工具）：一轮就被风险门踢出循环，不是靠轮数耗尽。
+
+    脚本里故意准备了第 4 个响应；如果 executor 被第二次进入，就会多消耗一次请求，
+    len(requests) 就不是 3 —— 这个数就是"没有无限回环"的证据。
+    """
+    factory = CountingSessionFactory()
+    llm = StubLLM(
+        [
+            json.dumps({"intent": "device_health_summary", "device_id": 3}),
+            tool_calls(("delete_all_devices", {"device_id": 3})),
+            "已拒绝",
+            tool_calls(("drop_table", {})),
+            "不该被读到",
+        ]
+    )
+
+    out = await build_agent_graph(llm=llm, session_factory=factory).ainvoke(
+        new_agent_state("删掉所有设备")
+    )
+
+    assert out["tool_round"] == 1
+    assert out["risk_level"] == "high"
+    assert out["tool_calls"] == []
+    assert factory.calls == 0
+    assert len(llm.requests) == 3
+    assert out["final_answer"] == "已拒绝"
+
+
+async def test_repeated_tool_failures_stop_after_two_rounds(tool_db):
+    """路径 D（工具持续抛错）：FAILED 不吞异常、也不无限重试，第 2 轮被 stall 截停。
+
+    和"参数不合法"走的是同一条连续失败判据，但这里是真抛异常——所以必须单独一条：
+    异常路径若忘了留痕，回环就会一路跑到 MAX_TOOL_ROUNDS 才停。
+    """
+    await _seeded_device(tool_db)
+    failing = tool_calls(("get_device_health_summary", {"device_id": 999999}))
+    llm = StubLLM(
+        [
+            json.dumps({"intent": "device_health_summary", "device_id": 999999}),
+            failing,
+            failing,
+            "两次都失败",
+            "不该被读到",
+        ]
+    )
+
+    out = await build_agent_graph(llm=llm, session_factory=tool_db).ainvoke(
+        new_agent_state("看不存在的设备")
+    )
+
+    assert [entry["status"] for entry in out["tool_inputs"]] == [FAILED, FAILED]
+    assert out["tool_round"] == 2
+    assert len(llm.requests) == 4
+    assert sum("失败：DeviceNotFoundError" in error for error in out["errors"]) == 2
+    assert any("连续两轮（1-2）未成功执行任何工具" in error for error in out["errors"])
+    assert out["final_answer"] == "两次都失败"
+
+
+# --- Step 5 D-1：回喂给模型的失败原因 ---------------------------------------
+
+
+async def test_rejected_arguments_tell_the_model_which_field_is_wrong(tool_db):
+    """参数被拒时必须把**字段名和规则**回喂，只给"ValidationError"模型无从纠正。
+
+    断言的是下一轮请求里那条 tool 消息的内容，不是 state 里的字符串——
+    只有真的进了消息，才算闭环。
+    """
+    device_id, _ = await _seeded_device(tool_db)
+    llm = StubLLM(
+        [
+            json.dumps({"intent": "device_health_summary", "device_id": device_id}),
+            tool_calls(("get_device_health_summary", {"device_id": "abc"})),
+            tool_calls(("get_device_health_summary", {"device_id": device_id})),
+            text(""),
+            "纠正后完成",
+        ]
+    )
+
+    await build_agent_graph(llm=llm, session_factory=tool_db).ainvoke(new_agent_state("看健康"))
+
+    feedback = [m for m in llm.requests[2]["messages"] if m["role"] == "tool"][0]["content"]
+    assert feedback.startswith("参数不合法：")
+    assert "device_id" in feedback
+    assert "Input should be a valid integer" in feedback
+    assert "ValidationError" not in feedback, "有字段级原因时不需要再给异常类名"
+
+
+async def test_failed_tool_tells_the_model_the_exception_type(tool_db):
+    """工具真抛错时，回喂内容不能只是"执行失败"四个字。"""
+    await _seeded_device(tool_db)
+    llm = StubLLM(
+        [
+            json.dumps({"intent": "device_health_summary", "device_id": 999999}),
+            tool_calls(("get_device_health_summary", {"device_id": 999999})),
+            text(""),
+            "设备不存在",
+        ]
+    )
+
+    await build_agent_graph(llm=llm, session_factory=tool_db).ainvoke(new_agent_state("看不存在的设备"))
+
+    feedback = [m for m in llm.requests[2]["messages"] if m["role"] == "tool"][0]["content"]
+    assert feedback == "执行失败：DeviceNotFoundError"
+
+
+async def test_non_validation_failure_never_echoes_exception_text(monkeypatch, tool_db):
+    """脱敏边界：非 ValidationError 只给类型名，绝不把 str(exc) 发回模型。
+
+    用一个带假 DSN 的异常来验——这条测的是"分类处理"里另一半边，
+    不能因为放开了 pydantic 详情就顺手放开所有异常文本。
+    """
+    fake_dsn = "postgresql://fake_user:fake_pw@fake-host:5432/fake_db"
+
+    async def exploding_fn(**kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError(fake_dsn)
+
+    boom = ToolSpec(
+        name="get_device_health_summary",
+        description="x",
+        params_model=DeviceIdParams,
+        fn=exploding_fn,
+    )
+    monkeypatch.setattr(nodes_module, "resolve", lambda name: boom if name == boom.name else None)
+    llm = StubLLM(
+        [
+            json.dumps({"intent": "device_health_summary", "device_id": 3}),
+            tool_calls(("get_device_health_summary", {"device_id": 3})),
+            text(""),
+            "失败了",
+        ]
+    )
+
+    out = await build_agent_graph(llm=llm, session_factory=tool_db).ainvoke(new_agent_state("看健康"))
+
+    assert out["tool_inputs"][0]["result"] == "执行失败：RuntimeError"
+    assert fake_dsn not in json.dumps(out, ensure_ascii=False, default=str)
+
+
+def test_failure_detail_caps_field_list_and_drops_input_values():
+    """多字段错误只列前 3 条；且绝不出现 pydantic 的 input_value= 片段。"""
+
+    class FiveFields(BaseModel):
+        a: int
+        b: int
+        c: int
+        d: int
+        e: int
+
+    try:
+        FiveFields.model_validate({"a": "x", "b": "x", "c": "x", "d": "x", "e": "x"})
+        raise AssertionError("上面的校验应当失败")
+    except ValidationError as exc:
+        detail = _failure_detail(exc)
+
+    assert detail.count("Input should be a valid integer") == 3
+    assert "另有 2 项未列出" in detail
+    assert "input_value" not in detail
+    assert _failure_detail.__doc__  # 分级理由写在函数文档里，别丢
+
+
+def test_failure_detail_for_plain_exception_is_type_name_only():
+    assert _failure_detail(ZeroDivisionError("boom")) == "ZeroDivisionError"
+    assert _failure_detail(DeviceCodeNotFoundError("A-007")) == "DeviceCodeNotFoundError"
 
 
 # --- 守卫 ------------------------------------------------------------------

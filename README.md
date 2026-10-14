@@ -68,7 +68,7 @@ flowchart TD
     style Cross fill:#f0f0f0
 ```
 
-## 快速开始（Day 1-6：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基 + LangGraph 图 + Tool Calling）
+## 快速开始（Day 1-7：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基 + LangGraph 图 + Tool Calling + 可靠性审计）
 
 ### 环境要求
 
@@ -434,7 +434,7 @@ Day 5 的 executor 按 `plan` 里的步骤名查表执行；Day 6 起**由模型
   → resolve(name) 查注册表        不在表里 = 未注册，判高风险，不执行
   → spec.risk 判风险              high = 拒绝执行，判高风险
   → json.loads(arguments)         解析失败 = 参数不合法
-  → params_model.model_validate   校验失败 = 记 REJECTED，回喂错误让模型纠正一次
+  → params_model.model_validate   校验失败 = 记 REJECTED，把字段级原因回喂给模型
   → spec.fn(**params, session_factory=...)   只有全过才真执行
 ```
 
@@ -480,7 +480,64 @@ round3 不再请求工具 → analysis；errors=[]
 ```
 结论用只读 SQL 交叉核对过：`A-007 → id 7 / warning / 79.33 / 近 30 天 2 条告警 / 0 个未完成工单`，与模型的中文总结逐字一致。这条冒烟证明的是协议与回喂（`tools=` 被接受、`arguments` 是 JSON 字符串、模型能看见并使用上一轮结果），桩测不到这一半；它**不证明**准确率，也没覆盖"真实参数被拒后纠正"和"真实高风险请求被拦"两条路径。
 
-**一个已知未修的潜伏缺陷**：`_to_tool_messages()` 目前把每条 `ToolTurn` 渲染成"一条 assistant 消息 + 一个 tool_call + 一条 tool 消息"。协议要求同一轮多个调用时应是**一条 assistant 消息带 N 个 tool_calls、后跟 N 条 tool 消息**。今天模型每轮只发一个调用所以没暴露；一旦某轮返回多个调用（或打开 `parallel_tool_calls`），历史配对就会错位、端点可能直接 400。修法很小（`tool_inputs` 里已有 `round`，按轮分组即可），但应先写一条"单轮两个调用"的用例把问题复现出来再修。
+### Tool Calling 可靠性（Day 7：只审计，不扩功能）
+
+Day 6 那一节里提到的消息重建修复，细节集中放在这里；连同 Day 7 审计的结论一并记录。
+
+**修了两个真实缺陷，都没有改变功能边界：**
+
+1. **消息重建**。`_to_tool_messages()` 原先把每条 `ToolTurn` 渲染成"一条 assistant 消息 + 一个 tool_call + 一条 tool 消息"，而协议要求同一轮的 N 个调用是**一条 assistant 带 N 个 tool_calls、后跟 N 条 tool 消息**。修法是给 `ToolTurn` 增加 `round_no` 分组键 + `groupby` 按相邻轮次合并；`tool_inputs` 本来就有 `round`，**State schema 未变**。刻意不做排序：同轮必然相邻，排序会悄悄掩盖"记录顺序不等于调用顺序"这类问题。
+2. **回喂原因（D-1）**。`FAILED` 的 `result` 原本是常量 `"执行失败"`，而 `result` 正是回喂给模型的内容——工具真抛错时模型只看见四个字，**纠正闭环在最常见失败路径上是断的**。现在按异常类型分级：`ValidationError` 给字段级 `loc: msg`（如 `device_id: Input should be a valid integer, unable to parse string as an integer`），其它异常仍只给类型名。
+   **刻意不用 `str(exc)`**：pydantic 会附上 `input_value=...`，等于把模型自己的输入抄回去白占上下文；而驱动与 SDK 的异常文本可能带连接信息。这条边界由 `test_non_validation_failure_never_echoes_exception_text` 用假 DSN 反向锁住——**放开了 pydantic 那一半，不能顺手放开全部**。
+
+**为什么 Day 6 真机冒烟没发现这两个**（两个不同原因，都值得记住）：消息重建是因为模型每轮恰好只发一个调用，错误形状与正确形状在 n=1 时**完全等价**；回喂原因是模型一次就把参数填对了，`FAILED` / `REJECTED` 分支**从未被真实触发过**。共同教训：**冒烟通过只证明走到的路径没坏，不证明没走到的路径是对的。**
+
+**修复方式是先红后改**：`tests/test_tool_message_reconstruction.py` 先只写用例，在当前代码上跑出 `assert 2 == 1`（两条 assistant 消息）确凿复现，再动 `llm.py`。
+
+**状态机是闭合的。** `test_state_machine_edges_are_exactly_the_intended_set` 断言边集**恰好等于**下面这 12 条——任何新增边（旁路、捷径、顺手加的 fallback）都必须显式改动这个集合才会红：
+
+```
+__start__    → intent
+intent       → { planner | analysis }
+planner      → { risk_check | analysis }
+risk_check   → { executor | confirm_gate }
+executor     → { executor | confirm_gate | analysis }   ← 唯一的环，出度 3
+confirm_gate → analysis                                 ← 出度 1，单向，回不去 executor
+analysis     → __end__
+```
+
+回环被三层夹住，且顺序有优先级：`risk_level=high` 直接踢出 → 连续两轮无成功执行即停 → `MAX_TOOL_ROUNDS=4` 硬截。最外层还有绑进图的 `recursion_limit=16`，但那只是兜底——LangGraph 1.2.15 的默认值是 10007，不能当主防线。
+
+**当前 Tool Calling 的支持范围**：
+
+- 支持：模型从 2 个只读工具里自选自填；单轮多调用；跨轮串联（`code → id → health`）；参数错误与执行异常的分级回喂；未注册工具与高风险工具的双重拒绝。
+- 不支持：任何写操作工具（注册表里没有条目）、`parallel_tool_calls`（未打开）、超出"选工具+填参数"的自主规划、跨会话记忆、HTTP 入口。
+
+**未解决风险（按优先级）**：
+
+| 编号 | 风险 | 现状 |
+|---|---|---|
+| R1 | **上下文重放**：每轮把全部历史 `result` 重发。实测单条 5KB、每轮 2 调用时请求体 `11KB → 41KB`。当前两个工具都是百字节级，风险**低** | 升级触发：单结果 >2KB / 工具 >6 个 / 轮数 >8 / 打开 parallel |
+| D-2 | `errors` 与 `tool_inputs` 没有 `call_id` 关联，同轮多调用时错误归属靠字符串前缀 | 记录，未修 |
+| D-3 | `errors` 混装"全局事件"（轮数上限）与"单调用详情"（失败原因）两种职责 | 记录，未修 |
+| D-4 | `plan` 已是 `intent` 的纯函数，完全冗余 | 不现在删，等下次 State 变更一并清理 |
+| R3/R6 | `call_id` 为空或同轮重复时**没有任何校验**，原样透传（`_turns_from_state` 缺 id 会兜成空串） | 按决定保持现状，由两条"记录当前行为"的用例钉住 |
+| R5 | 模型同时给出 `content` 与 `tool_calls` 时，`content` 被丢弃 | 未修；做流式展示思考过程时这是第一个要动的点 |
+| R7 | `status` 是裸字符串 | **决定不加 Enum**：`str` 子类仍与裸串相等，只防定义处拼错、防不住 5 处写入，而写入点已全部被测试逐字覆盖 |
+| D-1（已修，**效果未证实**） | 字段级回喂确实发出去了，但真机上没测出它比修前更好 | 见下方"真机对照结果"；不要再靠注入法验证 |
+| — | 意图与参数**准确率**未评测；prompt injection 抵抗无法用测试证明 | 未覆盖 |
+
+#### D-1 的真机对照结果（为什么"修好了"不等于"有用"）
+
+修完之后跑了一次带对照的真机冒烟：注入坏参数 `{"device_id": "7号机"}`，两臂唯一的差别是回喂文本——一臂是修后的字段级 `device_id: Input should be a valid integer...`，另一臂退回修前的 `参数不合法：ValidationError`（对照臂第一版把记录写在了替换之前，等于没证明对照生效，修正后重跑确认短文本确实发出）。
+
+**结果：两臂轨迹完全一致，都没有回到 `{"device_id": 7}`**，而是改调 `get_device_by_code("7号机")` → `DeviceCodeNotFoundError` → 第 2 轮被 stall 截停。**n=1，无差异，收益未证实。**
+
+更要紧的是**这个方法本身无效**：注入的坏参数会以"模型自己发的"身份进入历史，模型于是去圆一个它从没犯过的错——它推断"7号机"是设备编号，从它的视角看完全合理（真实编号格式是 `A-007`，所以结论是错的）。这测的是"模型多会自我圆场"，不是"回喂质量多有用"。而且两臂第一轮选的指令工具就不相同，基线本身不可比。**要回答"回喂质量有没有用"，需要自然产生坏参数的模糊提问 + 每臂 N 次采样 + 纠正成功率，属独立的评测工作。**
+
+反向的正向结论留在这里，因为它是这次冒烟真正的产出：**强制失败下系统行为诚实** —— 两次失败都留痕（`rejected_args` → `failed`）、stall 准点截停（没有白烧到 `MAX_TOOL_ROUNDS`）、零越权执行，且最终回答明确写"未能获取 7 号机的健康状态信息"并列出原因，**没有编造**该设备真实存在的 `79.33 / 2 条告警` 那组数值。
+
+**不引入 `ToolResult` 的理由**（Step 5 结论）：D-1～D-4 没有一条需要新数据类型就能解决；State schema 一改会牵动三个测试文件与多处文档，而收益只是给已有字段换名。真正的触发条件是"上流式（需要 `success`/`timestamp` 给前端）"或"加大结果量 Tool（需要 `truncated` 标记）"，二者都还没到。
 
 ### 测试
 
@@ -496,7 +553,7 @@ round3 不再请求工具 → analysis；errors=[]
 python -m pytest -v
 ```
 
-最近一次全量运行结果：**184 passed, 0 failed, 0 skipped**（= 99 条业务/API 基线 + 19 条 Day 4 Agent 地基 + 43 条 Day 5/6 图用例 + 23 条 Day 6 Tool Calling 用例；该结果已实际验证，仅代表本次运行）。
+最近一次全量运行结果：**208 passed, 0 failed, 0 skipped**（= 99 条业务/API 基线 + 19 条 Day 4 Agent 地基 + 43 条 Day 5/6 图用例 + 33 条 Day 6/7 Tool Calling + 14 条 Day 7 消息重建；该结果已实际验证，仅代表本次运行）。
 
 夹具分两种会话语义，写新测试前先确认自己需要哪一种：
 
@@ -578,7 +635,8 @@ tests/
 ├── test_agent_foundation.py      # Agent 地基：状态契约 / Tool 分层 / LLM 配置（19 例）
 ├── _llm_stub.py                # 桩 LLM 客户端：可演 text / tool_calls，零网络
 ├── test_agent_graph.py           # LangGraph 图：条件路由 / 风险闸门 / 失败处理（43 例）
-├── test_tool_calling.py          # Day 6：注册表授权 / 参数校验 / 回环上限（23 例）
+├── test_tool_calling.py          # Day 6/7：注册表授权 / 参数校验 / 回环上限 / 状态机闭合（33 例）
+├── test_tool_message_reconstruction.py # Day 7：消息重建形状与配对不变式（14 例）
 └── test_error_handlers.py        # 异常翻译与凭据不泄露（7 例）
 
 docker-compose.yml       # PostgreSQL 容器
