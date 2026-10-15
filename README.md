@@ -570,13 +570,28 @@ Day 8 Step 0 的扫描发现两处耦合缺陷：`state.py` 的 docstring 把 `t
 - 反向断言在 `tests/test_tool_calling.py::test_get_llm_applies_timeout_and_retries`，同时断言 `isinstance(timeout, OpenAITimeout)` 与 `not isinstance(timeout, HttpxTimeout)`；
 - 两个真类在**收集期**就绑定成模块常量（`from openai import Timeout as OpenAITimeout`），因为运行期 `sys.modules["openai"]` 会被测试桩替换 —— 在桩生效后再 `import openai` 取到的是桩。
 
-**`base_url` 也没有兜底逻辑**（`get_llm()` 原样传 `settings.zhipuai_api_base`，由 AST 用例 `test_get_llm_has_no_hardcoded_endpoint` 锁住"函数体内不得出现任何 URL 字面量"）。但 **SDK 有兜底**：`base_url=None` 会回落到 `OPENAI_BASE_URL` 或 `https://api.openai.com/v1` —— 也就是把智谱的 key 静默发给 OpenAI。所以 `get_llm()` 现在显式拒绝空/纯空白的 `ZHIPUAI_API_BASE`。
-
 **超时与重试的验证方式：本地慢服务器，不打真机。** `tests/test_llm_timeout.py` 起一个"读完请求头就睡 2s 不回复"的 `asyncio.start_server`，把 `zhipuai_api_base` 指过去。核心断言不是"抛了 `APITimeoutError`"，而是**服务器收到几次请求**：`max_retries=1 → 2 次`、`max_retries=0 → 1 次`（SDK 默认的 2 会得到 3 次）。零网络、零费用、可复现，所以永久留在 pytest。
 
 `chat_with_tools()` 的返回值新增 `latency_ms`（带默认值 `0.0`，老构造点不必改）。它只证明"在计时"——`test_chat_with_tools_reports_latency_ms` 用一个 sleep 0.03s 的桩断言 `latency_ms >= 20`，防止它是个恒 0 的占位字段。**刻意不含 `usage` / `finish_reason`**，那属于可观测性 Event 设计。
 
 未覆盖：真实端点上的超时行为未经真机验证（本地服务器证明的是接线，不是智谱侧的响应特性）；`latency_ms` 在真实调用下的量级未采集。
+
+### `base_url` 空值回落（Day 8 独立缺陷修复）
+
+这条不在 Step 2 的授权范围内（那两项是时间上界与重试），但它和超时同源：**都是"配置没配好时，SDK 替你做一个你没要求的决定"**。核查 `get_llm()` 时发现的，按独立缺陷单列。
+
+缺陷：`get_llm()` 把 `settings.zhipuai_api_base` 原样传给 SDK，而 openai 在 `base_url` 为空值时并不报错，它回落到 `OPENAI_BASE_URL`，再回落到 `https://api.openai.com/v1`。触发条件不难满足——`.env` 里留一行 `ZHIPUAI_API_BASE=`（改配置时删掉值但没删掉键）或写成纯空白，pydantic 会把它当成合法的空字符串收下来。后果是**把智谱的 key 静默发给 OpenAI**：拿到的只是一个 401，而 401 的排查方向天然是"key 不对"，几乎不会有人怀疑请求发去了另一个厂商的 host。凭据的落点错了，还错得没有线索。
+
+修法是两道，缺一不可：
+
+1. **运行时 fail closed**：`get_llm()` 在构造客户端前检查 `settings.zhipuai_api_base.strip()`，空/纯空白直接抛 `LLMConfigError("LLM 未配置：ZHIPUAI_API_BASE 为空")`。消息只点配置项名，不回显任何 URL。
+2. **源码层禁字面量**：`tests/test_llm_timeout.py::test_get_llm_has_no_hardcoded_endpoint` 用 AST 断言 `get_llm()` 函数体内不出现任何 URL 字面量，且 `base_url=` 实参必须是 `settings.zhipuai_api_base` 这个属性访问。
+
+为什么两道都要：第 1 道管"值能为空吗"，第 2 道管"值能被硬编码顶掉吗"。只留第 1 道，将来有人在 `get_llm()` 里写 `base_url or "https://api.openai.com/v1"` 作"友好兜底"，检查照样通过——空值从此不再是空值，回落以更隐蔽的方式回来了，而且这次是本项目自己的代码在兜底，比 SDK 的默认更难归因。
+
+对应测试：`test_empty_base_url_is_rejected`（传 `"   "` 必须抛 `LLMConfigError`）、`test_get_llm_has_no_hardcoded_endpoint`。
+
+未覆盖：`OPENAI_BASE_URL` 环境变量在本机是否真的会污染 SDK 行为未做实验（现在的防护是"不给你留空值的机会"，不是"证明污染不会发生"）。
 
 ### 测试
 
