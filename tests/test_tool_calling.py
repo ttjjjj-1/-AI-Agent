@@ -6,18 +6,26 @@
 
 import ast
 import json
+import sys
 from pathlib import Path
+from time import sleep
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from httpx import Timeout as HttpxTimeout  # 真 httpx 0.28，用于反向断言"没传错包"
+from openai import Timeout as OpenAITimeout  # 收集期取真类：跑起来后 sys.modules["openai"] 会被桩替换
 from pydantic import BaseModel, ValidationError
 
 from app.agent import nodes as nodes_module
 from app.agent.graph import build_agent_graph
 from app.agent.nodes import EXECUTED, FAILED, REJECTED, _failure_detail
 from app.agent.state import MAX_TOOL_ROUNDS, AgentState, new_agent_state
+from app.core import llm as llm_module
+from app.core.config import Settings
 from app.core.enums import DeviceStatus
 from app.core.exceptions import DeviceCodeNotFoundError
+from app.core.llm import ToolCallResult, chat_with_tools, get_llm
 from app.tools import registry as registry_module
 from app.tools.device_tools import (
     DeviceCodeParams,
@@ -669,6 +677,95 @@ def test_failure_detail_caps_field_list_and_drops_input_values():
 def test_failure_detail_for_plain_exception_is_type_name_only():
     assert _failure_detail(ZeroDivisionError("boom")) == "ZeroDivisionError"
     assert _failure_detail(DeviceCodeNotFoundError("A-007")) == "DeviceCodeNotFoundError"
+
+
+# --- Step 2：LLM 时间上界与 latency_ms --------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def clear_llm_cache():
+    """get_llm 带 lru_cache，注入不同配置的用例必须从空缓存开始。"""
+    get_llm.cache_clear()
+    yield
+    get_llm.cache_clear()
+
+
+def test_timeout_and_retry_defaults_are_bounded():
+    fields = Settings.model_fields
+    assert fields["llm_connect_timeout_s"].default == 5.0
+    assert fields["llm_read_timeout_s"].default == 60.0
+    assert fields["llm_max_retries"].default == 1
+    # 存在的意义就是压过 SDK 默认值，否则这三项配置是装饰品
+    assert fields["llm_read_timeout_s"].default < 600
+    assert fields["llm_max_retries"].default < 2
+
+
+@pytest.mark.parametrize("bad", [0, 0.0, -1, -0.5])
+def test_timeout_config_rejects_non_positive_values(bad):
+    """read=0 在 httpx 语义里是"不设超时"，不是"立刻超时"。
+
+    一个手滑的 0 会把保护反向变成无界等待，所以宁可在启动阶段就拒绝。
+    """
+    with pytest.raises(ValidationError):
+        Settings(llm_read_timeout_s=bad)
+    with pytest.raises(ValidationError):
+        Settings(llm_connect_timeout_s=bad)
+
+
+def test_llm_max_retries_allows_zero():
+    """retries=0 是合法选择（失败立刻上抛，不静默重试），所以只用 ge=0 不用 gt=0。"""
+    assert Settings(llm_max_retries=0).llm_max_retries == 0
+
+
+def test_get_llm_applies_timeout_and_retries(monkeypatch):
+    captured: dict[str, Any] = {}
+
+    class StubClient:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=StubClient))
+    monkeypatch.setattr(
+        llm_module,
+        "get_settings",
+        lambda: Settings(
+            zhipuai_api_key="fake-key",
+            llm_connect_timeout_s=1.5,
+            llm_read_timeout_s=7.5,
+            llm_max_retries=0,
+        ),
+    )
+
+    get_llm()
+
+    timeout = captured["timeout"]
+    assert (timeout.connect, timeout.read, timeout.write, timeout.pool) == (1.5, 7.5, 7.5, 7.5)
+    assert captured["max_retries"] == 0
+    assert captured["api_key"] == "fake-key", "SecretStr 必须解包成真值传下去"
+    # 必须是 openai 自己认得的那个 Timeout：本环境同时装着 httpx 0.28 与 httpx2 2.13，
+    # 传错包的 Timeout 不会报错，只会在真正需要超时的时候静默失效。
+    assert isinstance(timeout, OpenAITimeout)
+    assert not isinstance(timeout, HttpxTimeout)
+
+
+async def test_chat_with_tools_reports_latency_ms():
+    base = StubLLM([""])
+
+    def create(**kwargs: Any) -> Any:
+        sleep(0.03)
+        return base.chat.completions.create(**kwargs)
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    result = await chat_with_tools(client, system="s", user="u", tools=TOOL_SCHEMAS, model="m")
+
+    assert isinstance(result.latency_ms, float)
+    assert result.latency_ms >= 20.0, "latency 必须真的在计时，而不是恒为 0 的占位字段"
+
+
+def test_tool_call_result_latency_has_default():
+    """带默认值：老的构造点（含桩）不必跟着改。"""
+    assert ToolCallResult(content="", tool_calls=()).latency_ms == 0.0
 
 
 # --- 守卫 ------------------------------------------------------------------

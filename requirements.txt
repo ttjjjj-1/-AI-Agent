@@ -6,6 +6,7 @@ sqlalchemy[asyncio]>=2.0
 asyncpg>=0.29
 alembic>=1.13
 openai>=1.40
+httpx2>=2.13
 langgraph>=1.2
 
 pytest>=8.2

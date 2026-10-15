@@ -218,7 +218,14 @@ def test_secretstr_hides_key_in_repr():
 
 
 def _fake_settings(api_key: SecretStr | None) -> SimpleNamespace:
-    return SimpleNamespace(zhipuai_api_key=api_key, zhipuai_api_base=FAKE_BASE)
+    # Day 8 起 get_llm() 还要读三个时间上界，桩配置必须跟着契约走。
+    return SimpleNamespace(
+        zhipuai_api_key=api_key,
+        zhipuai_api_base=FAKE_BASE,
+        llm_connect_timeout_s=5.0,
+        llm_read_timeout_s=60.0,
+        llm_max_retries=1,
+    )
 
 
 @pytest.mark.parametrize("api_key", [None, SecretStr("")])
@@ -248,8 +255,8 @@ async def test_get_llm_is_the_only_construction_point(monkeypatch):
     calls: list[dict] = []
 
     class StubClient:
-        def __init__(self, api_key: str, base_url: str) -> None:
-            calls.append({"api_key": api_key, "base_url": base_url})
+        def __init__(self, **kwargs: object) -> None:
+            calls.append(kwargs)
 
     monkeypatch.setattr(llm_module, "get_settings", lambda: _fake_settings(SecretStr(FAKE_KEY)))
     monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=StubClient))
@@ -257,7 +264,10 @@ async def test_get_llm_is_the_only_construction_point(monkeypatch):
     client = get_llm()
 
     assert isinstance(client, StubClient)
-    assert calls == [{"api_key": FAKE_KEY, "base_url": FAKE_BASE}]
+    assert calls[0]["api_key"] == FAKE_KEY
+    assert calls[0]["base_url"] == FAKE_BASE
+    # Day 8：时间上界必须由 get_llm 传给客户端，否则三项配置就是装饰品
+    assert {"timeout", "max_retries"} <= set(calls[0])
     assert get_llm() is client  # lru_cache：同一进程复用同一个客户端
 
 

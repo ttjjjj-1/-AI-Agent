@@ -539,6 +539,45 @@ analysis     → __end__
 
 **不引入 `ToolResult` 的理由**（Step 5 结论）：D-1～D-4 没有一条需要新数据类型就能解决；State schema 一改会牵动三个测试文件与多处文档，而收益只是给已有字段换名。真正的触发条件是"上流式（需要 `success`/`timestamp` 给前端）"或"加大结果量 Tool（需要 `truncated` 标记）"，二者都还没到。
 
+### tool_inputs 契约收紧（Day 8 Step 1）
+
+Day 8 Step 0 的扫描发现两处耦合缺陷：`state.py` 的 docstring 把 `tool_inputs` 条目写成 `{"tool", "args"}` 且声称"与 `tool_calls` 同序"（实现是 `{round, call_id, tool, args_raw, status, result}`，且 BLOCKED 分支只写 `tool_inputs` 不写 `tool_calls`），而 `_turns_from_state` 五个键全用 `.get(key, 默认)`。合起来的效果是：**注释教人写错键名，代码对缺键一声不吭**。
+
+未改动前先取证：任一缺失都静默返回一条空壳 `ToolTurn`，其中缺 `round` 会变成 `round_no=0` 从而悄悄破坏消息分组；照旧注释写 `args` 会得到 `arguments=""`。
+
+现在：`TOOL_INPUT_KEYS` 声明六把键，缺任一把抛 `ToolInputMalformedError`（定义在 `state.py` —— 契约的定义者就是违约的裁判；**不放 `app/core/exceptions.py`**，那里是"Service 抛、API 翻译成 HTTP"的领域异常之家）。选自定义异常而非裸 `KeyError` 的理由：① 消息要带条目索引，8 条 entry 时裸 KeyError 无法定位；② `pytest.raises(KeyError)` 会被任何其它字典访问满足，测试可能因错误的原因假绿。
+
+**刻意保持现状**：键存在但值为空串仍然允许（Day 7 已决定不校验空 `call_id`）。这条边界由 `test_empty_string_values_are_still_accepted` 钉住，防止下次有人把"必填"顺手扩成"非空"。
+
+漂移防护做成了机器可校验的：`test_state_docstring_lists_exactly_the_real_keys` 比对 docstring 里的键集合与 `TOOL_INPUT_KEYS`；`test_executor_entry_matches_declared_contract` 真跑一次 executor 断言产出条目键集合；`test_every_branch_records_status_and_result` 用 AST 确认五个出口分支全都写了 `status+result`（D-1 当初就是漏了这一处）。
+
+### LLM 时间上界与重试（Day 8 Step 2）
+
+`get_llm()` 之前用的是 openai SDK 默认值，实测：`read=600s`、`max_retries=2` —— 单次调用最坏 3×600s ≈ **30 分钟**，而 executor 最多 4 轮，整轮没有可用上界。这是全链路唯一无界等待点。
+
+现在由配置决定（`app/core/config.py`，纯追加）：
+
+| 变量 | 默认 | 约束 |
+|---|---|---|
+| `LLM_CONNECT_TIMEOUT_S` | `5.0` | `gt=0` |
+| `LLM_READ_TIMEOUT_S` | `60.0` | `gt=0` |
+| `LLM_MAX_RETRIES` | `1` | `ge=0` |
+
+**`gt=0` 不是形式主义**：`read=0` 在 httpx 语义里是"不设超时"而不是"立刻超时"，一个手滑的 0 会把保护反向变成无界等待，所以宁可在启动阶段拒绝。`retries=0` 是合法选择（失败立刻上抛、不静默重试），所以只 `ge=0`。
+
+**⚠️ 坑位记录：openai 3.29 的 `Timeout` 来自 `httpx2`，不是 `httpx`。** 实测 `openai._base_client` 里只有 `httpx2` 这个名字，而本环境同时装着 `httpx 0.28.1` 与 `httpx2 2.13.1`。**传错包的 `Timeout` 不会报错，只会在真正需要超时的时候静默失效** —— 这类"错了但不红"的坑必须靠断言堵：
+
+- 反向断言在 `tests/test_tool_calling.py::test_get_llm_applies_timeout_and_retries`，同时断言 `isinstance(timeout, OpenAITimeout)` 与 `not isinstance(timeout, HttpxTimeout)`；
+- 两个真类在**收集期**就绑定成模块常量（`from openai import Timeout as OpenAITimeout`），因为运行期 `sys.modules["openai"]` 会被测试桩替换 —— 在桩生效后再 `import openai` 取到的是桩。
+
+**`base_url` 也没有兜底逻辑**（`get_llm()` 原样传 `settings.zhipuai_api_base`，由 AST 用例 `test_get_llm_has_no_hardcoded_endpoint` 锁住"函数体内不得出现任何 URL 字面量"）。但 **SDK 有兜底**：`base_url=None` 会回落到 `OPENAI_BASE_URL` 或 `https://api.openai.com/v1` —— 也就是把智谱的 key 静默发给 OpenAI。所以 `get_llm()` 现在显式拒绝空/纯空白的 `ZHIPUAI_API_BASE`。
+
+**超时与重试的验证方式：本地慢服务器，不打真机。** `tests/test_llm_timeout.py` 起一个"读完请求头就睡 2s 不回复"的 `asyncio.start_server`，把 `zhipuai_api_base` 指过去。核心断言不是"抛了 `APITimeoutError`"，而是**服务器收到几次请求**：`max_retries=1 → 2 次`、`max_retries=0 → 1 次`（SDK 默认的 2 会得到 3 次）。零网络、零费用、可复现，所以永久留在 pytest。
+
+`chat_with_tools()` 的返回值新增 `latency_ms`（带默认值 `0.0`，老构造点不必改）。它只证明"在计时"——`test_chat_with_tools_reports_latency_ms` 用一个 sleep 0.03s 的桩断言 `latency_ms >= 20`，防止它是个恒 0 的占位字段。**刻意不含 `usage` / `finish_reason`**，那属于可观测性 Event 设计。
+
+未覆盖：真实端点上的超时行为未经真机验证（本地服务器证明的是接线，不是智谱侧的响应特性）；`latency_ms` 在真实调用下的量级未采集。
+
 ### 测试
 
 开发数据库为 `smartops`，测试数据库为 `smartops_test`。测试夹具在运行时会依次：
@@ -553,7 +592,7 @@ analysis     → __end__
 python -m pytest -v
 ```
 
-最近一次全量运行结果：**208 passed, 0 failed, 0 skipped**（= 99 条业务/API 基线 + 19 条 Day 4 Agent 地基 + 43 条 Day 5/6 图用例 + 33 条 Day 6/7 Tool Calling + 14 条 Day 7 消息重建；该结果已实际验证，仅代表本次运行）。
+最近一次全量运行结果：**236 passed, 0 failed, 0 skipped**（各文件实测：业务/API 基线 99、Day 4 地基 19、Day 5/7 图 43、Day 6/7/8 Tool Calling 42、Day 7 消息重建 14、Day 8 State 契约 13、Day 8 超时 6；该结果已实际验证，仅代表本次运行）。
 
 夹具分两种会话语义，写新测试前先确认自己需要哪一种：
 

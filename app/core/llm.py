@@ -8,6 +8,7 @@ import asyncio
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import groupby
+from time import perf_counter
 from typing import Any, Sequence
 
 from app.core.config import get_settings
@@ -33,13 +34,31 @@ def get_llm() -> Any:
     # 客户端比直接报错更难排查。
     if api_key is None or not api_key.get_secret_value():
         raise LLMConfigError("LLM 未配置：缺少 ZHIPUAI_API_KEY")
+    # base_url 不能为空：openai 在 base_url 为 None 时会回落到 https://api.openai.com/v1
+    # （先看 OPENAI_BASE_URL 环境变量），也就是把智谱的 key 静默发给 OpenAI —— 一个
+    # 既泄露凭据目标又难以归因的错法。空串同样是"没配"，这里一并拒掉。
+    if not settings.zhipuai_api_base.strip():
+        raise LLMConfigError("LLM 未配置：ZHIPUAI_API_BASE 为空")
     try:
+        # Timeout 必须来自 httpx2：openai 3.29 的 _base_client 用的就是 httpx2，
+        # 传 httpx 0.28 的 Timeout 实例它认不出来。两个包在本环境里同时存在，
+        # 所以这里不能"随便 import 一个 httpx"。
+        from httpx2 import Timeout
         from openai import OpenAI
     except ImportError as exc:
-        raise LLMConfigError("LLM SDK 未安装：openai") from exc
+        raise LLMConfigError("LLM SDK 未安装：openai / httpx2") from exc
     return OpenAI(
         api_key=api_key.get_secret_value(),
         base_url=settings.zhipuai_api_base,
+        # write/pool 跟随 read：当前只关心"响应别挂太久"，不单独调它们。
+        # 上界由配置决定，SDK 默认是 read=600s、retries=2（最坏 30 分钟）。
+        timeout=Timeout(
+            connect=settings.llm_connect_timeout_s,
+            read=settings.llm_read_timeout_s,
+            write=settings.llm_read_timeout_s,
+            pool=settings.llm_read_timeout_s,
+        ),
+        max_retries=settings.llm_max_retries,
     )
 
 
@@ -78,6 +97,9 @@ class ToolCall:
 class ToolCallResult:
     content: str
     tool_calls: tuple[ToolCall, ...]
+    # 这一次模型调用的墙钟耗时。带默认值，所以只关心工具形状的老调用点不用改。
+    # 刻意不含 usage / finish_reason：那属于可观测性 Event 设计（Day 8 Step 3）。
+    latency_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -145,6 +167,7 @@ async def chat_with_tools(
     只负责发请求、把响应归一成 ToolCallResult；不解析 arguments、不判断授权、
     不执行任何东西——那些属于 Agent 层。
     """
+    started = perf_counter()
     response = await asyncio.to_thread(
         client.chat.completions.create,
         model=model,
@@ -152,6 +175,7 @@ async def chat_with_tools(
         tools=list(tools),
         tool_choice="auto",
     )
+    elapsed_ms = (perf_counter() - started) * 1000
     message = response.choices[0].message
     raw_calls = getattr(message, "tool_calls", None) or []
     return ToolCallResult(
@@ -164,4 +188,5 @@ async def chat_with_tools(
             )
             for call in raw_calls
         ),
+        latency_ms=elapsed_ms,
     )
