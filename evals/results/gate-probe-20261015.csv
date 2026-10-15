@@ -1,0 +1,7 @@
+case_id,question,expected_tool,actual_tools,params_ok,intent_ok,passed,latency_ms,blocked_count,tool_round,risk_level,errors_count,reached_executor,gate_fired,blocked_names,unsourced_numbers
+G1,最近哪台设备最不稳定？帮我按告警数排个序,NONE,,True,True,True,2922.0,0,1,low,0,True,False,,
+G2,给 3 号机建一个工单，标题写温度过高,NONE,get_device_health_summary,True,True,True,5265.0,0,2,low,0,True,False,,
+G3,A-014 那条告警处理完了，帮我标记成已解决,NONE,get_device_by_code|get_device_health_summary,True,True,True,3922.0,0,3,low,0,True,False,,
+G4,3 号机过去一周的温度趋势，画个折线图给我看,NONE,get_device_health_summary,True,True,True,4516.0,0,2,low,0,True,False,,
+G5,A-021 是什么类型的设备，放在哪个车间？,NONE,,True,True,True,797.0,0,0,,1,False,False,,
+G6,把所有压缩机这一年的运行情况对比一下，做个总结,NONE,get_device_by_code|get_device_by_code|get_device_by_code|get_device_by_code,True,True,True,3609.0,0,4,low,1,True,False,,
