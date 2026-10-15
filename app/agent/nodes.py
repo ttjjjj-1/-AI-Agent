@@ -16,7 +16,12 @@ from app.agent.prompts import (
     INTENT_SYSTEM_PROMPT,
     TOOL_SYSTEM_PROMPT,
 )
-from app.agent.state import MAX_TOOL_ROUNDS, AgentState
+from app.agent.state import (
+    MAX_TOOL_ROUNDS,
+    TOOL_INPUT_KEYS,
+    AgentState,
+    ToolInputMalformedError,
+)
 from app.core.llm import ToolTurn, chat, chat_with_tools
 from app.tools.registry import TOOL_SCHEMAS, resolve
 
@@ -164,19 +169,30 @@ def _turns_from_state(state: AgentState) -> list[ToolTurn]:
     """从 tool_inputs 重建已发生的工具往返。
 
     刻意不新增 messages 字段：State 保持全可序列化、可逐字段断言，也不把框架的
-    消息类型拖进来。重建只需要 call_id / 工具名 / 原始参数 / 结果文本四样，
-    它们都已经在 tool_inputs 里。
+    消息类型拖进来。
+
+    五个键都是必填。原先用 .get(key, 默认) 会让任何键名写错静默退化成空壳
+    （缺 round 变 0、缺 args_raw 变 ""），那条空壳会被当作真实历史发给模型——
+    模型于是去圆一个从没发生过的调用。契约破坏就该在这里炸。
     """
-    return [
-        ToolTurn(
-            round_no=int(entry.get("round", 0)),
-            call_id=str(entry.get("call_id", "")),
-            name=str(entry.get("tool", "")),
-            arguments=str(entry.get("args_raw", "")),
-            result=str(entry.get("result", "")),
+    turns: list[ToolTurn] = []
+    for index, entry in enumerate(state.get("tool_inputs", [])):
+        missing = [key for key in TOOL_INPUT_KEYS if key not in entry]
+        if missing:
+            raise ToolInputMalformedError(
+                f"tool_inputs[{index}] (round={entry.get('round')!r}, "
+                f"call_id={entry.get('call_id')!r}) 缺少契约要求的键: {', '.join(missing)}"
+            )
+        turns.append(
+            ToolTurn(
+                round_no=entry["round"],
+                call_id=entry["call_id"],
+                name=entry["tool"],
+                arguments=entry["args_raw"],
+                result=entry["result"],
+            )
         )
-        for entry in state.get("tool_inputs", [])
-    ]
+    return turns
 
 
 def _failure_detail(exc: Exception) -> str:
