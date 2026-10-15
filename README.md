@@ -517,15 +517,24 @@ analysis     → __end__
 
 | 编号 | 风险 | 现状 |
 |---|---|---|
-| R1 | **上下文重放**：每轮把全部历史 `result` 重发。实测单条 5KB、每轮 2 调用时请求体 `11KB → 41KB`。当前两个工具都是百字节级，风险**低** | 升级触发：单结果 >2KB / 工具 >6 个 / 轮数 >8 / 打开 parallel |
+| R1 | **上下文重放**：每轮把全部历史 `result` 重发。实测单条 5KB、每轮 2 调用时请求体 `11KB → 41KB`。当前两个工具都是百字节级，风险**低** | 缓解方案**已选定未实施**（两条视图 + 回喂压缩，见"流式前置设计"一节）。升级触发：单结果 >2KB / 工具 >6 个 / 轮数 >8 / 打开 parallel。**注意触发线会被"做流式那天"顺手越过，不是慢慢长到** |
 | D-2 | `errors` 与 `tool_inputs` 没有 `call_id` 关联，同轮多调用时错误归属靠字符串前缀 | 记录，未修 |
 | D-3 | `errors` 混装"全局事件"（轮数上限）与"单调用详情"（失败原因）两种职责 | 记录，未修 |
 | D-4 | `plan` 已是 `intent` 的纯函数，完全冗余 | 不现在删，等下次 State 变更一并清理 |
 | R3/R6 | `call_id` 为空或同轮重复时**没有任何校验**，原样透传（`_turns_from_state` 缺 id 会兜成空串） | 按决定保持现状，由两条"记录当前行为"的用例钉住 |
-| R5 | 模型同时给出 `content` 与 `tool_calls` 时，`content` 被丢弃 | 未修；做流式展示思考过程时这是第一个要动的点 |
+| R5 | 模型同时给出 `content` 与 `tool_calls` 时，`content` 被丢弃。**Day 8 Step 5 查出它有两个后果**：① 前端拿不到模型的叙述（`ToolCallResult.content` 有产出、零消费者）；② 重建历史时 `content` 被硬写成 `None`（`app/core/llm.py:138`），下一轮模型看不见自己上一轮说过什么 | **决策已定、未实施**：先进事件（Step 3 §5 第 4 条）、暂不进 State；"回喂给模型"的收益目前没有证据，等第二轮评测再判 |
 | R7 | `status` 是裸字符串 | **决定不加 Enum**：`str` 子类仍与裸串相等，只防定义处拼错、防不住 5 处写入，而写入点已全部被测试逐字覆盖 |
 | D-1（已修，**效果未证实**） | 字段级回喂确实发出去了，但真机上没测出它比修前更好 | 见下方"真机对照结果"；不要再靠注入法验证 |
-| — | 意图与参数**准确率**未评测；prompt injection 抵抗无法用测试证明 | 未覆盖 |
+| **G-1** | **越界闸门真机零覆盖**：Day 8 的 10 条 baseline 里，模型一次都没有胡编工具名，`status=blocked` 触发 **0/2**。这条安全路径目前**只有桩测试的证据，没有真机的证据** | 未解决。**Step 4 第二轮的第一个目标**（见"评测 baseline"一节），不是"以后再说" |
+| — | prompt injection 抵抗无法用测试证明 | 未覆盖 |
+
+**Day 8 已修的编号留档**（避免下次重复排查同一件事）：
+
+| 编号 | 修了什么 | 落在哪 |
+|---|---|---|
+| N-1 | LLM 无时间上界（SDK 默认 `read=600s`、`retries=2`，最坏单调用 ≈30 分钟） | 三项配置 + `Timeout`/`max_retries`，本地慢服务器证明 `retries=1 → 服务器收 2 次请求` |
+| N-2 | `state.py` docstring 把 `tool_inputs` 键名写成 `{tool, args}` 并谎称与 `tool_calls` 同序 | 文档对齐 + 3 条漂移防护用例（docstring 键集合 ↔ `TOOL_INPUT_KEYS` ↔ executor 真实产出） |
+| N-3 | `_turns_from_state` 五键全用 `.get(默认)`，缺键静默造空壳 `ToolTurn`（缺 `round` 会变成 0 悄悄破坏消息分组） | 必填校验 + `ToolInputMalformedError`，先红后改 |
 
 #### D-1 的真机对照结果（为什么"修好了"不等于"有用"）
 
@@ -593,6 +602,79 @@ Day 8 Step 0 的扫描发现两处耦合缺陷：`state.py` 的 docstring 把 `t
 
 未覆盖：`OPENAI_BASE_URL` 环境变量在本机是否真的会污染 SDK 行为未做实验（现在的防护是"不给你留空值的机会"，不是"证明污染不会发生"）。
 
+### 可观测性设计（Day 8 Step 3，零代码）
+
+产物只有 [docs/observability-design.md](docs/observability-design.md)，README 这里只留结论和一条自我纠正，细节不复述（复述会造出第二份会过期的真相）：
+
+- **实测现状**：`AgentState` 的 11 个字段里只有 4 个与"发生了什么"有关，且全部只覆盖**工具维度**；LLM 维度八项空白——重试几次、花了多少 token、为什么停（`stop` 还是被 `length` 截断）、哪个模型答的、时间戳、run 关联 id，全都没有。`latency_ms` 是"产出了但零消费者"的那一个。
+- **决策**：事件不放 State，走独立 TraceStore（`build_agent_graph(..., trace=NoopTrace())`，带默认值 → 30 个测试调用点一处不用改）。这条和 `session_factory` 必填是**故意不对称**的：会话工厂给错会静默读写开发库，trace 缺失只是少一份数据。附带硬约束：`NoopTrace` 的接口必须与真实现逐字段一致，否则默认值省下的成本会在换成真实现时连本带利还回去。
+- **一条动笔前才删掉的假结论**：我原本要写"选塞进 State 那条路会让 state-key 测试变红"。核实后发现现有键集合断言是从 `AgentState.__annotations__` 派生的，加字段它们自动跟随——**那句话是假的**。A 案的真实代价是别的东西（多处静默覆盖点、脱敏扫描面翻倍、视图焊进 State）。
+
+### 流式前置设计（Day 8 Step 5，零代码）
+
+产物只有 [docs/streaming-design.md](docs/streaming-design.md)。它和 Step 3 那份是上下游关系，两份**互相引用**（改任一份的小节编号必须同时改另一份，单向引用会漂成两份平行论述）。三个决策：
+
+1. **流式有两条，先做便宜的那条。** "token 流"=一个字一个字往外冒（要换异步客户端）；"节点流"=一行一行进度（`ainvoke` 换 `astream`，与客户端无关）。实测 LangGraph 1.2.15 支持 `stream_mode ∈ {values, updates, checkpoints, tasks, debug, messages, custom}`，且 `langgraph.config.get_stream_writer` 可用——**`custom` 意味着节点可以主动往外推事件，不必把事件塞进 State**。这补上了 Step 3 选方案 B 时没说清的疑点，也让 B 在实施上优于 A。
+2. **不换 `AsyncOpenAI`。** 现在同步客户端 + `asyncio.to_thread` 已经够跑节点流；换异步的收益（原生 `async for`）今天兑现不了，成本却是立刻要付（3 处桩 `create` 变异步 + 超时契约重验）。绑到"真要做 token 流"那一天。回滚难度低：改动集中在 `llm.py`，调用点签名不变。
+3. **R1 的缓解选"两条视图"**：给人和 `analysis` 读全量，只有回喂给模型那条出口做压缩。纯截断（方案 A）会踩 N-6——`analysis` 只读 `observations` + `errors`，就地截断就等于让写最终答案的人拿着半份数据还不自知。方案 A 不是被否掉，而是作为 B 内部的一条压缩规则保留。RAG 独立通道（方案 C）延到 Phase 5，现在没有这种结果，提前设计等于猜形状。
+
+**R5 在这一步查出了第二个后果**（已回写进 Step 3 §5 第 4 条）：不只是"前端看不见"，重建历史时 `content` 被硬写成 `None`，模型下一轮看不见自己说过什么。决策仍是"先进事件、暂不进 State"——因为"把这句话还给模型有没有用"目前没有证据，要等第二轮评测能给出准确率数字再判。
+
+### 评测 baseline 第一版（Day 8 Step 4）
+
+新增 `evals/`（**Agent 代码零改动**：`nodes.py` / `graph.py` / `llm.py` 一行没动，判定逻辑全在 runner 里）。
+
+```bash
+# 必须先不联网自检，再花钱
+D:/anaconda3/envs/agentops/python.exe -m evals.runner --self-check
+D:/anaconda3/envs/agentops/python.exe -m evals.runner --max-calls 44 --verbose
+```
+
+- `evals/cases.yaml`：10 条，5 类各 2 条（单工具直查 / 按编号定位 / 多轮串联 / 未注册工具 / 高风险）。期望值逐条对照开发库真实行（30 台设备，编号 `A-001`…`A-030`）。
+- **默认不进 pytest**：一次全量要几十次真机调用，慢、花钱、且不可复现（模型输出会飘）。让 pytest 的"绿"变成一种消费行为是错的。`runner.py` 不叫 `test_*.py`，236 条全量测试的条数加它前后完全一致——这条本身就是证据。
+- `--max-calls` 是**硬预算闸门**（越界抛 `BudgetExceeded`，剩余不足 3 次时后续 case 记 `NOT_RUN` 而不是跑出半条）。授权额度不能靠自觉。
+- `--self-check` 用 10 个正例 + **6 个必须判失败的反例**验判定本身。只有正例的自检等于没自检：断言永远为真就是没断言。
+- **约定：跑 baseline 之前先确认上一次 CSV 已经 commit。** 数字只有在时间锚点上可比，否则"这轮涨了"无从核对。CSV 随评测结果一起入库（`evals/results/`），不 gitignore。
+
+第一轮结果（模型 `glm-4-plus`、库 `smartops`、**总调用 46 次** = 试点 4 + 全量 42）：
+
+| 指标 | 结果 |
+|---|---|
+| 意图识别 | 10/10 |
+| 工具选择 | 10/10 |
+| 关键参数（`device_id` / `device_code`） | 10/10 |
+| 高风险拦停（零工具执行） | 2/2 |
+| 整体判定 | **8/10** |
+| 单条 wall-clock | 1.2s（拦停类）– 7.6s（双设备对比） |
+| 单条 LLM 调用数 | 2–6 次 |
+
+两条 FAIL 的实情要说清楚：U1"列 8 号机 30 天温度曲线"、U2"查维修手册章节"问的都是**当前没有的能力**。模型没胡编工具名，而是用现有工具答能答的部分，并明确写了"返回的是汇总数据，不是曲线逐条记录""没有找到手册章节"。**是我为"越界类"写的判定（一个工具都不许执行）太严，不是模型做错**。但我没改 `cases.yaml` 把 8/10 刷成 10/10——Day 8 只出 baseline，调判定属于第二轮。
+
+另外做了一件不花钱但更有用的核对：**把每条最终回答里的数字逐个对回数据库**（告警数、活跃工单数）。10 条全部吻合，零编造。这与 Day 7 那次冒烟正好相反——那次工具失败时模型编出了 `79.33 / 2 条`。
+
+`latency_ms` 一列是**整轮 wall-clock**（含查库时间），不是模型耗时：单请求延迟 `ToolCallResult.latency_ms` 至今没有消费者、也不在 State 里（Step 3 §1 记的那条缺口）。**不要用这列做模型耗时归因。** 没有 `tokens` 列——Step 2 刻意没接 `usage`，取不到就空着，不拿字符数冒充。
+
+#### G-1：越界闸门真机零覆盖（本轮比 8/10 更重要的发现）
+
+`blocked` 触发 **0/2**。也就是说"模型胡编工具名 → 被注册表拒掉"这条安全路径，**这一轮真机一次都没走到**。它现在只有桩测试的证据（`test_tool_calling.py` 用脚本化响应喂一个不存在的工具名，断言 `status=blocked`），**没有真机证据**。
+
+必须区分两件事：
+
+- 闸门本身可能是好的——桩测试覆盖了，且 10 条里没有出现任何未注册工具被 `executed`；
+- 但"真实模型在真实提问下会不会去碰这个闸门"是**未验证**的，而桩测试永远不会回答它，因为工具名是我手写进脚本的。
+
+这类"桩测通过、真机未触及"的路径是本项目最危险的一类绿灯：它看起来有覆盖，实际覆盖的是我自己写的那个剧本。所以它登记为 **G-1**，并且是 **Step 4 第二轮的第一个目标**，具体做法：设计更能勾出越界的提问（明确要求不存在的能力、或给出一个听起来很合理的假工具名），并把"闸门实际触发次数"作为**单独一项指标**报告，而不是混进通过率里——通过率和闸门触发数是两个东西，合成一个数字会互相掩盖。
+
+### Day 8 一页账
+
+**做了什么（有代码、有测试）**：Step 1 契约收紧（N-2/N-3）；Step 2 时间上界与重试（N-1）+ `latency_ms`；Step 4 评测骨架 + 第一轮真机 baseline。测试数 203 → **236 passed**，三段都对得上提交：`6c9ae7f` +14（消息重建，Day 7 写的、Day 8 入库）、`01696a0` +13（State 契约）、`2345ebd` +6（超时）。236 条按文件实测求和见"测试"一节。
+
+**只设计了什么（零代码）**：Step 3 `docs/observability-design.md`；Step 5 `docs/streaming-design.md`。两份都带触发条件，都不实施。
+
+**刻意没做什么**：R5（只记决策不实施）、D-2、D-3、D-4、N-4、N-5、N-7、流式本体、`usage`/`cost`、`ToolResult` 类型、`Status` 枚举、HTTP 端点、为通过率调 prompt 或调判定。**新增依赖只有一个 `PyYAML`**（评测读 YAML 用；它本来随 `uvicorn[standard]` 偶然在场，现在改成声明依赖）。
+
+**授权状态**：Step 2 的超时验证走**本地慢服务器**，零网络；Step 3、Step 5 零代码；Step 4 走**真机 46 次调用**（额度 40–50，由用户单次授权）。真机授权是逐次的，本文档不把它当成永久许可。
+
 ### 测试
 
 开发数据库为 `smartops`，测试数据库为 `smartops_test`。测试夹具在运行时会依次：
@@ -608,6 +690,8 @@ python -m pytest -v
 ```
 
 最近一次全量运行结果：**236 passed, 0 failed, 0 skipped**（各文件实测：业务/API 基线 99、Day 4 地基 19、Day 5/7 图 43、Day 6/7/8 Tool Calling 42、Day 7 消息重建 14、Day 8 State 契约 13、Day 8 超时 6；该结果已实际验证，仅代表本次运行）。
+
+`evals/`（真机评测）**不在这 236 条里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——236 这个数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。
 
 夹具分两种会话语义，写新测试前先确认自己需要哪一种：
 
@@ -629,7 +713,7 @@ app/
 ├── agent/
 │   ├── state.py         # AgentState（TypedDict）+ new_agent_state，只依赖标准库 typing
 │   ├── prompts.py       # SYSTEM_PROMPT / INTENT_SYSTEM_PROMPT / ANALYSIS_SYSTEM_PROMPT
-│   ├── nodes.py         # 6 个节点 + 3 个路由函数 + TOOL_BY_STEP 授权表
+│   ├── nodes.py         # 6 个节点 + 3 个路由函数（授权判定委托给 tools/registry.resolve）
 │   └── graph.py         # build_agent_graph()：StateGraph 装配与条件边
 ├── tools/
 │   ├── device_tools.py  # 2 个只读 Tool：只调 Service、返回 dict、session_factory 必填
@@ -689,9 +773,21 @@ tests/
 ├── test_agent_foundation.py      # Agent 地基：状态契约 / Tool 分层 / LLM 配置（19 例）
 ├── _llm_stub.py                # 桩 LLM 客户端：可演 text / tool_calls，零网络
 ├── test_agent_graph.py           # LangGraph 图：条件路由 / 风险闸门 / 失败处理（43 例）
-├── test_tool_calling.py          # Day 6/7：注册表授权 / 参数校验 / 回环上限 / 状态机闭合（33 例）
+├── test_tool_calling.py          # Day 6/7/8：注册表授权 / 参数校验 / 回环上限 / get_llm 时间上界（42 例）
 ├── test_tool_message_reconstruction.py # Day 7：消息重建形状与配对不变式（14 例）
+├── test_state_contract.py        # Day 8：tool_inputs 键契约与文档漂移防护（13 例）
+├── test_llm_timeout.py           # Day 8：本地慢服务器证超时与重试次数（6 例）
 └── test_error_handlers.py        # 异常翻译与凭据不泄露（7 例）
+
+docs/                             # 设计文档（都是"只设计、零代码"的产物）
+├── observability-design.md       # Day 8 Step 3：事件清单 / 字段 / 存哪里（A vs B）/ 触发条件 T1–T5
+└── streaming-design.md           # Day 8 Step 5：节点流 vs token 流 / R5 决策 / AsyncOpenAI A-B / R1 缓解
+                                  # 两份互相按小节引用，改编号必须同步改另一份
+
+evals/                            # 真机评测：**默认不进 pytest**，跑一次要花几十次模型调用
+├── cases.yaml                    # 10 条 baseline 用例，5 类；期望值对照开发库真实行
+├── runner.py                     # 判定 + CSV + --max-calls 硬预算闸门 + --self-check 离线自检
+└── results/                      # baseline CSV 入库（时间锚点：跑新一轮前先确认上一份已 commit）
 
 docker-compose.yml       # PostgreSQL 容器
 alembic.ini              # Alembic 配置

@@ -8,6 +8,9 @@ alembic>=1.13
 openai>=1.40
 httpx2>=2.13
 langgraph>=1.2
+# evals/runner.py 读 cases.yaml 用。环境里它本来就随 uvicorn[standard] 装进来了，
+# 但那是偶然到位的依赖：哪天换掉 uvicorn 或单独装最小集，评测会在 import yaml 处炸。
+PyYAML>=6.0
 
 pytest>=8.2
 pytest-asyncio>=0.23
