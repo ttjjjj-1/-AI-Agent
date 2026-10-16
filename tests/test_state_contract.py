@@ -12,8 +12,10 @@ from pathlib import Path
 import pytest
 
 from app.agent import nodes as nodes_module
+from app.agent.prompts import INTENT_SYSTEM_PROMPT
 from app.agent.state import TOOL_INPUT_KEYS, AgentState, ToolInputMalformedError, new_agent_state
 from app.core.enums import DeviceStatus
+from app.tools.registry import TOOL_SPECS
 from tests import _seed
 from tests._llm_stub import StubLLM, text, tool_calls
 from tests.conftest import _truncate
@@ -173,3 +175,26 @@ async def test_executor_entry_matches_declared_contract(tool_db):
 
     assert out["tool_calls"] == ["get_device_health_summary"]
     assert [set(entry) for entry in out["tool_inputs"]] == [set(TOOL_INPUT_KEYS)]
+
+
+def test_intent_prompt_lists_exactly_known_intents():
+    """提示词里列出的 intent 名必须与 `KNOWN_INTENTS` 一字不差。
+
+    这是**名字**漂移的守卫：改枚举忘了改文案（或反之）会立刻红。
+
+    它守不住 I-1 那一类问题——I-1 是**措辞覆盖面**窄于工具能力，`device_health_summary`
+    这个名字两边都写对了，测试全绿，而真实提问被判 unknown。那只有评测能抓到，
+    `evals/cases.yaml` 里的探针 G5 就是这么发现的。别把这条用例当成"意图覆盖已被证明"。
+    """
+    listed = set(re.findall(r"^- ([a-z_]+)：", INTENT_SYSTEM_PROMPT, flags=re.MULTILINE))
+    assert listed == nodes_module.KNOWN_INTENTS
+
+
+def test_high_risk_intents_are_declared_before_read_only():
+    """`device_control` / `threshold_change` 必须在意图枚举里存在。
+
+    理由不是"分类完整"，而是 Risk Check 靠意图拦停：**枚举里没有这个名字，模型就分不出
+    来，高风险请求会被判成 unknown 而绕开闸门**——那比分类不准严重得多。
+    """
+    listed = set(re.findall(r"^- ([a-z_]+)：", INTENT_SYSTEM_PROMPT, flags=re.MULTILINE))
+    assert nodes_module.HIGH_RISK_INTENTS <= listed

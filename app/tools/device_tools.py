@@ -57,3 +57,20 @@ async def get_device_by_code_tool(
     async with session_factory() as session:
         device = await device_service.get_device_by_code_or_raise(session, device_code)
     return DeviceResponse.model_validate(device).model_dump(mode="json")
+
+
+async def get_device_profile_tool(
+    device_id: int,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> dict[str, Any]:
+    """按数字设备 ID 取设备档案（编号、名称、类型、位置、状态、建档与更新时间）。
+
+    为什么单独有这一条：档案字段过去**只有** `get_device_by_code` 会返回，而它只认编号。
+    于是"设备 7 在哪个车间"没有正规路径——Day 8 第三轮里模型是靠把 7 猜成 `A-007` 答对的，
+    那是巧合不是能力（编号形状是数据约定）。缺的是 by-id 的档案入口，不是更聪明的猜法。
+
+    与 `get_device_by_code_tool` 返回同一个 Schema：两份形状各自漂移迟早不一致。
+    """
+    async with session_factory() as session:
+        device = await device_service.get_device_or_raise(session, device_id)
+    return DeviceResponse.model_validate(device).model_dump(mode="json")

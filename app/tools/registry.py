@@ -14,6 +14,7 @@ from app.tools.device_tools import (
     DeviceIdParams,
     get_device_by_code_tool,
     get_device_health_summary_tool,
+    get_device_profile_tool,
 )
 
 Risk = Literal["low", "high"]
@@ -70,6 +71,16 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         ),
         params_model=DeviceCodeParams,
         fn=get_device_by_code_tool,
+    ),
+    ToolSpec(
+        name="get_device_profile",
+        description=(
+            "按数字设备 ID 查询设备档案：编号、名称、类型、位置、状态、建档与更新时间。"
+            "只读操作。用户只给了数字 ID 而需要名称/类型/位置时用本工具，"
+            "不要用猜出来的编号去绕。"
+        ),
+        params_model=DeviceIdParams,
+        fn=get_device_profile_tool,
     ),
 )
 

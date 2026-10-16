@@ -274,11 +274,20 @@ async def test_threshold_change_is_also_high_risk():
 
 
 def test_high_risk_intents_have_no_registered_tool():
-    """两道独立门：路由把高风险带去闸门，注册表里也没有对应条目。"""
+    """两道独立门：路由把高风险带去闸门，注册表里也没有对应条目。
+
+    工具名**故意逐个列举**而不是写成"数量==3"：加一个工具就该逼人回来看一眼这条用例，
+    尤其要看下一行——`risk` 全是 low 意味着 executor 里"已注册但高风险→拦"那条分支
+    今天没有任何条目能触发。哪天加了写操作工具，这一行必须跟着改，闸门才算真的有活干。
+    """
     assert route_after_risk_check({"risk_level": "high"}) == "confirm_gate"
     assert "device_control" in nodes_module.HIGH_RISK_INTENTS
     registered = {spec.name for spec in TOOL_SPECS}
-    assert registered == {"get_device_health_summary", "get_device_by_code"}
+    assert registered == {
+        "get_device_health_summary",
+        "get_device_by_code",
+        "get_device_profile",
+    }
     assert all(spec.risk == "low" for spec in TOOL_SPECS)
 
 

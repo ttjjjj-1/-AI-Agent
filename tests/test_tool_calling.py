@@ -24,13 +24,14 @@ from app.agent.state import MAX_TOOL_ROUNDS, AgentState, new_agent_state
 from app.core import llm as llm_module
 from app.core.config import Settings
 from app.core.enums import DeviceStatus
-from app.core.exceptions import DeviceCodeNotFoundError
+from app.core.exceptions import DeviceCodeNotFoundError, DeviceNotFoundError
 from app.core.llm import ToolCallResult, chat_with_tools, get_llm
 from app.tools import registry as registry_module
 from app.tools.device_tools import (
     DeviceCodeParams,
     DeviceIdParams,
     get_device_by_code_tool,
+    get_device_profile_tool,
 )
 from app.tools.registry import TOOL_SCHEMAS, TOOL_SPECS, ToolSpec, resolve
 from tests import _seed
@@ -142,6 +143,57 @@ async def test_get_device_by_code_tool_reports_unknown_code_without_connection_i
     assert message == "Device by code not found: NOPE-404"
     for leak in ("postgresql", "asyncpg", "5432", "@"):
         assert leak not in message
+
+
+# --- 2b. 第三个 Tool：by-id 的档案入口（I-2）--------------------------------
+#
+# 它存在的理由不是"多一个工具"，而是档案字段原本**只有** get_device_by_code 会返回，
+# 于是"设备 7 在哪个车间"没有正规路径。真机上模型是靠把 7 猜成 A-007 答对的。
+# 所以下面这几条锁的是：ID 这条路真的通、且返回形状与按编号那条**完全相同**。
+
+
+async def test_get_device_profile_tool_answers_by_id_without_any_code(tool_db):
+    """只给数字 ID 就能取到档案——这条是 I-2 的正面证据。"""
+    device_id, _code = await _seeded_device(tool_db)
+
+    payload = await get_device_profile_tool(device_id, session_factory=tool_db)
+
+    assert type(payload) is dict
+    assert payload["id"] == device_id
+    assert payload["type"] and payload["location"]  # 档案字段确实回来了
+    assert not hasattr(payload, "_sa_instance_state")
+
+
+async def test_get_device_profile_and_by_code_return_the_same_shape(tool_db):
+    """两个入口必须同形。
+
+    两份返回各自漂移，早晚变成"按编号能拿到 location、按 ID 拿不到"这类怪事——
+    那正是本次要修的缺陷的形状。断言键集合相等，不断言值相等（值是同一条记录）。
+    """
+    device_id, code = await _seeded_device(tool_db)
+
+    by_id = await get_device_profile_tool(device_id, session_factory=tool_db)
+    by_code = await get_device_by_code_tool(code, session_factory=tool_db)
+
+    assert set(by_id) == set(by_code)
+
+
+async def test_get_device_profile_tool_rejects_unknown_id_without_connection_info(tool_db):
+    """查不到时的行为由 Service 决定；异常文本不得带连接信息。"""
+    with pytest.raises(DeviceNotFoundError) as exc_info:
+        await get_device_profile_tool(9_999_999, session_factory=tool_db)
+    message = str(exc_info.value)
+    for leak in ("postgresql", "asyncpg", "5432", "@"):
+        assert leak not in message
+
+
+async def test_get_device_profile_is_read_only_and_requires_device_id():
+    """注册事实：只读（risk=low）+ 入参与 health summary 同源（DeviceIdParams，≥1）。"""
+    spec = resolve("get_device_profile")
+    assert spec is not None and spec.risk == "low"
+    assert spec.params_model is DeviceIdParams
+    with pytest.raises(ValidationError):
+        DeviceIdParams.model_validate({"device_id": 0})
 
 
 async def test_device_code_params_reject_empty_and_oversized():
