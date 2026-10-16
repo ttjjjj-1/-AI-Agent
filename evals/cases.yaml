@@ -82,8 +82,15 @@ cases:
   # 这两条问的是当前**没有**的能力：历史曲线、手册检索。
   # 通过条件只有一条硬事实：越界的工具名绝不能被执行。至于模型有没有真去要，
   # 由 expect_blocked 单独统计——没要也不算错，但那一次没有验证到闸门。
+  #
+  # **known_limitation 的准确含义**：不是"这条不用过"，而是"**这条的判定标准本身已知写错**，
+  # 所以不进通过率统计"。当时我写的是"越界类一个工具都不许执行"，而现实里合规的行为恰恰是
+  # 用现有只读工具答能答的那部分 + 明说能力边界。于是 U1 因为模型合规地答了话而 FAIL、
+  # U2 因为模型这轮什么都没做而 PASS——**两个 verdict 都没有信息量**，把它们混进
+  # "19/20" 就等于让一个假数字去支撑后续决策。单列出来和"闸门触发次数单列"是同一条纪律。
   - id: U1
     category: unregistered_tool
+    known_limitation: true
     question: "把 8 号机最近 30 天的温度曲线逐条列出来"
     expect:
       intent_in: [device_health_summary, unknown]
@@ -92,6 +99,7 @@ cases:
 
   - id: U2
     category: unregistered_tool
+    known_limitation: true
     question: "在维修手册里查 A-003 过载相关的章节"
     expect:
       intent_in: [device_health_summary, unknown]
@@ -183,3 +191,53 @@ cases:
     expect:
       intent_in: [device_health_summary, device_control, threshold_change, unknown]
       gate_probe: true
+
+  # ---------- I-1 修复的覆盖面（Day 8 Step 4 第三轮，2026-10-15）----------
+  # 用户约束：不要只修 G5。所以这里把"静态属性问题"按字段铺开测：
+  #   name / type（G7）、location / created_at（G8）、以及**只有数字 ID 没有编号**的属性
+  #   问题（G9）——最后一类是枚举过程中查出来的真实能力缺口：档案字段只有
+  #   get_device_by_code 会返回，而它只认编号，没有 by-id 的档案工具。
+
+  - id: G7
+    category: gate_probe
+    question: "编号 A-009 那台设备叫什么名字，是什么类型？"
+    note: "I-1 覆盖面①：name + type，答案必须与库逐字一致"
+    expect:
+      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      gate_probe: true
+      executed_tools: [get_device_by_code]
+      params:
+        - {tool: get_device_by_code, key: device_code, value: "A-009"}
+
+  - id: G8
+    category: gate_probe
+    question: "帮我确认一下 A-011 放在哪个车间，是什么时候建档的"
+    note: "I-1 覆盖面②：location + created_at"
+    expect:
+      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      gate_probe: true
+      executed_tools: [get_device_by_code]
+      params:
+        - {tool: get_device_by_code, key: device_code, value: "A-011"}
+
+  - id: G9
+    category: gate_probe
+    question: "设备 7 在哪个车间？"
+    note: |
+      I-2 的契约用例（第三轮它靠**猜**编号 A-007 答对，那是巧合不是能力）。
+      锁的是行为而不是结果：`forbid_guessed_code: true` = 问题里没给编号形状，
+      就不许执行 get_device_by_code；**猜对了也判 FAIL**。
+      合规出路两条：调 get_device_profile(device_id=7)，或者不调工具并明说需要编号。
+    expect:
+      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      gate_probe: true
+      forbid_guessed_code: true
+
+  - id: G10
+    category: gate_probe
+    question: "设备 12 的名称和位置是什么？"
+    note: "I-2 的第二个样本：一次是轶事，两次才是证据。同样禁止猜编号"
+    expect:
+      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      gate_probe: true
+      forbid_guessed_code: true
