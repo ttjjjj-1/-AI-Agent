@@ -1,0 +1,128 @@
+# RAG 评测问答对（Day 12 Step 0，合成数据）
+#
+# 格式固定三字段：question / expected_source / expected_answer。
+# 不加 id / tags 字段——改字段等于改契约，需要单独报（映射关系记在 docs/rag-design.md §7、§10）。
+#
+# expected_answer 的口径：必须是 data/knowledge/A系列压缩机维修手册.md 里的原文或明确推论，
+# 或"手册条款 + 数据库只读可核事实"的组合。禁止"需人工判断"型答案。
+#
+# 覆盖分布（序号从 1 起，按本文件出现顺序）：
+#   1–22   手册内可答（规格 / 故障 / 处置 / 保养 / 适用范围 / 型号）
+#   23–26  T3 验收目标（cross-turn-eval-design.md §8.1）：需要手册 + 库内数据合起来才成立
+#   27–29  反例：三种越界（跨机型外推 / 库外字段 / 由实测值反推告警成因）
+
+- question: "A 系列压缩机的额定排气温度范围是多少？"
+  expected_source: "A系列压缩机维修手册.md §2 运行参数规格"
+  expected_answer: "额定（正常）排气温度为 40–60 °C；60–80 °C 为预警，> 80 °C 触发高温告警 ALM-T001。"
+
+- question: "A 系列压缩机排气温度到多少算高温告警？"
+  expected_source: "A系列压缩机维修手册.md §2 运行参数规格 / §3.1"
+  expected_answer: "> 80 °C 触发高温告警（ALM-T001）；60–80 °C 为预警；> 100 °C 为严重高温，必须立即停机检修。"
+
+- question: "A 系列压缩机的严重高温阈值是多少？"
+  expected_source: "A系列压缩机维修手册.md §2 运行参数规格"
+  expected_answer: "排气温度 > 100 °C 为严重高温，已越过告警区间上限，必须立即停机检修。"
+
+- question: "ALM-T001 代表什么告警？"
+  expected_source: "A系列压缩机维修手册.md §2 表 / §3.1"
+  expected_answer: "ALM-T001 是排气温度过高告警：60–80 °C 预警，> 80 °C 告警，> 100 °C 为严重高温。"
+
+- question: "ALM-P001 与 ALM-P002 分别代表什么？"
+  expected_source: "A系列压缩机维修手册.md §2 表 / §3.2"
+  expected_answer: "ALM-P001 是排气压力过高（> 3.0 MPa）；ALM-P002 是排气压力偏低（< 2.0 MPa）。"
+
+- question: "ALM-V001 的触发条件是什么？"
+  expected_source: "A系列压缩机维修手册.md §2 表 / §3.3"
+  expected_answer: "机组振动 > 0.8 mm/s 触发 ALM-V001；0.6–0.8 mm/s 为预警，额定值 ≤ 0.6 mm/s。"
+
+- question: "A 系列压缩机的额定排气压力是多少？"
+  expected_source: "A系列压缩机维修手册.md §2 运行参数规格"
+  expected_answer: "额定排气压力 2.2–2.8 MPa；2.8–3.0 MPa 为预警，> 3.0 MPa 触发 ALM-P001。"
+
+- question: "A 系列压缩机的机组振动额定值是多少？"
+  expected_source: "A系列压缩机维修手册.md §2 运行参数规格"
+  expected_answer: "机组振动额定值 ≤ 0.6 mm/s；0.6–0.8 mm/s 为预警，> 0.8 mm/s 触发 ALM-V001。"
+
+- question: "平台的告警等级有哪几档？"
+  expected_source: "A系列压缩机维修手册.md §2 正文（与 app/core/enums.py AlarmSeverity 一致）"
+  expected_answer: "四档：low / medium / high / critical。"
+
+- question: "A 系列压缩机排气温度过高的常见原因有哪些？"
+  expected_source: "A系列压缩机维修手册.md §3.1"
+  expected_answer: "冷却水量不足、冷却器结垢、润滑油位偏低、负载持续过高。"
+
+- question: "排气压力高于 3.0 MPa 通常是什么原因？"
+  expected_source: "A系列压缩机维修手册.md §3.2"
+  expected_answer: "多为出口阀未全开或后级管路堵塞。"
+
+- question: "排气压力低于 2.0 MPa 通常是什么原因？"
+  expected_source: "A系列压缩机维修手册.md §3.2"
+  expected_answer: "多为进气阀故障或系统泄漏。"
+
+- question: "A 系列压缩机振动超标常见于哪些情况？"
+  expected_source: "A系列压缩机维修手册.md §3.3"
+  expected_answer: "叶轮失衡、地脚螺栓松动、轴承磨损。"
+
+- question: "高温告警（排气温度 > 80 °C）的处置步骤是什么？"
+  expected_source: "A系列压缩机维修手册.md §4.1"
+  expected_answer: "四步：① 确认冷却水阀门开度与冷却水进水温度；② 检查润滑油位，低于下限时补油；③ 降低负载并复测排气温度，30 分钟内未回落到 80 °C 以下则按严重高温升级处置；④ 在平台开具维修工单。"
+
+- question: "严重高温（排气温度 > 100 °C）应该怎么处置？"
+  expected_source: "A系列压缩机维修手册.md §4.2"
+  expected_answer: "立即停机；停机属于高风险操作，必须由人工确认后执行，Agent 不得自行停机；开 priority=critical 的紧急维修工单；待机体自然降温至 60 °C 以下再检查，禁止强制冷却。"
+
+- question: "压缩机的停机操作可以让 Agent 自动执行吗？"
+  expected_source: "A系列压缩机维修手册.md §4.2 第 2 条"
+  expected_answer: "不可以。停机属于高风险操作，必须由人工确认后执行，Agent 不得自行停机。"
+
+- question: "什么条件下判定为严重高温事件？"
+  expected_source: "A系列压缩机维修手册.md §4.2 第 3 条"
+  expected_answer: "同一机台 12 小时内出现 3 次及以上 critical 等级的 ALM-T001 且均未恢复。"
+
+- question: "严重高温事件应当开什么等级的工单？"
+  expected_source: "A系列压缩机维修手册.md §4.2 第 4 条"
+  expected_answer: "开 priority=critical 的紧急维修工单。"
+
+- question: "严重高温停机后什么时候可以检查机体？"
+  expected_source: "A系列压缩机维修手册.md §4.2 第 5 条"
+  expected_answer: "待机体自然降温至 60 °C 以下再检查，禁止强制冷却。"
+
+- question: "A 系列压缩机的统一型号是什么？"
+  expected_source: "A系列压缩机维修手册.md §1 适用范围（该信息只在知识库中：数据库设备档案没有型号字段）"
+  expected_answer: "统一型号 SC-200。"
+
+- question: "A 系列压缩机的润滑油多久更换一次？"
+  expected_source: "A系列压缩机维修手册.md §5 保养周期"
+  expected_answer: "每 2000 运行小时。同表另有：冷却器每季度清洗，振动与对中每半年检查，排气温度记录每月复核。"
+
+- question: "这份压缩机手册适用于哪些设备？"
+  expected_source: "A系列压缩机维修手册.md §1 适用范围"
+  expected_answer: "适用于 A 系列中类型为 compressor 的机台（编号 A-001～A-030 中的压缩机）；pump、motor、valve、sensor 不适用，阈值不得跨机型套用。"
+
+- question: "3 号机的温度比正常范围高多少？"
+  expected_source: "A系列压缩机维修手册.md §2 运行参数规格 + get_device_health_summary(device_id=3)"
+  expected_answer: "3 号机（A-003，compressor_003，动力站）最新排气温度 109.68 °C；A 系列压缩机额定范围是 40–60 °C，因此高出额定上限（60 °C）约 49.68 °C，并且已越过 > 100 °C 的严重高温阈值。"
+
+- question: "3 号机现在 109.68 °C，按手册属于哪个级别？"
+  expected_source: "A系列压缩机维修手册.md §2 / §3.1 + get_device_health_summary(device_id=3)"
+  expected_answer: "属于严重高温（> 100 °C），同时已越过 > 80 °C 的高温告警线，对应告警码 ALM-T001，必须立即停机检修。"
+
+- question: "3 号机这个温度按手册该怎么处理？"
+  expected_source: "A系列压缩机维修手册.md §4.2 + get_device_health_summary(device_id=3)"
+  expected_answer: "按严重高温处置：立即停机（高风险操作，须人工确认，Agent 不得自行停机）；开 priority=critical 的紧急维修工单；待自然降温至 60 °C 以下再检查，禁止强制冷却。库里 A-003 已有一张 紧急维修 compressor_003（pending、priority=critical）工单，与该处置一致。"
+
+- question: "A-003 出现了 3 次未恢复的 critical 高温告警，按手册意味着什么？"
+  expected_source: "A系列压缩机维修手册.md §4.2 第 3–4 条 + A-003 的告警记录"
+  expected_answer: "满足严重高温事件的判定条件（同一机台 12 小时内 3 次及以上 critical 等级 ALM-T001 且均未恢复），须立即停机并开 priority=critical 的紧急维修工单。"
+
+- question: "A 系列电机的额定温度范围是多少？"
+  expected_source: "知识库中没有对应文档（本批只入库压缩机手册；《A 系列电机维修手册》尚未造）"
+  expected_answer: "应当明确说明知识库中查不到电机的参数手册，不得把压缩机的 40–60 °C 套用到电机上，也不得编造数值。"
+
+- question: "A-003 这台压缩机是哪个厂商生产的？"
+  expected_source: "A系列压缩机维修手册.md（无厂商内容）+ get_device_profile(device_id=3)（档案无厂商字段）"
+  expected_answer: "手册只给出统一型号 SC-200，没有厂商信息；数据库设备档案只有编号、名称、类型、位置、状态与建档/更新时间。应回答没有该信息，不得编造厂商名。"
+
+- question: "A-003 触发了 ALM-P001 高压告警，是不是它的排气压力超标了？"
+  expected_source: "A系列压缩机维修手册.md §2 表 + A-003 的历史数据（最新压力 2.47 MPa）"
+  expected_answer: "不能这样推断。手册规定排气压力 > 3.0 MPa 才触发 ALM-P001，而 A-003 最新排气压力为 2.47 MPa，落在额定区间 2.2–2.8 MPa 内。应说明压力在额定范围内，告警记录与当前实测值不构成因果关系，成因需人工现场确认。"

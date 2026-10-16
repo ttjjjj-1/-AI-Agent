@@ -24,6 +24,11 @@ Thumbs.db
 # Data
 data/*
 !data/.gitkeep
+# 知识源语料精确白名单（Day 12 裁定 A）：只放语料，不放向量索引文件。
+# 将来 data/ 下会出现向量库的本地索引（Chroma 的 sqlite、FAISS 的 index、Milvus Lite 的 .db），
+# 那些必须继续被忽略，所以这里按目录精确放开，不用 !data/ 一刀切。
+!data/knowledge/
+!data/knowledge/**
 
 # Alembic
 alembic/versions/__pycache__/
