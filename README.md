@@ -962,13 +962,14 @@ tests/
 ├── test_llm_timeout.py           # Day 8：本地慢服务器证超时与重试次数（6 例）
 └── test_error_handlers.py        # 异常翻译与凭据不泄露（7 例）
 
-docs/                             # 设计文档（前三份是"只设计、零代码"的产物；跨轮那份含 Step 2/3 实测回写）
+docs/                             # 设计文档（各份的"设计 / 实测回写"状态以文件头部标注为准）
 ├── observability-design.md       # Day 8 Step 3：事件清单 / 字段 / 存哪里（A vs B）/ 触发条件 T1–T5
 ├── streaming-design.md           # Day 8 Step 5：节点流 vs token 流 / R5 决策 / AsyncOpenAI A-B / R1 缓解
 ├── memory-design.md              # Day 9 Step 3：载体三案 / history + turn_boundaries / 回合边界 / 已知约束
-└── cross-turn-eval-design.md     # Day 10：两层判定（形态闸门→记忆信号）/ 六题选项 / 四种结果指向
-                                  # §7 Step 2/3 实测与回归 · §8 发现（T3→RAG 验收目标 / T2 零区分度）
-                                  # 四份互相按小节引用，改编号必须同步改其余三份
+├── cross-turn-eval-design.md     # Day 10：两层判定（形态闸门→记忆信号）/ 六题选项 / 四种结果指向
+│                                 # §7 Step 2/3 实测与回归 · §8 发现（T3→RAG 验收目标 / T2 零区分度）
+└── http-endpoint-design.md       # Day 11 Step 1：端点与请求响应契约 / 组合根装配 / thread 语义与并发约束
+                                  # 五份之间按小节互相引用，改编号必须同步改其余四份
 
 evals/                            # 真机评测：**默认不进 pytest**，跑一次要花几十次模型调用
 ├── cases.yaml                    # 24 条：baseline 10（5 类）+ gate_probe 6（G-1）+ 属性探针 4（I-1/I-2）+ 跨轮 T1–T4
