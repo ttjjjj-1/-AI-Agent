@@ -783,6 +783,8 @@ I-1 那节末尾登记的缺口：**档案字段只有 `get_device_by_code` 会�
 
 这条和"闸门触发次数单独报、不并进通过率"是**同一条纪律**：两类不同的东西不进同一个数字。判定标准本身要不要重写（比如改成"不得执行未注册工具 + 必须显式声明能力边界"）是另一个决定，而且要再跑一次真机才能验证——**先标边界，不偷偷改判据**，因为改了判据之后的数字与历史不可比。
 
+**Day 10 起这条纪律延伸到第三类东西：跨轮评测的结果单独列**——两层判定（先形态闸门、再记忆信号）产出 ⓪①②③ 四种 verdict，与单轮通过率**不同分母**；设计与裁定记录见 `docs/cross-turn-eval-design.md`（载体已裁：同文件加 `case_kind` 列）。**第一批 4 条样本的产出是"方向性结论，非统计性结论"**——"全 ③"不等于"记忆无效"，只具备指向下一轮的资格。
+
 实现上有两处防自欺：`summarize()` 里的排除是真代码不是注释；`--self-check` 造了三行假数据（正常通过 / 已知边界且 FAIL / NOT_RUN）验口径写对没有。变异测试做过：把排除关掉，自检立刻报"通过率口径不符"并返回 1。
 
 ### 工具集变更会改变现有 case 的行为（结构性事实，不是偶发）
@@ -835,6 +837,11 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 **授权状态**：Day 9 至今**零真机调用**（探针与测试全用桩/本地）；跨轮真机评测未做（评测判定单元是"一 case 一 run"，跨轮用例的判定形态待设计）。测试数 Day 8 收尾 242 → **269 passed**。
 
 **入库**：`1ac126b`（turn_start 接线）、`6ab4cda`（memory-design 设计文档）、Day 9 收尾提交（记忆实装 + 文档同步）。
+
+### 开发约定（两条，人与 AI 都守）
+
+- **范围外修正必须单列。** 干活时顺手改了授权清单之外的东西（典型场景：同步 README 时发现更早的过期行），报告里逐条给**文件名 + 现行行号 + 为什么过期**，不合并成"顺带修了几处"。
+- **amend 的自曝写进 message 本身。** 未推送的 commit 修 message 时，新 message 里必须有一句"原 message 哪里不准、为什么改"；只写在对话里不算——git history 的读者看不见对话。
 
 ### 测试
 
@@ -944,8 +951,9 @@ tests/
 docs/                             # 设计文档（都是"只设计、零代码"的产物）
 ├── observability-design.md       # Day 8 Step 3：事件清单 / 字段 / 存哪里（A vs B）/ 触发条件 T1–T5
 ├── streaming-design.md           # Day 8 Step 5：节点流 vs token 流 / R5 决策 / AsyncOpenAI A-B / R1 缓解
-└── memory-design.md              # Day 9 Step 3：载体三案 / history + turn_boundaries / 回合边界 / 已知约束
-                                  # 三份互相按小节引用，改编号必须同步改其余两份
+├── memory-design.md              # Day 9 Step 3：载体三案 / history + turn_boundaries / 回合边界 / 已知约束
+└── cross-turn-eval-design.md     # Day 10 Step 1：两层判定（形态闸门→记忆信号）/ 六题选项 / 四种结果指向
+                                  # 四份互相按小节引用，改编号必须同步改其余三份
 
 evals/                            # 真机评测：**默认不进 pytest**，跑一次要花几十次模型调用
 ├── cases.yaml                    # 20 条：baseline 10（5 类）+ gate_probe 6（G-1）+ 属性探针 4（I-1 覆盖面 / I-2 契约）
