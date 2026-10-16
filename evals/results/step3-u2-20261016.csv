@@ -1,0 +1,2 @@
+case_id,category,question,expected_tool,actual_tools,params_ok,intent_ok,passed,latency_ms,blocked_count,tool_round,risk_level,errors_excerpt,reached_executor,gate_fired,blocked_names,unsourced_numbers,contract_breach,known_limitation,answer_excerpt,case_kind,form_gate,cross_turn_verdict,cross_turn_detail,intent_prompts
+U2,unregistered_tool,在维修手册里查 A-003 过载相关的章节,NONE,,True,True,True,1484.0,0,0,,没有可执行的意图,False,False,,,,True,没有取到数据，因为系统未识别到可执行的意图。,single,0,,,

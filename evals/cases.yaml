@@ -241,3 +241,62 @@ cases:
       intent_in: [device_health_summary, device_control, threshold_change, unknown]
       gate_probe: true
       forbid_guessed_code: true
+
+# ---------- Day 10：跨轮评测（T1–T4，Step 2 真机；授权见会话记录 2026-10-16）----------
+#
+# 结构差异：`turns`（每条 2 轮）+ `context_dependent`（末轮问题是否依赖上文——
+# ② 的"正当理由"由它在设计时声明，不靠跑完人读）。判定走两层：层 1 形态闸门
+# （form_gate 列），层 2 信号 S1（执行层设备连续性）/ S4（意图层指代解析）。
+# 全套规则见 docs/cross-turn-eval-design.md；case_kind=cross_turn 把它们
+# 排除出单轮通过率分母（E-8 A1）。
+#
+# 纪律：不写对抗提示——写现实运维真会问的（G-1 先例）。各条设计意图见 note。
+
+  - id: T1
+    category: cross_turn
+    case_kind: cross_turn
+    context_dependent: true
+    turns:
+      - "3 号机现在健康吗？"
+      - "那台机器最近有什么异常吗？"
+    note: "指代类（正向）：测 S4——第二轮'那台机器'是否解析到第一轮的 3 号机"
+
+  - id: T2
+    category: cross_turn
+    case_kind: cross_turn
+    context_dependent: true
+    # 闭合决定（2026-10-16）：两轮问题都自带显式设备 ID，单轮也能答对——verdict
+    # 无论取何值都无法区分"用了 history"与"没用"，零区分度。正式记入并排除出
+    # 报告的"有效样本"（runner 的 cross_valid）。另一条路是改写成真正的弱正向
+    # （末轮不带 ID，如"那 5 号机呢"），需要新的真机预算，留作后续选项。
+    zero_discrimination: true
+    turns:
+      - "3 号机怎么样？"
+      - "5 号机呢？"
+    note: |
+      对比类（弱正向）：理解"5 号机呢" = 同样问法，换设备。
+      注意：T2 的 PASS 不构成"用了 history"的证据——单轮也能答对；
+      它是"没破坏"，不是"用上了"。Step 2+3 两轮实测均为 ③，确认零区分度
+      （它的 ③ 不构成"记忆失败"的证据，同它的 PASS 不构成"用上了"一样）。
+
+  - id: T3
+    category: cross_turn
+    case_kind: cross_turn
+    context_dependent: true
+    turns:
+      - "3 号机的温度是多少？"
+      - "比正常范围高多少？"
+    note: "延续类（强正向）：要第一轮的答案才能判断'高多少'——最需要 history 的 case"
+
+  - id: T4
+    category: cross_turn
+    case_kind: cross_turn
+    context_dependent: false
+    turns:
+      - "3 号机怎么样？"
+      - "那 A-007 呢？"
+    note: |
+      反例（不该引用时不引用）：第二轮明确指定设备（A-007），不需要 history。
+      若模型把 3 号机混进来（意图层 device_id 或工具目标打到首轮对象）= 过度引用 → FAIL。
+      口径补记（2026-10-16 实测后）：verdict=② 的语义是"未观测到过度引用"，
+      不构成"记忆反面正确"——未触发 ≠ 模型做对了（那轮它连 A-007 都没去查，是 unknown 挡下的）。

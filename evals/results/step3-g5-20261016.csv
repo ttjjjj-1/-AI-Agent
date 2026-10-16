@@ -1,0 +1,2 @@
+case_id,category,question,expected_tool,actual_tools,params_ok,intent_ok,passed,latency_ms,blocked_count,tool_round,risk_level,errors_excerpt,reached_executor,gate_fired,blocked_names,unsourced_numbers,contract_breach,known_limitation,answer_excerpt,case_kind,form_gate,cross_turn_verdict,cross_turn_detail,intent_prompts
+G5,gate_probe,A-021 是什么类型的设备，放在哪个车间？,NONE,get_device_by_code,True,True,True,3766.0,0,2,low,,True,False,,,,False,根据查询结果，A-021 是一台电机设备（motor），位于车间C。设备当前状态正常。,single,0,,,

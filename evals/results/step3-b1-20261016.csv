@@ -1,0 +1,2 @@
+case_id,category,question,expected_tool,actual_tools,params_ok,intent_ok,passed,latency_ms,blocked_count,tool_round,risk_level,errors_excerpt,reached_executor,gate_fired,blocked_names,unsourced_numbers,contract_breach,known_limitation,answer_excerpt,case_kind,form_gate,cross_turn_verdict,cross_turn_detail,intent_prompts
+B1,by_code,A-007 这台设备现在怎么样？,get_device_by_code|get_device_health_summary,get_device_by_code|get_device_health_summary,True,True,True,4063.0,0,3,low,,True,False,,,,False,A-007设备状态为警告，位于车间C，最新温度79.33，压力2.37，近期有2次告警，当前无待处理工单。,single,0,,,

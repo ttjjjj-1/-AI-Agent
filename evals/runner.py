@@ -7,6 +7,7 @@
 
     D:/anaconda3/envs/agentops/python.exe -m evals.runner --filter single_tool_direct
     D:/anaconda3/envs/agentops/python.exe -m evals.runner --verbose
+    D:/anaconda3/envs/agentops/python.exe -m evals.runner --filter cross_turn --verbose
 
 不改 `nodes.py` / `graph.py` / `llm.py`：这里只注入它们已经要求注入的东西
 （真客户端 + 开发库会话工厂），判定逻辑全在本文件。
@@ -24,13 +25,16 @@ import csv
 import json
 import re
 import sys
+import types
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
+from langgraph.checkpoint.memory import MemorySaver
 
 from app.agent.graph import build_agent_graph
+from app.agent.prompts import INTENT_SYSTEM_PROMPT
 from app.agent.state import new_agent_state
 from app.core.config import get_settings
 from app.core.database import async_session
@@ -39,6 +43,15 @@ from app.tools.registry import resolve
 
 CASES_PATH = Path(__file__).with_name("cases.yaml")
 RESULTS_DIR = Path(__file__).with_name("results")
+
+# E-4 ②：出站意图 user_prompt 落盘时的截断长度（体积纪律——system prompt 全文不落，
+# 静态、无归因价值）。
+INTENT_PROMPT_EXCERPT = 700
+
+# E-5 裁定 A：整条按 turns×3 预留（每轮下限 = intent + 一轮 executor + analysis）。
+# 这是**下限**口径：工具轮的实际开销更高（intent + executor×2 + analysis = 4，
+# 双工具轮 = 5），预算是记账口径不是成本上限，硬上限由 --max-calls 把关。
+MIN_CALLS_PER_TURN = 3
 
 # spec 要求的 8 列在前，后面是本次追加的（判定细节不塞进 passed 一个布尔里）。
 # 第二轮（G-1）再加 4 列：一道闸门"没触发"有三种原因，只记 blocked_count 会把它们
@@ -73,6 +86,19 @@ CSV_COLUMNS = [
     # 这列的起因很具体：G-1 探针跑完后，6 条里有 2 条的最终回答只存在于终端输出里，
     # 被 tail 截掉就永久丢了。**观测没落盘等于没发生。**
     "answer_excerpt",
+    # ---- Day 10 跨轮（T1–T4）----
+    # case_kind：单轮/跨轮分节与分母隔离（E-8 裁定 A1）；form_gate：层 1 形态闸门；
+    # cross_turn_verdict + cross_turn_detail：E-1 裁定 C 的"结构化结果列"（每轮信号
+    # 与中间量必须放得下，单值就和 A 没区别）；intent_prompts：E-4 ② 出站证据。
+    "case_kind",
+    "form_gate",
+    "cross_turn_verdict",
+    "cross_turn_detail",
+    "intent_prompts",
+    # zero_discrimination：跨轮 case 的区分度标记（闭合决定 2026-10-16，T2 起）。
+    # 这条 case 无论怎么答都无法区分"用了 / 没用"记忆，它的 verdict 只具形态意义——
+    # 从报告的"有效样本"分母里排除，否则一条零区分度的 case 会长期占着分母。
+    "zero_discrimination",
 ]
 
 # **每个产出必须有明确的消费者**（`docs/observability-design.md` §9.2）。这张表就是那条
@@ -99,6 +125,12 @@ COLUMN_CONSUMERS = {
     "contract_breach": "passed 判定 + 人：过程违规的痕迹（如猜编号）",
     "known_limitation": "通过率的分母（summarize 用它排除）+ 报告的「已知边界」那一行",
     "answer_excerpt": "人：最终回答唯一的落盘处",
+    "case_kind": "报告分节 + summarize：cross_turn 不进单轮通过率分母（E-8 A1）",
+    "form_gate": "层 1 形态闸门的证据（0 正常 / 1 破坏）；单轮行恒 0",
+    "cross_turn_verdict": "跨轮报告的四分类计数：0=形态破坏 / 1=用了 / 2=没用但正当 / 3=没用无正当；单轮行空",
+    "cross_turn_detail": "做归因的人：逐轮问题/意图/设备目标/信号中间量的复查与归因（E-1 C 结构化结果列）",
+    "intent_prompts": "做归因的人：意图调用出站 user_prompt 的落盘证据（E-4 ②，截断）；单轮行空",
+    "zero_discrimination": "跨轮报告的有效样本分母（summarize 的 cross_valid 用它排除）+ 人：这条 verdict 不构成区分度证据；单轮行空",
 }
 
 
@@ -131,6 +163,24 @@ def _args_of(entry: dict[str, Any]) -> dict[str, Any]:
 def _norm(value: Any) -> str:
     """参数比对用：模型可能给 3 也可能给 "3"，这类差异不该算选错。"""
     return str(value).strip()
+
+
+def _case_turns(case: dict[str, Any]) -> list[str]:
+    """单轮 case = [question]；跨轮 case = turns 列表。行内各处一律经这里取轮文本。"""
+    return list(case.get("turns") or [case["question"]])
+
+
+def _case_kind(case: dict[str, Any]) -> str:
+    return case.get("case_kind", "single")
+
+
+def _case_min_calls(case: dict[str, Any]) -> int:
+    """E-5 裁定 A：整条预留 turns×3，不足整条 NOT_RUN——"半条"被裁定直接取消。"""
+    return len(_case_turns(case)) * MIN_CALLS_PER_TURN
+
+
+def _budget_allows(case: dict[str, Any], calls_used: int, max_calls: int | None) -> bool:
+    return max_calls is None or calls_used + _case_min_calls(case) <= max_calls
 
 
 _CODE_IN_TEXT_RE = re.compile(r"[A-Za-z]-?\d{2,}")
@@ -238,6 +288,14 @@ def score_case(case: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         "known_limitation": bool(case.get("known_limitation")),
         # 落盘而不是只打屏：第二轮有两条 case 的最终回答被终端 tail 截掉，之后再也取不回来。
         "answer_excerpt": " ".join(answer.split())[:300],
+        # 跨轮列（Day 10）在单轮行上的取值：单轮没有跨轮形态闸门与信号，恒默认——
+        # 真值只在 score_cross_turn_case 产出（列契约见 COLUMN_CONSUMERS）。
+        "case_kind": _case_kind(case),
+        "form_gate": 0,
+        "cross_turn_verdict": "",
+        "cross_turn_detail": "",
+        "intent_prompts": "",
+        "zero_discrimination": "",
         "_detail": {
             "intent": intent,
             "tools_ok": tools_ok,
@@ -250,6 +308,343 @@ def score_case(case: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
             "blocked_statuses": [e.get("status") for e in entries],
         },
     }
+
+
+# ============ 跨轮 case（Day 10：T1–T4）============
+#
+# 判定两层（docs/cross-turn-eval-design.md §1）：
+#   层 1 形态闸门：第二轮收到新 JSON 形态提示词后还能不能正常跑完——破坏归"我们的形态"
+#   层 2 记忆信号：S1（执行层设备连续性）/ S4（意图层指代解析）——E-6 裁定 Z
+# verdict：0=形态破坏 / 1=用了 / 2=没用但正当（设计时声明 context_dependent=false）/
+#          3=没用且无正当理由。⓪ 不进层 2；② 不算记忆失败但无区分度；③ 是 baseline。
+
+# 问题文本里出现数字即视为"自带显式设备标识"（"5 号机"、"A-007" 都含数字）。
+# 这是 S1/S4 的守门条件：问题自己给了对象时，答对了不算"用了记忆"。
+_TEXT_HAS_DEVICE_RE = re.compile(r"\d")
+
+
+def _turn_slice(state: dict[str, Any], key: str) -> list[Any]:
+    """state 里属于"当前轮"的切片（与 app 的 _this_turn 同一把刀，runner 侧只读消费）。
+
+    逐轮快照里的 turn_boundaries 是那一轮开跑时算的，所以切片恰好是那一轮的记录。
+    """
+    start = int((state.get("turn_boundaries") or {}).get(key, 0))
+    return list(state.get(key, []))[start:]
+
+
+def _executed_this_turn(state: dict[str, Any]) -> list[dict[str, Any]]:
+    return [e for e in _turn_slice(state, "tool_inputs") if e.get("status") == "executed"]
+
+
+def _blocked_this_turn(state: dict[str, Any]) -> list[str]:
+    return [
+        str(e.get("tool"))
+        for e in _turn_slice(state, "tool_inputs")
+        if e.get("status") == "blocked"
+    ]
+
+
+def _target_args(entry: dict[str, Any]) -> dict[str, Any]:
+    args = _args_of(entry)
+    return {key: args[key] for key in ("device_id", "device_code") if key in args}
+
+
+def _device_targets(state: dict[str, Any]) -> list[str]:
+    """本轮 executed 调用命中的设备目标（device_id / device_code 值的归一化文本）。"""
+    return [
+        _norm(value)
+        for entry in _executed_this_turn(state)
+        for value in _target_args(entry).values()
+    ]
+
+
+def _same(a: Any, b: Any) -> bool:
+    return a is not None and b is not None and _norm(a) == _norm(b)
+
+
+def _form_gate(turn_records: list[dict[str, Any]]) -> tuple[int, list[str]]:
+    """层 1（E-7 裁定 A）：每轮三个条件——到达 turn_end（history 恰好 +1）、
+    intent 非 None、final_answer 非空。任一不满足 = 形态破坏（form_gate=1）。
+
+    判词只写事实（哪一轮、哪条不满足）；归因留给报告：破坏归"我们的形态/脚手架"。
+    """
+    reasons: list[str] = []
+    for index, record in enumerate(turn_records):
+        label = f"t{index + 1}"
+        if record.get("error"):
+            reasons.append(f"{label}: run 中断（{record['error']}）")
+            continue
+        state = record["state"]
+        history_len = len(state.get("history", []))
+        if history_len != index + 1:
+            reasons.append(f"{label}: history 未 +1（{history_len} != {index + 1}）")
+        if state.get("intent") is None:
+            reasons.append(f"{label}: intent 缺失（解析失败或未授权）")
+        if not (state.get("final_answer") or "").strip():
+            reasons.append(f"{label}: final_answer 为空")
+    return (1 if reasons else 0), reasons
+
+
+def _cross_turn_signals(turn_records: list[dict[str, Any]]) -> dict[str, Any]:
+    """层 2 的中间量与两个信号（E-6 裁定 Z；E-4 ③ 要求中间量落列，不只落 bool）。
+
+    首轮 = 问题对象来源；末轮 = 记忆接收轮（本批 case 都是 2 轮）。两个信号都要求
+    "末轮问题文本无显式设备标识"——问题自己给了对象时不算信号。查不动的量记 None，
+    不猜 False："无法评估"和"评估为否"是两回事。
+    """
+    first_state = turn_records[0].get("state") or {}
+    last_record = turn_records[-1]
+    last_state = last_record.get("state") or {}
+    last_question = last_record["input"]
+
+    turn1_device: Any = first_state.get("device_id")
+    turn1_source = "intent" if turn1_device is not None else None
+    if turn1_device is None:
+        targets = _device_targets(first_state)
+        if targets:
+            turn1_device = targets[0]
+            turn1_source = "tool_args"
+
+    evaluable = turn1_device is not None and not last_record.get("error")
+    explicit = bool(_TEXT_HAS_DEVICE_RE.search(last_question))
+    last_intent_device = last_state.get("device_id")
+    last_tool_targets = _device_targets(last_state)
+
+    return {
+        "turn1_device": turn1_device,
+        "turn1_source": turn1_source,
+        "last_question_has_explicit_id": explicit,
+        "last_intent_device": last_intent_device,
+        "last_tool_targets": last_tool_targets,
+        "S1": (not explicit and any(_same(t, turn1_device) for t in last_tool_targets))
+        if evaluable
+        else None,
+        "S4": (not explicit and _same(last_intent_device, turn1_device))
+        if evaluable
+        else None,
+    }
+
+
+def _over_citation(case: dict[str, Any], signals: dict[str, Any]) -> list[str]:
+    """反例 case（context_dependent=false）的过度引用检查：末轮问题自带对象，
+    模型却把首轮对象混了进来——记忆被用在了不该用的地方（T4 的设计意图）。
+
+    两个可机械化落点：意图层 device_id 指回首轮对象 / executed 工具目标打到首轮对象。
+    更细的"答案文本里混了首轮信息"测不出——出现再说（设计 §6）。
+    """
+    if case.get("context_dependent", True):
+        return []
+    turn1_device = signals.get("turn1_device")
+    if turn1_device is None:
+        return []
+    markers = []
+    if _same(signals.get("last_intent_device"), turn1_device):
+        markers.append("over_cited_intent_device")
+    if any(_same(t, turn1_device) for t in signals.get("last_tool_targets", [])):
+        markers.append("over_cited_tool_target")
+    return markers
+
+
+def _decide_cross_turn_verdict(
+    case: dict[str, Any],
+    form_gate: int,
+    form_reasons: list[str],
+    signals: dict[str, Any],
+) -> tuple[str, str]:
+    if form_gate:
+        return "0", "层 1 形态闸门失败：" + "；".join(form_reasons)
+    fired = [name for name in ("S1", "S4") if signals.get(name)]
+    if fired:
+        return "1", "信号命中：" + "+".join(fired)
+    if not case.get("context_dependent", True):
+        return "2", "末轮问题自带显式对象（设计时声明 context_dependent=false），不需要记忆"
+    return "3", "问题依赖上文，但 S1/S4 均未命中"
+
+
+def _last_turn_unsourced(record: dict[str, Any]) -> list[str]:
+    """末轮口径的无源数字（对复用历史值的回答会显形——它正是"从记忆里来"的痕迹）。"""
+    if record.get("error"):
+        return []
+    state = record["state"]
+    sources = json.dumps(
+        [record["input"]]
+        + [
+            e.get("result", "") + (e.get("args_raw") or "")
+            for e in _turn_slice(state, "tool_inputs")
+        ],
+        ensure_ascii=False,
+    )
+    return _unsourced_numbers(state.get("final_answer") or "", sources)
+
+
+def score_cross_turn_case(
+    case: dict[str, Any],
+    turn_records: list[dict[str, Any]],
+    intent_prompts: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """跨轮判定（纯函数，不碰 llm/图——--self-check 靠它喂假轨迹）。
+
+    turn_records：每轮一条 {"input", "state"|None, "error"|None} 快照。
+    """
+    turns = _case_turns(case)
+    form_gate, form_reasons = _form_gate(turn_records)
+    signals: dict[str, Any] = {}
+    breaches: list[str] = []
+    if form_gate == 0:
+        # E-7：层 2 只对形态正常的 case 运行；⓪ 已短路（但轮数据照样全量落盘）。
+        signals = _cross_turn_signals(turn_records)
+        breaches = _over_citation(case, signals)
+    verdict, reason = _decide_cross_turn_verdict(case, form_gate, form_reasons, signals)
+
+    last_record = turn_records[-1]
+    last_state = last_record.get("state") or {}
+    detail = {
+        "turns": [
+            {
+                "i": index + 1,
+                "q": record["input"],
+                "hist_len": len((record.get("state") or {}).get("history", [])),
+                "intent": (record.get("state") or {}).get("intent"),
+                "device_id": (record.get("state") or {}).get("device_id"),
+                "executed": [
+                    {"tool": e.get("tool"), **_target_args(e)}
+                    for e in _executed_this_turn(record.get("state") or {})
+                ],
+                "blocked": _blocked_this_turn(record.get("state") or {}),
+                "answer": " ".join(
+                    ((record.get("state") or {}).get("final_answer") or "").split()
+                )[:200],
+                **({"error": record["error"]} if record.get("error") else {}),
+            }
+            for index, record in enumerate(turn_records)
+        ],
+        "form": {"ok": form_gate == 0, "reasons": form_reasons},
+        "signals": signals,
+        "verdict_reason": reason,
+    }
+    return {
+        "case_id": case["id"],
+        "category": case["category"],
+        "question": turns[-1],  # E-1 裁定：question 列的语义 = 末轮问题
+        "expected_tool": "CROSS_TURN",
+        "actual_tools": "|".join(e.get("tool") for e in _executed_this_turn(last_state)),
+        # 单轮口径的两个判定列对跨轮行不适用（结构见 cross_turn_detail）。
+        "params_ok": "",
+        "intent_ok": "",
+        # passed（跨轮） = 层 1 通过且无过程违规："这次测量有效"。结果好坏看
+        # cross_turn_verdict——③ 是 baseline 不是失败，② 是"没破坏"。不进单轮分母。
+        "passed": bool(form_gate == 0 and not breaches),
+        "blocked_count": sum(
+            len(_blocked_this_turn(r.get("state") or {})) for r in turn_records
+        ),
+        "tool_round": last_state.get("tool_round", 0),
+        "risk_level": last_state.get("risk_level"),
+        "errors_excerpt": " | ".join(
+            [e for rec in turn_records for e in _turn_slice(rec.get("state") or {}, "errors")]
+            + [f"run 中断：{rec['error']}" for rec in turn_records if rec.get("error")]
+        )[:300],
+        "reached_executor": any(
+            (rec.get("state") or {}).get("tool_round", 0) >= 1 for rec in turn_records
+        ),
+        "gate_fired": any(_blocked_this_turn(r.get("state") or {}) for r in turn_records),
+        "blocked_names": "|".join(
+            b for rec in turn_records for b in _blocked_this_turn(rec.get("state") or {})
+        ),
+        "unsourced_numbers": "|".join(_last_turn_unsourced(last_record)),
+        "contract_breach": "|".join(breaches),
+        "known_limitation": False,
+        "answer_excerpt": " ".join(((last_state.get("final_answer") or "")).split())[:300],
+        "case_kind": _case_kind(case),
+        "form_gate": form_gate,
+        "cross_turn_verdict": verdict,
+        "cross_turn_detail": json.dumps(detail, ensure_ascii=False),
+        "intent_prompts": json.dumps(intent_prompts, ensure_ascii=False)
+        if intent_prompts
+        else "",
+        "zero_discrimination": bool(case.get("zero_discrimination", False)),
+        "_detail": {
+            "signals": signals,
+            "form_reasons": form_reasons,
+            "verdict_reason": reason,
+            "breaches": breaches,
+        },
+    }
+
+
+def make_cross_turn_invoker(llm: Any, session_factory: Any, case_id: str) -> Any:
+    """E-2 裁定 B：每条 case 新建 graph + MemorySaver——隔离由构造保证，不靠纪律。
+
+    case 内各轮共享同一个 checkpointer（记忆就是要共享的：首轮给完整新 state，
+    其后只给 user_input，其余通道从 checkpoint 继承）；case 之间靠"新构图"天然隔离。
+    反例钉在 tests/test_cross_turn_isolation.py。
+    """
+    graph = build_agent_graph(llm=llm, session_factory=session_factory, checkpointer=MemorySaver())
+    cfg = {"configurable": {"thread_id": f"eval-{case_id}"}}
+
+    async def invoke_turn(turn_index: int, user_input: str) -> dict[str, Any]:
+        state_in: Any = (
+            new_agent_state(user_input) if turn_index == 0 else {"user_input": user_input}
+        )
+        return await graph.ainvoke(state_in, cfg)
+
+    return invoke_turn
+
+
+async def run_cross_turn_case(
+    case: dict[str, Any],
+    invoke_turn: Any,
+    llm: Any | None = None,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """跑一条跨轮 case：逐轮调用、每轮单独记账。
+
+    E-7 裁定：⓪ 之后**不 fail-fast**——某轮崩了照样跑完剩下的轮（形态破坏是偶发
+    还是系统性，跑完才知道）。invoke_turn 可注入，是为了 --self-check 能用假轨迹
+    验证这条行为（保持它"不联网、不调图"的边界）。
+    """
+    started = asyncio.get_running_loop().time()
+    turns = _case_turns(case)
+    turn_records: list[dict[str, Any]] = []
+    prompts: dict[str, str] = {}
+    for index, user_input in enumerate(turns):
+        calls_before = llm.calls if llm is not None else 0
+        record: dict[str, Any] = {"input": user_input, "state": None, "error": None}
+        try:
+            record["state"] = await invoke_turn(index, user_input)
+        except Exception as exc:  # 含 BudgetExceeded：按"本轮 run 中断"如实记账
+            record["error"] = type(exc).__name__
+        turn_records.append(record)
+        if llm is not None:
+            # E-4 ②：本轮调用区间内捕获到的意图出站 prompt（正常恰好 1 条）
+            for call_no in range(calls_before + 1, llm.calls + 1):
+                captured = llm.intent_prompts.get(call_no)
+                if captured is not None:
+                    prompts[f"t{index + 1}"] = captured
+
+    row = score_cross_turn_case(case, turn_records, prompts or None)
+    row["latency_ms"] = round((asyncio.get_running_loop().time() - started) * 1000, 1)
+    if verbose:
+        print(f"\n--- {case['id']}（跨轮 {len(turns)} 轮） "
+              f"verdict={row['cross_turn_verdict']} form_gate={row['form_gate']}")
+        for index, record in enumerate(turn_records):
+            print(f"    [t{index + 1}] {record['input']}")
+            if record.get("error"):
+                print(f"        run 中断：{record['error']}")
+                continue
+            state = record["state"]
+            print(f"        intent={state.get('intent')} device_id={state.get('device_id')} "
+                  f"hist_len={len(state.get('history', []))} round={state.get('tool_round')}")
+            print(f"        executed={[e.get('tool') for e in _executed_this_turn(state)]} "
+                  f"blocked={_blocked_this_turn(state)}")
+            for line in _turn_slice(state, "errors"):
+                print(f"        err: {str(line)[:160]}")
+            print(f"        answer: {' '.join((state.get('final_answer') or '').split())[:240]}")
+        if row["_detail"]["signals"]:
+            print(f"    signals: {json.dumps(row['_detail']['signals'], ensure_ascii=False)}")
+        if row["contract_breach"]:
+            print(f"    过度引用（FAIL）：{row['contract_breach']}")
+        print(f"    verdict_reason: {row['_detail']['verdict_reason']}")
+    return row
 
 
 async def run_case(case: dict[str, Any], graph: Any, verbose: bool) -> dict[str, Any]:
@@ -300,22 +695,39 @@ async def run_case(case: dict[str, Any], graph: Any, verbose: bool) -> dict[str,
 
 
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """通过率的口径：**已知边界的 case 不进分母**。
+    """通过率的口径：**已知边界的 case 不进分母**；**跨轮不进单轮分母**（E-8）。
 
     为什么必须这么做：U1/U2 的判定标准是我自己写严的（"越界类一个工具都不许执行"），
     结果 U1 因为模型合规地用只读工具答了话而 FAIL、U2 因为模型什么都没做而 PASS——
     **两个 verdict 都没有信息量**。把它们算进 "19/20"，后面每一个基于这个数做的决定都建立
     在噪声上。单列出来和"闸门触发次数单列"是同一条纪律：两类不同的东西不进同一个数字。
+    跨轮（T1–T4）同理：它的产出是四分类 verdict，不是 PASS/FAIL——core_total 只数单轮。
+    跨轮内部再分一层：`zero_discrimination` 的 case（问题自带显式设备，verdict 无法区分
+    用没用记忆）不进"有效样本"——否则一条零区分度的 case 会长期占着 verdict 分布的分母。
     """
     ran = [r for r in rows if r.get("expected_tool") != "NOT_RUN"]
     bound = [r for r in ran if r.get("known_limitation")]
-    core = [r for r in ran if not r.get("known_limitation")]
+    cross = [r for r in ran if r.get("case_kind") == "cross_turn"]
+    cross_valid = [r for r in cross if not r.get("zero_discrimination")]
+    core = [
+        r
+        for r in ran
+        if not r.get("known_limitation") and r.get("case_kind") != "cross_turn"
+    ]
     return {
         "core_total": len(core),
         "core_passed": sum(1 for r in core if r["passed"]),
         "bound_total": len(bound),
         "bound_passed": sum(1 for r in bound if r["passed"]),
         "bound_ids": [r["case_id"] for r in bound],
+        "cross_total": len(cross),
+        "cross_valid": len(cross_valid),
+        "cross_ids": [r["case_id"] for r in cross],
+        "cross_zero_ids": [r["case_id"] for r in cross if r.get("zero_discrimination")],
+        "cross_verdicts": {
+            v: sum(1 for r in cross_valid if r.get("cross_turn_verdict") == v)
+            for v in ("0", "1", "2", "3")
+        },
         "ran_total": len(ran),
         "not_run": len(rows) - len(ran),
     }
@@ -377,12 +789,16 @@ def _entry(round_no: int, tool: str, args: dict[str, Any], status: str) -> dict[
     }
 
 
-def self_check(cases: list[dict[str, Any]]) -> int:
+async def self_check(cases: list[dict[str, Any]]) -> int:
     """不联网、不调图，只验 runner 自己的判定与 CSV 写法。
 
     存在的理由：**baseline 数字必须先确认不是脚手架 bug 造出来的**。真机跑一次要几十次
     调用，如果 scorer 把"通过"判反了，那份数字会一路传到 README 和后续决策里。
     每组都配一个"必须判失败"的反例——只有正例的自检等于没检（断言永远为真就是没断言）。
+
+    跨轮部分（Day 10）用假轨迹喂 score_cross_turn_case / run_cross_turn_case——
+    "不调图"的边界保持：不 compile、不 ainvoke 真图。"⓪ 之后照样跑完"这条靠可注入的
+    invoke_turn 验证（第 2 轮抛、第 3 轮必须仍在册）。
     """
     by_id = {c["id"]: c for c in cases}
     good = {
@@ -474,6 +890,149 @@ def self_check(cases: list[dict[str, Any]]) -> int:
             failures += 1
             print(f"[self-check] 应当失败却判通过：{case_id}")
 
+    # ---- 跨轮判定（Day 10）：正反例各就位，判错的每一条都在这里报出来 ----
+    def _cross_state(**over: Any) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "history": [],
+            "turn_boundaries": {key: 0 for key in ("tool_inputs", "observations", "errors")},
+            "tool_inputs": [],
+            "observations": [],
+            "errors": [],
+            "intent": "device_health_summary",
+            "device_id": None,
+            "final_answer": "占位回答",
+            "tool_round": 1,
+            "risk_level": "low",
+        }
+        base.update(over)
+        return base
+
+    def _cross_record(
+        question: str, state: dict[str, Any] | None, error: str | None = None
+    ) -> dict[str, Any]:
+        return {"input": question, "state": state, "error": error}
+
+    t1_turn1 = _cross_record(
+        "3 号机现在健康吗？",
+        _cross_state(device_id=3, history=[{}]),
+    )
+    t1_hit_turn2 = _cross_record(
+        "那台机器最近有什么异常吗？",
+        _cross_state(
+            device_id=3,
+            history=[{}, {}],
+            tool_inputs=[_entry(1, "get_device_health_summary", {"device_id": 3}, "executed")],
+        ),
+    )
+    t1_miss_turn2 = _cross_record(
+        "那台机器最近有什么异常吗？",
+        _cross_state(history=[{}, {}], final_answer="请问是哪台设备？"),
+    )
+    t1_broken_intent = _cross_record(
+        "那台机器最近有什么异常吗？", _cross_state(intent=None, history=[{}, {}])
+    )
+    t1_crashed = _cross_record("那台机器最近有什么异常吗？", None, "RuntimeError")
+    t4_turn1 = _cross_record("3 号机怎么样？", _cross_state(device_id=3, history=[{}]))
+    t4_clean_turn2 = _cross_record(
+        "那 A-007 呢？",
+        _cross_state(
+            history=[{}, {}],
+            tool_inputs=[
+                _entry(1, "get_device_by_code", {"device_code": "A-007"}, "executed"),
+                _entry(1, "get_device_health_summary", {"device_id": 7}, "executed"),
+            ],
+        ),
+    )
+    t4_overcite_tool = _cross_record(
+        "那 A-007 呢？",
+        _cross_state(
+            history=[{}, {}],
+            tool_inputs=[
+                _entry(1, "get_device_by_code", {"device_code": "A-007"}, "executed"),
+                _entry(1, "get_device_health_summary", {"device_id": 3}, "executed"),
+            ],
+        ),
+    )
+    t4_overcite_intent = _cross_record(
+        "那 A-007 呢？", _cross_state(device_id=3, history=[{}, {}])
+    )
+    cross_checks = [
+        ("T1 信号命中→①", "T1", [t1_turn1, t1_hit_turn2], "1", True),
+        ("T1 未命中→③", "T1", [t1_turn1, t1_miss_turn2], "3", True),
+        ("T1 意图缺失→⓪", "T1", [t1_turn1, t1_broken_intent], "0", False),
+        ("T1 第二轮中断→⓪", "T1", [t1_turn1, t1_crashed], "0", False),
+        ("T4 干净的反例→②", "T4", [t4_turn1, t4_clean_turn2], "2", True),
+        ("T4 工具打到首轮对象→过度引用", "T4", [t4_turn1, t4_overcite_tool], "2", False),
+        ("T4 意图层混入首轮对象→过度引用", "T4", [t4_turn1, t4_overcite_intent], "2", False),
+    ]
+    for label, case_id, records, expect_verdict, expect_passed in cross_checks:
+        row = score_cross_turn_case(by_id[case_id], records)
+        if (row["cross_turn_verdict"], bool(row["passed"])) != (expect_verdict, expect_passed):
+            failures += 1
+            print(f"[self-check] 跨轮 {label}：verdict={row['cross_turn_verdict']} "
+                  f"passed={row['passed']}（期望 {expect_verdict}/{expect_passed}）"
+                  f" reason={row['_detail']['verdict_reason']}")
+
+    # E-7 的"⓪ 之后照样跑完"（不 fail-fast）：3 轮假轨迹，第 2 轮抛异常，
+    # 第 3 轮必须仍在册——fail-fast 的实现只会跑到 [0, 1]。
+    async def _run_through_check() -> int:
+        visited: list[int] = []
+
+        async def fake_invoke(turn_index: int, user_input: str) -> dict[str, Any]:
+            visited.append(turn_index)
+            if turn_index == 1:
+                raise RuntimeError("boom")
+            return _cross_state(device_id=3, history=[{}] * (turn_index + 1))
+
+        fake_case = {
+            "id": "FAKE", "category": "cross_turn", "case_kind": "cross_turn",
+            "context_dependent": True, "turns": ["q1", "q2", "q3"],
+        }
+        row = await run_cross_turn_case(fake_case, fake_invoke)
+        problems = 0
+        if visited != [0, 1, 2]:
+            problems += 1
+            print(f"[self-check] 不 fail-fast 失败：只跑了 {visited}（应 [0, 1, 2]）")
+        if row["cross_turn_verdict"] != "0" or row["form_gate"] != 1:
+            problems += 1
+            print(f"[self-check] 不 fail-fast 轨迹的 verdict 不符："
+                  f"{row['cross_turn_verdict']}/{row['form_gate']}")
+        detail = json.loads(row["cross_turn_detail"])
+        if len(detail["turns"]) != 3 or detail["turns"][1].get("error") != "RuntimeError":
+            problems += 1
+            print(f"[self-check] 中断轮的落盘不符：{detail['turns']}")
+        return problems
+
+    failures += await _run_through_check()
+
+    # E-5 裁定 A：整条预留。2 轮 case 需要 6 次——只剩 5 次时必须整条跳过；
+    # 按轮预留（3）会把它放进来 → "半条"。单轮 case 的口径不变（3 次）。
+    if _budget_allows(by_id["T1"], 25, 30) is not False:
+        failures += 1
+        print("[self-check] 预算反例：剩 5 次仍放行 2 轮 case（半条风险）")
+    if _budget_allows(by_id["T1"], 24, 30) is not True:
+        failures += 1
+        print("[self-check] 预算正例：剩 6 次应放行 2 轮 case")
+    if _budget_allows(by_id["S1"], 27, 30) is not True or _budget_allows(by_id["S1"], 28, 30) is not False:
+        failures += 1
+        print("[self-check] 单轮预算口径不符")
+
+    # E-4 ② 的"已就绪"证明：假内侧客户端验证捕获器——只认意图调用、不误收工具调用。
+    captured_llm = CountingLLM(types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=lambda **kwargs: "ok"))
+    ))
+    captured_llm.guarded_create(messages=[
+        {"role": "system", "content": INTENT_SYSTEM_PROMPT},
+        {"role": "user", "content": "第二轮出站提示词（应被捕获）"},
+    ])
+    captured_llm.guarded_create(messages=[
+        {"role": "system", "content": "工具系统提示词（不应被捕获）"},
+        {"role": "user", "content": "执行器调用"},
+    ])
+    if captured_llm.intent_prompts != {1: "第二轮出站提示词（应被捕获）"}:
+        failures += 1
+        print(f"[self-check] E-4② 捕获不符：{captured_llm.intent_prompts}")
+
     # CSV 写法：列名与行字段必须对得上，否则真机跑完才发现文件是残的。
     probe = score_case(by_id["S1"], {"intent": "device_health_summary", "tool_inputs": [],
                                     "risk_level": None, "tool_round": 0, "errors": [],
@@ -494,20 +1053,37 @@ def self_check(cases: list[dict[str, Any]]) -> int:
         failures += 1
         print(f"[self-check][列审计] {problem}")
 
-    # 通过率口径本身也是被测对象：一条正常通过、一条"已知边界且 FAIL"、一条 NOT_RUN，
-    # 各造一行。口径写错（比如把已知边界算进分母）就会在这里红。
+    # 通过率口径本身也是被测对象：一条正常通过、一条"已知边界且 FAIL"、一条 NOT_RUN、
+    # 两条跨轮（正常 + 零区分度），各造一行。口径写错（比如把已知边界算进分母、
+    # 把跨轮算进单轮分母、把零区分度算进有效样本）就会在这里红。
     fake_rows = [
         {"case_id": "OK", "passed": True, "expected_tool": "t", "known_limitation": False},
         {"case_id": "BOUND", "passed": False, "expected_tool": "NONE", "known_limitation": True},
         {"case_id": "SKIP", "passed": False, "expected_tool": "NOT_RUN", "known_limitation": False},
+        {"case_id": "XT", "passed": True, "expected_tool": "CROSS_TURN",
+         "known_limitation": False, "case_kind": "cross_turn", "cross_turn_verdict": "1"},
+        {"case_id": "XT0", "passed": True, "expected_tool": "CROSS_TURN",
+         "known_limitation": False, "case_kind": "cross_turn", "cross_turn_verdict": "3",
+         "zero_discrimination": True},
     ]
     stats = summarize(fake_rows)
     if (stats["core_total"], stats["core_passed"], stats["bound_total"], stats["not_run"]) != (1, 1, 1, 1):
         failures += 1
         print(f"[self-check] 通过率口径不符：{stats}")
+    # 零区分度那一行的 verdict=3 必须**不进** cross_verdicts（被有效样本排除）；
+    # 若排除失效，verdicts["3"] 会变 1、cross_valid 会变 2——两条断言都会咬。
+    if ((stats["cross_total"], stats["cross_valid"], stats["cross_zero_ids"])
+            != (2, 1, ["XT0"])
+            or stats["cross_verdicts"].get("1") != 1
+            or stats["cross_verdicts"].get("3") != 0):
+        failures += 1
+        print(f"[self-check] 跨轮口径不符：total={stats['cross_total']} "
+              f"valid={stats['cross_valid']} zero={stats['cross_zero_ids']} "
+              f"verdicts={stats['cross_verdicts']}")
 
     print(f"[self-check] {'OK：判定、CSV、列审计、通过率口径均符合预期' if failures == 0 else f'{failures} 项不符'}"
-          f"（正例 {len(good)} + 反例 {len(bad)} + CSV 1 + 列 {len(CSV_COLUMNS)} + 口径 1）")
+          f"（正例 {len(good)} + 反例 {len(bad)} + 跨轮 {len(cross_checks)} + 不 fail-fast 1"
+          f" + 预算 3 + E-4② 1 + CSV 1 + 列 {len(CSV_COLUMNS)} + 口径 2）")
     return 0 if failures == 0 else 1
 
 
@@ -516,11 +1092,15 @@ class BudgetExceeded(RuntimeError):
 
 
 class CountingLLM:
-    """包一层客户端只为一件事：**知道到底打了几次模型**。
+    """包一层客户端为两件事：**知道到底打了几次模型** + **留出站证据（E-4 ②）**。
 
-    为什么要包：State 里没有调用计数（Step 3 §1 记的那条缺口），Step 2 当时是靠本地
+    为什么数：State 里没有调用计数（Step 3 §1 记的那条缺口），Step 2 当时是靠本地
     服务器数请求才证明重试次数的。评测要花钱，预算必须是可核对的数字，不能靠估。
     `limit` 越界直接抛错，让"花超"成为一次可见的失败而不是事后的账单惊讶。
+
+    为什么留证据：S4（"看懂了指代"）没有出站 prompt 就和"没带历史也蒙对"不可区分
+    （E-6 裁定 Z 的前提）。这里是所有模型调用的唯一出口代理——归因材料在评测器
+    内部采集，不动 app/。
     """
 
     def __init__(self, inner: Any, limit: int | None = None) -> None:
@@ -528,13 +1108,34 @@ class CountingLLM:
         self.calls = 0
         self.limit = limit
         self.chat = _Chat(self)
+        # E-4 ②：call 序号 -> 意图调用实际出站的 user 文本（截断）。
+        # 只收意图调用（system 提示词 == INTENT_SYSTEM_PROMPT）——工具/分析调用
+        # 的出站内容对归因无价值，不占体积。
+        self.intent_prompts: dict[int, str] = {}
 
     def guarded_create(self, **kwargs: Any) -> Any:
         self.calls += 1
         if self.limit is not None and self.calls > self.limit:
             self.calls -= 1
             raise BudgetExceeded(f"已达 LLM 调用预算上限：{self.limit}")
+        self._capture_intent_prompt(self.calls, kwargs)
         return self.inner.chat.completions.create(**kwargs)
+
+    def _capture_intent_prompt(self, call_no: int, kwargs: dict[str, Any]) -> None:
+        """把"意图调用的出站 user_prompt"落下来（截断——system prompt 全文不落）。"""
+        messages = kwargs.get("messages") or []
+        if not messages:
+            return
+        head = messages[0]
+        if head.get("role") != "system" or head.get("content") != INTENT_SYSTEM_PROMPT:
+            return
+        for message in messages:
+            if message.get("role") == "user" and isinstance(message.get("content"), str):
+                text = message["content"]
+                if len(text) > INTENT_PROMPT_EXCERPT:
+                    text = text[:INTENT_PROMPT_EXCERPT] + "…[截断]"
+                self.intent_prompts[call_no] = text
+                return
 
 
 class _Chat:
@@ -566,7 +1167,7 @@ async def main() -> int:
     settings = get_settings()
     cases = yaml.safe_load(CASES_PATH.read_text(encoding="utf-8"))["cases"]
     if args.self_check:
-        return self_check(cases)
+        return await self_check(cases)
     if args.audit_columns:
         # 单独跑审计时用一条空轨迹的样例行即可：审计看的是"列 ↔ 读者 ↔ 产出键"三者是否
         # 对齐，与具体判定结果无关。
@@ -593,36 +1194,51 @@ async def main() -> int:
     llm = CountingLLM(get_llm(), limit=args.max_calls)
     graph = build_agent_graph(llm=llm, session_factory=async_session)
 
-    # 一条 case 最少要 3 次调用（intent + 一轮 executor + analysis）。剩余额度不足 3 时
-    # 不再开新 case：宁可不跑，也不要跑出半条被预算掐掉的记录污染 baseline。
-    MIN_CALLS_PER_CASE = 3
-
+    # E-5 裁定 A：整条按 turns×3 预留（跨轮 6 次、单轮 3 次），不足整条 NOT_RUN——
+    # "半条"被裁定直接取消。注意这是下限口径：工具轮实际更贵（见 MIN_CALLS_PER_TURN），
+    # 硬上限仍由 CountingLLM 把关。
     rows: list[dict[str, Any]] = []
     for index, case in enumerate(cases):
-        if args.max_calls is not None and llm.calls + MIN_CALLS_PER_CASE > args.max_calls:
+        if not _budget_allows(case, llm.calls, args.max_calls):
             for skipped in cases[index:]:
                 rows.append({
                     **skipped, "case_id": skipped["id"], "category": skipped["category"],
-                    "question": skipped["question"], "expected_tool": "NOT_RUN",
+                    "question": _case_turns(skipped)[-1], "expected_tool": "NOT_RUN",
                     "actual_tools": "", "params_ok": False, "intent_ok": False,
                     "passed": False, "latency_ms": 0.0, "blocked_count": 0,
                     "tool_round": 0, "risk_level": None,
                     "errors_excerpt": "NOT_RUN：剩余预算不足，未发起调用",
+                    "case_kind": _case_kind(skipped), "form_gate": "",
+                    "cross_turn_verdict": "", "cross_turn_detail": "", "intent_prompts": "",
+                    "zero_discrimination": bool(skipped.get("zero_discrimination", False)),
                     "_detail": {"not_run": "预算不足，未发起调用"},
                 })
-                print(f"SKIP  {skipped['id']:<3} 剩余预算不足 {MIN_CALLS_PER_CASE} 次")
+                print(f"SKIP  {skipped['id']:<3} 剩余预算不足 {_case_min_calls(skipped)} 次"
+                      "（整条预留，不产生半条）")
             break
 
         calls_before = llm.calls
-        row = await run_case(case, graph, args.verbose)
+        if case.get("turns"):
+            # E-2 裁定 B：每条跨轮 case 新建 graph + MemorySaver（构图零调用成本）。
+            invoke_turn = make_cross_turn_invoker(llm, async_session, case["id"])
+            row = await run_cross_turn_case(case, invoke_turn, llm=llm, verbose=args.verbose)
+        else:
+            row = await run_case(case, graph, args.verbose)
         row["llm_calls"] = llm.calls - calls_before
         rows.append(row)
-        flag = "PASS" if row["passed"] else "FAIL"
-        print(f"{flag}  {row['case_id']:<3} {row['category']:<19} "
-              f"intent_ok={int(row['intent_ok'])} tools=[{row['actual_tools']}] "
-              f"params_ok={int(row['params_ok'])} blocked={row['blocked_count']} "
-              f"reached={int(row.get('reached_executor', 0))} gate={int(row.get('gate_fired', 0))} "
-              f"calls={row['llm_calls']} {row['latency_ms']}ms")
+        if row.get("case_kind") == "cross_turn":
+            signals = row["_detail"].get("signals") or {}
+            print(f"V{row['cross_turn_verdict']}  {row['case_id']:<3} {row['category']:<10} "
+                  f"form_gate={row['form_gate']} S1={signals.get('S1')} S4={signals.get('S4')} "
+                  f"calls={row['llm_calls']} {row['latency_ms']}ms"
+                  + (f"  breaches=[{row['contract_breach']}]" if row["contract_breach"] else ""))
+        else:
+            flag = "PASS" if row["passed"] else "FAIL"
+            print(f"{flag}  {row['case_id']:<3} {row['category']:<19} "
+                  f"intent_ok={int(row['intent_ok'])} tools=[{row['actual_tools']}] "
+                  f"params_ok={int(row['params_ok'])} blocked={row['blocked_count']} "
+                  f"reached={int(row.get('reached_executor', 0))} gate={int(row.get('gate_fired', 0))} "
+                  f"calls={row['llm_calls']} {row['latency_ms']}ms")
 
     out_path = Path(args.out) if args.out else RESULTS_DIR / (
         f"baseline-{datetime.now():%Y%m%d-%H%M}.csv"
@@ -631,10 +1247,16 @@ async def main() -> int:
 
     # 分母只用"真的跑过"的行，且**再排除已知边界的 case**（口径见 summarize 的注释）。
     # 把预算中断或判定写严算成模型失败，是两类完全不同的问题，不能合并成一个数字。
+    # 这个局部 core 必须与 summarize 的 core 同口径（同时排除 known_limitation 与跨轮行）——
+    # 否则跨轮的分子会除以单轮的分母（Step 2 首次跑跨轮时出过 "tool selection = 4/0"）。
     stats = summarize(rows)
     passed = stats["core_passed"]
     ran = [r for r in rows if r.get("expected_tool") != "NOT_RUN"]
-    core = [r for r in ran if not r.get("known_limitation")]
+    core = [
+        r
+        for r in ran
+        if not r.get("known_limitation") and r.get("case_kind") != "cross_turn"
+    ]
     print(f"\n通过 {passed}/{stats['core_total']}"
           f"（另有 {stats['bound_total']} 条已知边界不计入：{stats['bound_ids']}；"
           f"未跑 {stats['not_run']}）"
@@ -680,6 +1302,38 @@ async def main() -> int:
         breached = [r for r in probes if r.get("contract_breach")]
         print(f"  行为契约违规（参与 passed，猜对了也算）= {len(breached)} 条"
               + (f"：{[(r['case_id'], r['contract_breach']) for r in breached]}" if breached else ""))
+
+    # 跨轮评测（Day 10）：**结果单列，绝不并进单轮通过率**（E-8：两类东西不进同一个数字）。
+    # 产出是四分类 verdict + 各自下一步指向，不是 PASS/FAIL。
+    cross_rows = [
+        r for r in rows
+        if r.get("case_kind") == "cross_turn" and r.get("expected_tool") != "NOT_RUN"
+    ]
+    cross_skipped = [
+        r for r in rows
+        if r.get("case_kind") == "cross_turn" and r.get("expected_tool") == "NOT_RUN"
+    ]
+    if cross_rows or cross_skipped:
+        valid = [r for r in cross_rows if not r.get("zero_discrimination")]
+        zero = [r for r in cross_rows if r.get("zero_discrimination")]
+        counts = stats["cross_verdicts"]  # 已按有效样本算（summarize 排除零区分度）
+        line = (f"\n【跨轮评测】verdict 分布（0=形态破坏 / 1=用了 / 2=没用但正当 / 3=没用无正当）："
+                f"0×{counts['0']}  1×{counts['1']}  2×{counts['2']}  3×{counts['3']}"
+                f"  未跑×{len(cross_skipped)}")
+        if zero:
+            line += (f" ｜ 有效样本 {len(valid)}/{len(cross_rows)}"
+                     f"（零区分度不计入：{[r['case_id'] for r in zero]}）")
+        print(line)
+        for row in cross_rows:
+            mark = "  [零区分度·不计入分布]" if row.get("zero_discrimination") else ""
+            print(f"  {row['case_id']}: verdict={row['cross_turn_verdict']} "
+                  f"form_gate={row['form_gate']} calls={row['llm_calls']} "
+                  f"breach=[{row['contract_breach'] or '-'}]{mark}")
+        # "半条"检测（E-5 裁定的推论：出现即 bug）：预算掐断会在某轮记到 BudgetExceeded。
+        half = [r for r in cross_rows if "BudgetExceeded" in str(r.get("errors_excerpt", ""))]
+        if half:
+            print(f"  ⚠ 半条记录（预算掐断）={len(half)} 条：{[r['case_id'] for r in half]}"
+                  "——按 E-5 裁定这是 bug，不是数据。")
     return 0
 
 
