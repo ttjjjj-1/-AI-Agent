@@ -3,8 +3,8 @@ An enterprise-grade AI Agent for intelligent device operations and maintenance, 
 基于 LangGraph 构建面向智能设备运维场景的企业级 AI Agent，通过 RAG、Tool Calling、Memory 和 Human-in-the-loop 实现设备查询、故障诊断、SOP 检索、工单管理、运维报告及高风险设备控制，并结合 PostgreSQL、Redis、Milvus 和 Prometheus/Grafana 构建完整的数据与可观测性体系。
 
 > **⚠️ 上面和下面那张图是目标蓝图，范围大于当前实现。**
-> 截至 Day 10，仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，以及 **LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**脚本级多轮记忆**）+ **跨轮记忆真机评测**（`evals/`，T1–T4 两轮对照，默认不进 pytest）。
-> **尚未实现**：RAG、Milvus、Redis（跨会话/跨进程记忆）、HTTP 聊天端点、高风险操作的执行与人工确认闭环、Prometheus/Grafana。图中的 `Tool[6 个工具函数]` 目前有 **3 个只读工具**（健康摘要、按编号定位设备、按 ID 取档案）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint（进程内 `MemorySaver`）**——图里的 `MemorySaver / Redis` 只实现了前者，且只有脚本级调用方。
+> 截至 Day 11，仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、**Agent 聊天端点（`POST /api/v1/agent/chat`，带 `thread_id` 的多轮会话）**、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，以及 **LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**多轮记忆**）+ **跨轮记忆真机评测**（`evals/`，T1–T4 两轮对照，默认不进 pytest）。
+> **尚未实现**：RAG、Milvus、Redis（跨会话/跨进程记忆）、高风险操作的执行与人工确认闭环、Prometheus/Grafana。图中的 `Tool[6 个工具函数]` 目前有 **3 个只读工具**（健康摘要、按编号定位设备、按 ID 取档案）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint（进程内 `MemorySaver`）**——图里的 `MemorySaver / Redis` 只实现了前者，Day 11 起由 HTTP 端点作为生产调用方（记忆在请求间存续，进程重启即丢）。
 > 请按"规划中"阅读该图，实现进度以下方各 Day 小节为准。
 
 ```mermaid
@@ -77,8 +77,8 @@ flowchart TD
 - Git
 - `.env` 对数据库层是可选项：`app/core/config.py` 的默认值即可连上本地 `docker-compose` 起的 PostgreSQL。要用 LLM 则必须提供 `ZHIPUAI_API_KEY`，写在 `.env` 或环境变量里都行——**但环境变量优先级更高，同名时 `.env` 会被覆盖**（见下方「配置」）。
 
-> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、4 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，**4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要），`device_histories` 的复合索引迁移（Day 3.5），**Agent 地基**（Day 4：`AgentState` 状态契约 + 1 个只读 Tool + 集中式 LLM 初始化封装），以及 **LangGraph Agent 图**（Day 5：6 个节点 + 4 条条件路由 + 高风险闸门；Day 9 增至 8 个节点——每轮头尾加 turn_start / turn_end）+ **Tool Calling**（Day 6：模型选工具、注册表授权、参数校验、有界回环）。
-> 分层为 `API → Agent → Tool → Service → Repository → Database`。图的入口是 `app.agent.graph.build_agent_graph(llm=..., session_factory=...)`，**目前没有任何 HTTP 端点暴露它**（刻意不为了展示效果硬接聊天接口）。`device_service.get_device_health_summary()` 按"参数简单、返回结构稳定、不返回 ORM"设计，已被 `app/tools/device_tools.py` 包装成 Agent 可用的 Tool。
+> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、4 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，**4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要），`device_histories` 的复合索引迁移（Day 3.5），**Agent 地基**（Day 4：`AgentState` 状态契约 + 1 个只读 Tool + 集中式 LLM 初始化封装），**LangGraph Agent 图**（Day 5：6 个节点 + 4 条条件路由 + 高风险闸门；Day 9 增至 8 个节点——每轮头尾加 turn_start / turn_end）+ **Tool Calling**（Day 6：模型选工具、注册表授权、参数校验、有界回环），以及 **Agent 聊天端点**（Day 11：`POST /api/v1/agent/chat`，进程级 `MemorySaver` 支撑多轮会话）。
+> 分层为 `API → Agent → Tool → Service → Repository → Database`。图的入口是 `app.agent.graph.build_agent_graph(llm=..., session_factory=...)`，生产调用点在 `app/api/deps.py` 的组合根（Day 11 起由 `POST /api/v1/agent/chat` 暴露；此前"不为展示效果硬接聊天接口"的守卫已按决策变更翻新，见 `tests/test_agent_graph.py` 的路由表断言）。`device_service.get_device_health_summary()` 按"参数简单、返回结构稳定、不返回 ORM"设计，已被 `app/tools/device_tools.py` 包装成 Agent 可用的 Tool。
 
 ### 安装
 
@@ -282,6 +282,7 @@ uvicorn app.main:app --reload
 | GET | `/api/v1/devices/{device_id}` | 设备详情 |
 | GET | `/api/v1/devices/{device_id}/history` | 设备历史数据（按 `timestamp` 倒序） |
 | GET | `/api/v1/devices/{device_id}/health-summary` | 设备健康摘要 |
+| POST | `/api/v1/agent/chat` | Agent 聊天（多轮会话：不带 `thread_id` 开新会话，带则续用） |
 | GET | `/docs` | Swagger UI（FastAPI 内置） |
 
 参数与返回契约：
@@ -292,6 +293,9 @@ uvicorn app.main:app --reload
 | `/api/v1/devices/{id}` | `device_id`（路径，≥1） | `id, device_code, name, type, location, status, created_at, updated_at` |
 | `/api/v1/devices/{id}/history` | `device_id`（≥1）、`limit`（1–500，默认 100） | `[{timestamp, temperature, pressure, status}]`，最近 N 条 |
 | `/api/v1/devices/{id}/health-summary` | `device_id`（≥1） | `device_id, status, latest_temperature, latest_pressure, recent_alarm_count, active_work_order_count` |
+| `/api/v1/agent/chat` | `message`（1–2000 字符）、`thread_id`（可选，`^[A-Za-z0-9_-]{1,64}$`） | `{thread_id, answer, answer_status, errors}`；**响应恒回 `thread_id`**，客户端下一轮原样带回；`answer_status` 判据 = "本轮 `errors` 为空且 `answer` 非空"（与历史条目的 `history_status` 刻意不同名、不同判据——见 `docs/http-endpoint-design.md` §Q6） |
+
+`/api/v1/agent/chat` 的错误语义：`thread_id` 格式非法 → `422`；`thread_id` 合法但不存在（含进程重启后）→ `404 {"detail": "Session not found: <id>"}`（客户端应重发一条**不带** `thread_id` 的请求开新会话）；`ZHIPUAI_API_KEY` 未配置 → `503`（懒构图：`/health` 不受影响，补上 Key 即自愈）；图中的失败（意图识别失败、工具参数被拒等）**不是** HTTP 错误——仍 `200`，原因在 `errors` 里、`answer_status="failed"`。**没有鉴权前，`thread_id` 应视为访问凭据**（持有即可续写该会话）。同一 `thread_id` 的并发请求今天不承诺串行安全（单 demo/单人调用下不成立，触发条件见 `docs/http-endpoint-design.md` §Q7）。
 
 错误语义：
 
@@ -320,6 +324,20 @@ curl http://127.0.0.1:8000/api/v1/devices/999999
 curl "http://127.0.0.1:8000/api/v1/devices?page_size=101"
 ```
 
+Agent 聊天（需要 `ZHIPUAI_API_KEY`；不带 `thread_id` 开新会话，响应回显的 `thread_id` 原样带回即为续轮）：
+
+```bash
+# 第一轮：开新会话
+curl -X POST http://127.0.0.1:8000/api/v1/agent/chat \
+  -H "Content-Type: application/json" \
+  -d '{"message": "3 号机现在健康吗？"}'
+
+# 第二轮：带上第一轮响应里的 thread_id，模型能接着上一轮聊
+curl -X POST http://127.0.0.1:8000/api/v1/agent/chat \
+  -H "Content-Type: application/json" \
+  -d '{"message": "它最近有告警吗？", "thread_id": "<上一轮响应的 thread_id>"}'
+```
+
 健康摘要示例（`id=3`，数据可用 `scripts/init_data.py` 播种后复现）：
 
 ```json
@@ -335,7 +353,7 @@ curl "http://127.0.0.1:8000/api/v1/devices?page_size=101"
 
 ### Agent 地基（Day 4：State / Tool / LLM 封装）
 
-**这一节只做地基，没有做 Agent。** `app/agent/` 里目前**没有 LangGraph 图、没有节点、没有条件路由**，也**没有任何对外的聊天端点**——`/docs` 里看不到新接口。落地的四件东西都可以被独立测试：
+**这一节只做地基，没有做 Agent。**（这句描述 Day 4 当时的边界：`app/agent/` 当时没有 LangGraph 图、没有节点、没有条件路由，也没有对外的聊天端点——图在 Day 5 落地，聊天端点在 Day 11 落地。）落地的四件东西都可以被独立测试：
 
 | 文件 | 作用 | 关键约束 |
 |---|---|---|
@@ -425,7 +443,7 @@ Q「帮我把 5 号机组重新启动一下」→ intent=device_control, device_
 ```
 第二条的关键是 `tool_calls == []`：停机请求被分类为高风险后，**没有任何工具被调用**。随后独立请求 `GET /api/v1/devices/3/health-summary` 得到与 Agent observation 逐字一致的 JSON，证明模型的中文总结是忠实转述而非编造数字——光看模型自述不算证据。
 
-Day 5 当时**没有**做的事：LLM 自主选工具与填参、按 `device_code` 查询、意图准确率评测、任何 HTTP 端点。前两项已在 Day 6 落地（见下一节）、意图准确率评测已在 Day 8 落地（见评测小节），HTTP 端点仍未做。
+Day 5 当时**没有**做的事：LLM 自主选工具与填参、按 `device_code` 查询、意图准确率评测、任何 HTTP 端点。前三项已分别在 Day 6 / Day 8 落地（见下一节与评测小节），HTTP 端点在 Day 11 落地（`POST /api/v1/agent/chat`，见 API 一节）。
 
 ### Tool Calling（Day 6：模型选工具，注册表授权）
 
@@ -807,7 +825,7 @@ I-1 那节末尾登记的缺口：**档案字段只有 `get_device_by_code` 会�
 
 ### Agent 记忆（Day 9：脚本级多轮 + 回合边界切片）
 
-**路线与边界**：多轮的"轮"来自**调用方**——脚本持有 `thread_id`，把 `MemorySaver` 显式传给 `build_agent_graph(checkpointer=...)`（该参数**无默认值**：编译挂 checkpointer 后不带 `thread_id` 调用会直接报错，给默认值等于静默改变既有调用点语义）。HTTP 聊天端点押后、Redis 不引入——同一天上两个新后端会让"哪件事坏了"无法归因。
+**路线与边界**：多轮的"轮"来自**调用方**——调用方持有 `thread_id`，把 `MemorySaver` 显式传给 `build_agent_graph(checkpointer=...)`（该参数**无默认值**：编译挂 checkpointer 后不带 `thread_id` 调用会直接报错，给默认值等于静默改变既有调用点语义）。HTTP 聊天端点押后、Redis 不引入——同一天上两个新后端会让"哪件事坏了"无法归因（其中 HTTP 端点已在 Day 11 落地；Redis 仍未引入）。
 
 **先枚举、再探针、后设计**（沿用 Day 8 的路径）。Step 0 只读枚举出 10 条风险；Step 1 三条探针实测：
 
@@ -824,15 +842,15 @@ I-1 那节末尾登记的缺口：**档案字段只有 `get_device_by_code` 会�
 新增两个 State 字段（11 → 13，`app/agent/state.py`）：
 
 ```python
-history: Annotated[list[dict], add]   # 每轮 turn_end 追加 {user_input, final_answer, status}；唯一 reducer
+history: Annotated[list[dict], add]   # 每轮 turn_end 追加 {user_input, final_answer, history_status}；唯一 reducer（第三键名 Day 11 更正，见 Q6 裁定）
 turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "errors": n}：本轮起点索引
 ```
 
-**两条缺口的共同修法：回合边界切片。** 判"哪些记录属于本轮"不再用 round 号相等（继承的旧记录会撞号→第二轮空转烧 4 次调用且不报错），改为 `_this_turn` 按 `turn_boundaries` 切片；回喂给模型的工具历史也只含本回合（上一轮的原始工具记录不再污染，跨轮上下文只走显式入册的 history）。收口纪律两道，都配变异证明：三个切片列表在 `app/agent/` **全目录**禁字面量直读、`history` 只许 `_history_window` 直读（intent/analysis 共用它和同一个 `MEMORY_WINDOW=5`）。**失败也进历史**：`analysis` 三条路径都写 `final_answer` 且不抛，`turn_end` 必执行；`status="failed"` 只读**本轮 errors 切片**（读全量会把上一轮的失败刻进后面每一轮）。
+**两条缺口的共同修法：回合边界切片。** 判"哪些记录属于本轮"不再用 round 号相等（继承的旧记录会撞号→第二轮空转烧 4 次调用且不报错），改为 `this_turn` 按 `turn_boundaries` 切片（Day 11 起公开在 `app/agent/state.py`，HTTP 路由与 turn_end 共用同一实现）；回喂给模型的工具历史也只含本回合（上一轮的原始工具记录不再污染，跨轮上下文只走显式入册的 history）。收口纪律两道，都配变异证明：三个切片列表在 `app/agent/` **全目录**禁字面量直读、`history` 只许 `_history_window` 直读（intent/analysis 共用它和同一个 `MEMORY_WINDOW=5`）。**失败也进历史**：`analysis` 三条路径都写 `final_answer` 且不抛，`turn_end` 必执行；`history_status="failed"` 只读**本轮 errors 切片**（读全量会把上一轮的失败刻进后面每一轮）。
 
 **"记忆真的送到提示词里了"由测试取证**：`tests/test_memory_turns.py` 8 条，核心一条——第一轮问"3 号机怎么样"、第二轮问"5 号机呢"，断言第二轮 intent 收到的提示词里含第一轮的问答文本。另有"两轮恰好 2 条"（防 reducer 双份）、"轮 2 不空转"、"旧工具记录不回喂"、"窗口裁到最近 5 轮"等。
 
-**已知约束（登记，不修）**：① `turn_boundaries`"每轮重算"依赖同一 `thread_id` 串行（Phase 8 接 HTTP 后同线程并发会交错覆盖 checkpoint，缓解方向=会话级互斥）；② `history` 无界增长（R1 在 checkpoint 层的变种，触发条件=存储大小/延迟成为问题时归档或截断）。**未覆盖项**：旧 checkpoint 缺 `history` 键的 reducer 首写行为在 `MemorySaver`（进程内）下不可验证，待持久化后端引入时补。
+**已知约束（登记，不修）**：① `turn_boundaries`"每轮重算"依赖同一 `thread_id` 串行（**Day 11 接 HTTP 后成立条件改变**：同线程并发会交错覆盖 checkpoint，缓解方向=会话级互斥，触发条件与三案比较见 `docs/http-endpoint-design.md` §Q7）；② `history` 无界增长（R1 在 checkpoint 层的变种，触发条件=存储大小/延迟成为问题时归档或截断）。**未覆盖项**：旧 checkpoint 缺 `history` 键的 reducer 首写行为在 `MemorySaver`（进程内）下不可验证，待持久化后端引入时补。
 
 **授权状态**：Day 9 至今**零真机调用**（探针与测试全用桩/本地）；跨轮真机评测未做（评测判定单元是"一 case 一 run"，跨轮用例的判定形态待设计）。测试数 Day 8 收尾 242 → **269 passed**。
 
@@ -869,9 +887,9 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 python -m pytest -v
 ```
 
-最近一次全量运行结果：**274 passed, 0 failed, 0 skipped**（各文件实测：业务/API 基线 99、Day 4 地基 19、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 31、Day 8 超时 6、Day 9 跨轮记忆 8、Day 10 跨轮隔离 2、Day 10 意图提示词守卫 3；该结果已实际验证，仅代表本次运行）。
+最近一次全量运行结果：**292 passed, 0 failed, 0 skipped**（各文件实测：业务/API 基线 99、Day 4 地基 19、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 34、Day 8 超时 6、Day 9 跨轮记忆 8、Day 10 跨轮隔离 2、Day 10 意图提示词守卫 3、Day 11 API 端点 15；该结果已实际验证，仅代表本次运行）。
 
-`evals/`（真机评测）**不在这 274 条里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——该计数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。
+`evals/`（真机评测）**不在这 292 条里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——该计数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。
 
 夹具分两种会话语义，写新测试前先确认自己需要哪一种：
 
@@ -885,13 +903,14 @@ app/
 ├── main.py              # FastAPI 应用工厂：装配路由与异常处理器
 ├── api/
 │   ├── health.py        # /health 路由
-│   ├── deps.py          # get_db 注入、page/page_size → skip/limit 转换、history limit 校验
-│   ├── error_handlers.py# NotFoundError → 404、未预期异常 → 500 固定文案
+│   ├── deps.py          # get_db 注入、page/page_size → skip/limit 转换、history limit 校验、Agent 图组合根（MemorySaver 单例 + 懒构图）
+│   ├── error_handlers.py# NotFoundError → 404、LLMConfigError → 503、未预期异常 → 500 固定文案
 │   └── routes/
 │       ├── __init__.py  # /api/v1 聚合路由
-│       └── devices.py   # 4 个设备查询端点（薄，只调 Service）
+│       ├── devices.py   # 4 个设备查询端点（薄，只调 Service）
+│       └── agent.py     # POST /agent/chat：会话存在性判定 + 本轮 errors 切片组装（薄，业务判定在图与 Service）
 ├── agent/
-│   ├── state.py         # AgentState（TypedDict）+ new_agent_state；import 白名单 {typing, operator}
+│   ├── state.py         # AgentState（TypedDict）+ new_agent_state + this_turn/turn_start_index；import 白名单 {typing, operator}
 │   ├── prompts.py       # INTENT_/TOOL_/ANALYSIS_ 三个专用提示词（SYSTEM_PROMPT 已于 Day 8 删除）
 │   ├── nodes.py         # 8 个节点 + 4 个路由函数（授权判定委托给 tools/registry.resolve）
 │   └── graph.py         # build_agent_graph()：StateGraph 装配与条件边；checkpointer 显式传入（多轮）
@@ -913,6 +932,7 @@ app/
 ├── schemas/
 │   ├── __init__.py
 │   ├── device.py        # 设备请求/响应 Schema（含 DeviceListResponse、DeviceHealthSummary）
+│   ├── agent.py         # AgentChatRequest / AgentChatResponse（chat 端点契约）
 │   ├── alarm.py         # 报警 Schema
 │   └── work_order.py    # 工单 Schema
 ├── repositories/
@@ -968,7 +988,8 @@ docs/                             # 设计文档（各份的"设计 / 实测回�
 ├── memory-design.md              # Day 9 Step 3：载体三案 / history + turn_boundaries / 回合边界 / 已知约束
 ├── cross-turn-eval-design.md     # Day 10：两层判定（形态闸门→记忆信号）/ 六题选项 / 四种结果指向
 │                                 # §7 Step 2/3 实测与回归 · §8 发现（T3→RAG 验收目标 / T2 零区分度）
-└── http-endpoint-design.md       # Day 11 Step 1：端点与请求响应契约 / 组合根装配 / thread 语义与并发约束
+└── http-endpoint-design.md       # Day 11：端点与请求响应契约 / 组合根装配 / thread 语义与并发约束
+                                  # Q6 裁定 B（answer_status 与 history_status 改名区分）；Step 2 已按清单落地
                                   # 五份之间按小节互相引用，改编号必须同步改其余四份
 
 evals/                            # 真机评测：**默认不进 pytest**，跑一次要花几十次模型调用

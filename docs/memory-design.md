@@ -29,15 +29,15 @@
 | 项 | 内容 |
 |---|---|
 | 类型 | `Annotated[list[dict], operator.add]`（reducer 风格，**只返回增量**） |
-| 条目契约 | `HISTORY_ENTRY_KEYS = ("user_input", "final_answer", "status")`，照 `TOOL_INPUT_KEYS` 先例做成常量并在 docstring 与实现间互锁（N-2 的教训）。`status` 取 `"ok"` / `"failed"` |
+| 条目契约 | `HISTORY_ENTRY_KEYS = ("user_input", "final_answer", "history_status")`，照 `TOOL_INPUT_KEYS` 先例做成常量并在 docstring 与实现间互锁（N-2 的教训）。`history_status` 取 `"ok"` / `"failed"`。**Day 11 更正**：第三键由 `status` 更名为 `history_status`——与 HTTP 响应的 `answer_status` 区分（相邻判据不同名，见 [http-endpoint-design.md](http-endpoint-design.md) §Q6 裁定 B） |
 | 写入方 | 新节点 **`turn_end`**（`analysis` 之后、`END` 之前），一处写入、无条件追加。不选"让 analysis 写"：analysis 有三个返回点，三处写同一件事正是 Step 2 案 C 被否的那类静默隐患。**失败路径是有意入册的**：analysis 三条路径都写 `final_answer` 且都不抛（LLM 异常被它自己接住），所以只要 run 走到 analysis 返回，`turn_end` 必执行——"analysis 失败也进历史"是零 app 改动，只需验证（见 §7） |
-| `status` 判定 | `"failed"` = 本轮 **errors 切片**非空（`_this_turn(state, "errors")`）——**必须读切片**：读全量的话，上一轮的 error 会把后面每一轮都标成 failed。语义是"本轮出现过失败记录"，**包含恢复过的失败轮**（如参数被拒后重试成功）——Day 7 D-1 思路的直接兑现：连恢复过的失败也该被下一轮看见。提示词渲染时解释为"本轮出现过失败记录"，不渲染成"回答不可用" |
+| `history_status` 判定 | `"failed"` = 本轮 **errors 切片**非空（`this_turn(state, "errors")`）——**必须读切片**：读全量的话，上一轮的 error 会把后面每一轮都标成 failed。语义是"本轮出现过失败记录"，**包含恢复过的失败轮**（如参数被拒后重试成功）——Day 7 D-1 思路的直接兑现：连恢复过的失败也该被下一轮看见。提示词渲染时解释为"本轮出现过失败记录"，不渲染成"回答不可用" |
 | 消费者 1 | `intent_node`：把最近 N 轮的 Q/A 进提示词——"它现在怎么样"这类指代消解的**唯一**信息来源 |
 | 消费者 2 | `analysis_node`：同窗口进提示词，支撑"对比上次"式回答 |
 | 窗口 | N = 5，写成一个具名常量（单点可调）。**校准用触发条件，不写日期**：出现被窗口裁剪的证据时校准——① 模型重复问已问过的问题、或引用被裁掉的旧轮；② history 长度开始影响 latency/token（此证据需要观测层，同 observability §7 的触发式逻辑）。**窗口在消费侧裁，字段本身不裁**：字段全量 = 审计，提示词视图截断 = 与 observability §6"用户视图 vs 审计视图"同一原则 |
 | 单轮影响 | 单轮跑完 history 恰 1 条；提示词窗口在单轮时为 0 条 → **单轮行为不变** |
 
-**单列纪律（约定的边界，不是实现细节）：任何"本轮是否/曾出现失败"的判定，一律读切片（`_this_turn(state, "errors")`）；全量 errors 只允许出现在两个地方——审计读取，以及"先读旧值、再追加"的写路径（`_restated`）。** 判定的对象是"本轮"，全量的语义是"至今"——两者混用会把上一轮的失败永久刻进后面每一轮。这条与 §4.1 的两条缺口同源：都归到"哪些记录属于本轮"这一个问题上。status 判定只是它的第一个实例，不是唯一一个。
+**单列纪律（约定的边界，不是实现细节）：任何"本轮是否/曾出现失败"的判定，一律读切片（`this_turn(state, "errors")`）；全量 errors 只允许出现在两个地方——审计读取，以及"先读旧值、再追加"的写路径（`_restated`）。** 判定的对象是"本轮"，全量的语义是"至今"——两者混用会把上一轮的失败永久刻进后面每一轮。这条与 §4.1 的两条缺口同源：都归到"哪些记录属于本轮"这一个问题上。history_status 判定只是它的第一个实例，不是唯一一个。
 
 reducer 风格不是偏好：M-4 已实测"加了 reducer 还返回全量 = 记录静默变两倍"。`turn_end` 只返回 `[entry]`，且实施日要有一条"两轮之后恰好 2 条"的集成测试咬住它。
 
@@ -48,12 +48,12 @@ reducer 风格不是偏好：M-4 已实测"加了 reducer 还返回全量 = 记�
 | 类型 | `dict[str, int]`，键**恰好**为 `{"tool_inputs", "observations", "errors"}` |
 | 语义 | 每个累积列表"本轮的记录从第几条开始"的索引；由 `turn_start` 每轮**重算**（值 = 各列表当时的 `len`），绝不拿来当旧值用 |
 | 写入方 | 只有 `turn_start`（守卫：AST 检查全仓只有它写这个键） |
-| 消费者 | 见 §4.2——executor 重建、路由谓词、闸门 subject、analysis 读取、**turn_end 的失败判定**，全部经统一读取助手 `_this_turn(state, key)` |
+| 消费者 | 见 §4.2——executor 重建、路由谓词、闸门 subject、analysis 读取、**turn_end 的失败判定**，全部经统一读取助手 `this_turn(state, key)`（Day 11 起公开于 `app/agent/state.py`） |
 | 单轮影响 | 全新一轮三个边界都是 0 → 切片等于全量 → **单轮行为不变** |
 
 ### 2.3 每次运行的图新增一个节点
 
-`START → turn_start → intent → … → analysis → turn_end → END`。`turn_end` 与 `turn_start` 对称：每轮一头一尾各一个单点。它只做一件事：把 `user_input`、`final_answer` 与本轮失败标记一起入册——不过滤、不拦截。`analysis` 三条路径都必写 `final_answer` 且都不抛，所以 analysis 失败也必入册（带 `status="failed"`，规则见 §2.1）。
+`START → turn_start → intent → … → analysis → turn_end → END`。`turn_end` 与 `turn_start` 对称：每轮一头一尾各一个单点。它只做一件事：把 `user_input`、`final_answer` 与本轮失败标记一起入册——不过滤、不拦截。`analysis` 三条路径都必写 `final_answer` 且都不抛，所以 analysis 失败也必入册（带 `history_status="failed"`，规则见 §2.1）。
 
 ---
 
@@ -88,7 +88,7 @@ reducer 风格不是偏好：M-4 已实测"加了 reducer 还返回全量 = 记�
 
 1. **一把边界变三把。** 扫描消费者时发现同类污染不止 `tool_inputs`：`analysis` 读全量 `observations`/`errors`——第二轮回答里会混进第一轮的工具结果与失败说明；`confirm_gate` 的 subject 取全量 BLOCKED 条目——第二轮触闸时会把旧条目列进来。这是 Step 2 报缺口 2 时**漏掉的同类两处**，按同一把刀一起切。所以边界是三个列表各一条，合并为一个 dict 字段 `turn_boundaries`。
 2. **`tool_round` 照旧清零，边界不替代它。** 它继续当 `MAX_TOOL_ROUNDS` 与停滞判定的轮内计数器；边界只回答"哪些记录属于本轮"。两者职责不同、都要在场。
-3. **切片在读取侧统一收口。** 新增读取助手 `_this_turn(state, key)` 返回切片；`_acted_in_round` / `_executed_in_round` / `_stalled_at` 的轮内算术**不变**（切片内轮号从 1 起，语义自洽），只是喂进去的 entries 换成切片。
+3. **切片在读取侧统一收口。** 新增读取助手 `this_turn(state, key)` 返回切片；`_acted_in_round` / `_executed_in_round` / `_stalled_at` 的轮内算术**不变**（切片内轮号从 1 起，语义自洽），只是喂进去的 entries 换成切片。
 
 ### 4.3 为什么不干脆"turn_start 清空 tool_inputs"
 
@@ -118,7 +118,7 @@ observability §1 的结论原文："`tool_inputs` 是一份不错的工具审�
 
 问题：收口是全部还是部分？答案分三层——
 
-1. **扫描面是整个目录，不是消费者白名单。** AST 守卫扫 `app/agent/` 下全部模块：任何函数对三个切片列表做字面量直读（`state.get("observations")` / `state["errors"]`）都会红。今日 `app/` 内直读为零——`_restated` / `_this_turn` / `_turn_start_index` 都用变量键，天然不在命中里；新消费者只要写在这个目录，不需要有人"记得来登记"。
+1. **扫描面是整个目录，不是消费者白名单。** AST 守卫扫 `app/agent/` 下全部模块：任何函数对三个切片列表做字面量直读（`state.get("observations")` / `state["errors"]`）都会红。今日 `app/` 内直读为零——`_restated` / `this_turn` / `turn_start_index` 都用变量键，天然不在命中里；新消费者只要写在这个目录，不需要有人"记得来登记"。
 2. **豁免是设计的一部分，不是漏的**：审计读取（评测 CSV、测试断言、将来的事件层）允许读全量——§2.1 单列纪律的原话就是"全量只允许出现在审计读取与写路径"。
 3. **history 同受此纪律（第二次应用）**：只许 `_history_window` 直读，同款 AST 守卫 + 变异证明；intent 与 analysis 共用这一个函数、同一个 `MEMORY_WINDOW` 常量——没有第二处切片，窗口不会漂移。
 
@@ -206,7 +206,7 @@ second = await graph.ainvoke({"user_input": "那它温度正常吗"}, config={"c
 **新增（非差异，是要写的测试）**：
 
 - `history` 两轮（带 checkpointer 桩）后恰好 2 条——咬 M-4 双份；单轮恰好 1 条。
-- `status` 判定三条：干净轮 = `ok`；analysis 的 LLM 抛异常 → 条目仍入册且 `status="failed"`（同时验证"analysis 失败也进历史"零 app 改动的前提）；**两轮切片测试**：首轮带错、次轮干净 → 次轮必须 `ok`（咬住"失败判定读切片"）。
+- `history_status` 判定三条：干净轮 = `ok`；analysis 的 LLM 抛异常 → 条目仍入册且 `history_status="failed"`（同时验证"analysis 失败也进历史"零 app 改动的前提）；**两轮切片测试**：首轮带错、次轮干净 → 次轮必须 `ok`（咬住"失败判定读切片"）。
 - 边界切片：路由谓词、`_turns_from_state` 重建、analysis 读取、闸门 subject 各自只见本轮。
 - `history` 进 intent/analysis 提示词：桩断言上一轮 Q/A 出现、且不超窗口（注意别破坏 `test_intent_prompt_lists_exactly_known_intents` 的 `^- name：` 抽取正则）。
 - 守卫：`HISTORY_ENTRY_KEYS` 契约（缺键即炸）；只有 `turn_start` 写 `turn_boundaries`；只有 executor 写 `tool_inputs`。
@@ -214,7 +214,7 @@ second = await graph.ainvoke({"user_input": "那它温度正常吗"}, config={"c
 
 **实施日验证结果（Step 4 收尾补记）**：`MemorySaver` 下第二轮只传 `{"user_input": ...}` 的完整链路——已由跨轮集成测试钉住（`tests/test_memory_turns.py`）。「旧 checkpoint 缺 `history` 键时的 reducer 首写行为」转为下面的**未覆盖项**。
 
-**未覆盖项（明确登记，不做豁免解释）**：「旧 checkpoint 缺 `history` 键时，reducer 首写与 `_this_turn` 缺边界兜底的行为」在 `MemorySaver`（进程内）下**不可验证**——升级前的 thread 不可能存在。待持久化后端（sqlite / postgres，observability §7 T2 触发线）引入时，第一件事就是补这条验证。
+**未覆盖项（明确登记，不做豁免解释）**：「旧 checkpoint 缺 `history` 键时，reducer 首写与 `this_turn` 缺边界兜底的行为」在 `MemorySaver`（进程内）下**不可验证**——升级前的 thread 不可能存在。待持久化后端（sqlite / postgres，observability §7 T2 触发线）引入时，第一件事就是补这条验证。
 
 **差异核验结果（Step 4 实跑）**：§7 清单 5 条全部命中，另加 history 窗口守卫与变异证明各 1 条；**清单外差异仅一条**——`tests/test_agent_foundation.py` 的"state.py 只依赖 typing"守卫按设计红，处置为改名（`test_state_module_imports_are_whitelisted_stdlib`）+ 白名单显式扩到 `{operator, typing}`（保持逐项列举，不泛化成"任何标准库"）。收尾 **269 passed**。
 

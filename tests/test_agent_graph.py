@@ -6,7 +6,6 @@ Day 6 之后 executor 改由模型驱动，工具调用相关的用例移到 tes
 
 import ast
 import json
-import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -47,6 +46,7 @@ EXPECTED_ROUTE_PATHS = {
     "/api/v1/devices/{device_id}",
     "/api/v1/devices/{device_id}/history",
     "/api/v1/devices/{device_id}/health-summary",
+    "/api/v1/agent/chat",
 }
 
 
@@ -549,13 +549,20 @@ def test_nodes_do_not_contain_business_rules():
         assert "DeviceStatus" not in source, name
 
 
-def test_no_http_endpoint_was_added_for_the_agent():
-    """Day 5/6 明确"不为展示效果硬接聊天接口"：对外 API 面不许多出 agent/chat/graph。
+def test_route_table_is_exactly_as_declared():
+    """精确路由表：任何**未申报**的路由出现即红——未来的端点要么进期待集、要么被拦。
+
+    历史两段（git 查得到改动，查不到"这是有意的"，所以留在这）：
+    - Day 5/6 原版名 `test_no_http_endpoint_was_added_for_the_agent`：`agent|chat|graph`
+      正则 + 精确路径表，防"为了展示效果硬接聊天接口"；
+    - Day 11 端点由发起人立项（docs/http-endpoint-design.md §Q8）："不加端点"的决定被
+      "加端点"取代，属**决策变更、不是绕过**——期待集加入 POST /api/v1/agent/chat，
+      正则删除（它会挡住所有合理命名；精确集合已覆盖它守的东西）。当天加路由时本
+      守卫先红过一次（`['/api/v1/agent/chat']`），证明守卫在岗，随后翻新到此形态。
 
     取路径用 app.openapi() 而不是遍历 app.routes：FastAPI 0.142 把 include_router 的
     结果包成 `_IncludedRouter`，遍历 app.routes 过滤 APIRoute 会得到空集合，断言会
     对着空集"绿"，什么都没检查。
     """
     paths = set(fastapi_app.openapi()["paths"])
-    assert not [path for path in paths if re.search(r"agent|chat|graph", path)]
     assert paths == EXPECTED_ROUTE_PATHS

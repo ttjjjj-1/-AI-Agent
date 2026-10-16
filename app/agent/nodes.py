@@ -22,6 +22,8 @@ from app.agent.state import (
     TURN_BOUNDARY_KEYS,
     AgentState,
     ToolInputMalformedError,
+    this_turn,
+    turn_start_index,
 )
 from app.core.llm import ToolTurn, chat, chat_with_tools
 from app.tools.registry import TOOL_SCHEMAS, resolve
@@ -42,7 +44,7 @@ REJECTED = "rejected_args"
 FAILED = "failed"
 BLOCKED = "blocked"
 
-# history 条目的 status。"failed" = 本轮出现过失败记录（含恢复过的失败轮），
+# history 条目的 history_status。"failed" = 本轮出现过失败记录（含恢复过的失败轮），
 # 判定只读本轮 errors 切片——见 docs/memory-design.md §2.1 的单列纪律。
 HISTORY_OK = "ok"
 HISTORY_FAILED = "failed"
@@ -55,25 +57,6 @@ MEMORY_WINDOW = 5
 def _restated(state: AgentState, key: str) -> list[Any]:
     """LangGraph 对无 reducer 的字段是"最后写入者胜"，追加前必须把旧值取全。"""
     return list(state.get(key, []))  # type: ignore[arg-type]
-
-
-def _turn_start_index(state: AgentState, key: str) -> int:
-    """本轮起点在 `key` 列表中的索引。
-
-    缺边界时按 0 处理（整列表都属于本轮）——单轮运行与单元测试里的不完整 state
-    都是这个语义；真实多轮里 turn_start 必先写边界，读取永远发生在它之后。
-    """
-    boundaries = state.get("turn_boundaries", {})
-    return int(boundaries.get(key, 0))
-
-
-def _this_turn(state: AgentState, key: str) -> list[Any]:
-    """`key` 列表里属于本轮的切片。
-
-    喂提示词、判"本轮是否/曾出现 X"一律经这里（缺口 1/2 的收口点）：读全量会把
-    上一轮的事刻进本轮——空转、旧工具记录回喂、失败误标，都是同一件事的三种症状。
-    """
-    return list(state.get(key, []))[_turn_start_index(state, key) :]  # type: ignore[arg-type]
 
 
 def _history_window(state: AgentState) -> list[dict]:
@@ -118,7 +101,7 @@ def make_turn_start_node() -> NodeFn:
     只重置 intent / device_id / plan / risk_level / tool_round。四个累积 list
     （tool_calls / tool_inputs / observations / errors）刻意不重置——截取由
     turn_boundaries 完成：三个列表在入口处的长度就是本轮的切片起点，之后
-    所有"本轮"判定与回喂都走 _this_turn（缺口 1 轮号撞车、缺口 2 意外喂历史
+    所有"本轮"判定与回喂都走 this_turn（缺口 1 轮号撞车、缺口 2 意外喂历史
     的共同修法，见 docs/memory-design.md §4）。注意这两个键不同性质：
     前五个是"归零"，turn_boundaries 是"重算"——但它读旧值只为量长度，不写回。
     """
@@ -207,7 +190,7 @@ def make_confirm_gate_node() -> NodeFn:
     async def confirm_gate_node(state: AgentState) -> dict[str, Any]:
         blocked = [
             entry.get("tool")
-            for entry in _this_turn(state, "tool_inputs")
+            for entry in this_turn(state, "tool_inputs")
             if entry.get("status") == BLOCKED
         ]
         subject = ", ".join(str(name) for name in blocked if name) or ", ".join(
@@ -248,7 +231,7 @@ def _turns_from_state(state: AgentState) -> list[ToolTurn]:
     模型于是去圆一个从没发生过的调用。契约破坏就该在这里炸。索引是切片内位置。
     """
     turns: list[ToolTurn] = []
-    for index, entry in enumerate(_this_turn(state, "tool_inputs")):
+    for index, entry in enumerate(this_turn(state, "tool_inputs")):
         missing = [key for key in TOOL_INPUT_KEYS if key not in entry]
         if missing:
             raise ToolInputMalformedError(
@@ -326,7 +309,7 @@ def make_executor_node(llm: Any, model: str, session_factory: Callable[[], Any])
         round_no = state.get("tool_round", 0) + 1
         # 本地列表是全量（审计要保留旧记录），而"本轮"判定只许看切片——
         # 起点之后的条目才是本轮追加的。
-        this_turn_start = _turn_start_index(state, "tool_inputs")
+        this_turn_start = turn_start_index(state, "tool_inputs")
         observations = _restated(state, "observations")
         tool_calls = _restated(state, "tool_calls")
         tool_inputs = _restated(state, "tool_inputs")
@@ -419,8 +402,8 @@ def make_analysis_node(llm: Any, model: str) -> NodeFn:
             "user_input": state["user_input"],
             "intent": state.get("intent"),
             "risk_level": state.get("risk_level"),
-            "observations": _this_turn(state, "observations"),
-            "errors": _this_turn(state, "errors"),
+            "observations": this_turn(state, "observations"),
+            "errors": this_turn(state, "errors"),
         }
         window = _history_window(state)
         if window:
@@ -453,20 +436,20 @@ def make_turn_end_node() -> NodeFn:
     返回全量会被 reducer 再并一次，记录静默变两倍（Day 9 实测）；"恰好 2 条"
     由集成测试钉住。
 
-    status 判定读"本轮 errors 切片"而非全量：读全量会把上一轮的失败刻进
+    history_status 判定读"本轮 errors 切片"而非全量：读全量会把上一轮的失败刻进
     后面每一轮（docs/memory-design.md §2.1 的单列纪律）。"failed" 含恢复过的
     失败轮（如参数被拒后重试成功）——Day 7 D-1 的思路：失败信息该被下一轮看见。
 
     不用 analysis 写 history：它有三个返回点，三处写同一件事是静默隐患。
     这里一处写入、无条件追加：analysis 三条路径都写 final_answer 且都不抛，
-    所以 analysis 失败也必入册（带 status="failed"）。
+    所以 analysis 失败也必入册（带 history_status="failed"）。
     """
 
     async def turn_end_node(state: AgentState) -> dict[str, Any]:
         entry = {
             "user_input": state["user_input"],
             "final_answer": state.get("final_answer"),
-            "status": HISTORY_FAILED if _this_turn(state, "errors") else HISTORY_OK,
+            "history_status": HISTORY_FAILED if this_turn(state, "errors") else HISTORY_OK,
         }
         return {"history": [entry]}
 
@@ -496,7 +479,7 @@ def route_after_executor(state: AgentState) -> str:
     if state.get("risk_level") == "high":
         return "confirm_gate"
     round_no = state.get("tool_round", 0)
-    entries = _this_turn(state, "tool_inputs")
+    entries = this_turn(state, "tool_inputs")
     if not _acted_in_round(entries, round_no):
         return "analysis"
     if round_no >= MAX_TOOL_ROUNDS or _stalled_at(entries, round_no):

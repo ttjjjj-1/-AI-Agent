@@ -1,6 +1,6 @@
 # HTTP 端点设计（Day 11 Step 1）
 
-**状态：设计（零代码），2026-10-16。** 本文回答发起的八个必答题（Q1–Q8）与两个补充（§0 定位变更、§9 越界提示）。**发起人已给倾向的两处（Q4 的单例形态、Q6 的"200+errors"主判据）按倾向展开并标出**；全部拟定结论汇总在 §12（请裁定清单）。
+**状态：设计（零代码），2026-10-16；同日 Step 2 已按裁定的清单落地（本文的"请裁定/请重点核"各处已就地更新为最终结论）。** 本文回答发起的八个必答题（Q1–Q8）与两个补充（§0 定位变更、§9 越界提示）。全部结论汇总在 §12。
 
 范围约束：不动 `app/` / `tests/` / `evals/`。本步只产本文档 + README 的 docs 结构块一行。
 
@@ -53,7 +53,7 @@
 {
   "thread_id": "9f1c2ab34d5e4f6a8b7c0d1e2f3a4b5c",
   "answer": "3号机当前状态为故障(fault)，最新温度109.68……",
-  "status": "ok",
+  "answer_status": "ok",
   "errors": []
 }
 ```
@@ -62,7 +62,7 @@
 |---|---|---|
 | `thread_id` | `str` | 本轮的会话 ID（新会话=服务端生成；续会话=回显）。**消费者：客户端**——下一轮原样带回（Q2 的答案） |
 | `answer` | `str \| null` | 本轮 `final_answer`。消费者：人（展示） |
-| `status` | `"ok" \| "failed"` | **本轮产物能不能直接用**。判据见 Q6。消费者：客户端选展示路径（成功态/失败态） |
+| `answer_status` | `"ok" \| "failed"` | **本轮产物能不能直接用**。判据见 Q6。消费者：客户端选展示路径（成功态/失败态） |
 | `errors` | `list[str]` | **本轮切片**的失败说明（§Q6 末）。消费者：人（失败时展示） |
 
 **刻意不返回的**（每个都需要一个消费者才能进——现有消费者为零）：`observations` / `tool_inputs` / `tool_calls` / `history`（内部审计资产，且体积大）；`intent` / `device_id` / `risk_level`（无消费方；且 `risk_level` 的真实消费场景是 Phase 8 的确认闭环，届时随确认接口一起设计）。过程视图属于事件与流式两条线（§9），不在这里加。
@@ -169,15 +169,15 @@ def get_agent_graph():
 
 **200 内部的三态**：
 
-- `errors` 空且 `answer` 非空 → `status="ok"`；
-- `errors` 非空（无论 answer 有没有）→ `status="failed"`，`errors` 照给——**"没取到数据"的原因是回答的一部分**；
-- **`answer` 为空时（你问的那一格）→ 仍 200**，`answer: null`、`status: "failed"`。**不升 5xx**，两个理由：① HTTP 层不应把 agent 内部的"产物可用性"判据再实现一遍（复制判据 = 两处漂移）；② "跑完但答不出"的信息量全在 `answer` 与 `errors` 两个字段里，映射成 500 固定文案反而丢失它。**留意一个观测口**：`answer` 空且 `errors` 也空 = 管线契约被静默破坏（analysis 按设计必写回答）——今天不特判，出现即按 bug 查（先观测、后机制）。
+- `errors` 空且 `answer` 非空 → `answer_status="ok"`；
+- `errors` 非空（无论 answer 有没有）→ `answer_status="failed"`，`errors` 照给——**"没取到数据"的原因是回答的一部分**；
+- **`answer` 为空时（你问的那一格）→ 仍 200**，`answer: null`、`answer_status: "failed"`。**不升 5xx**，两个理由：① HTTP 层不应把 agent 内部的"产物可用性"判据再实现一遍（复制判据 = 两处漂移）；② "跑完但答不出"的信息量全在 `answer` 与 `errors` 两个字段里，映射成 500 固定文案反而丢失它。**留意一个观测口**：`answer` 空且 `errors` 也空 = 管线契约被静默破坏（analysis 按设计必写回答）——今天不特判，出现即按 bug 查（先观测、后机制）。这一格真管线不可达（analysis 三条路径必写非空回答），Step 2 用假图的用例单独钉住映射（tests/test_api_agent.py 的 `_FakeGraph`）。
 
-**`errors` 是"本轮切片"，不是全量**：`errors` 在 State 里**跨轮累积**（turn_start 只归零五个单轮字段，四个累积 list 刻意不重置——[nodes.py:111](../app/agent/nodes.py)），"本轮"的切法由 `turn_boundaries` 决定（[state.py](../app/agent/state.py) 的 docstring 写死"消费者一律经 `_this_turn` 切片"）。`turn_end` 一侧的读法即 `make_turn_end_node` 里的 `_this_turn(state, "errors")`（[nodes.py](../app/agent/nodes.py)）。**HTTP 是新消费者** → Step 2 必须把该切片以可复用形式暴露（现为 `nodes._this_turn` 私有；公开函数或挪位 Step 2 定），**并由测试钉住切片同源——口径（发起人 2026-10-16）：不只测"HTTP 用了这个共享函数"，要测"两条路径读到的切片值一致"**。测试要**能失败**：构造"上一轮有错、本轮无错"的两轮状态——任一路径退化成读全量，值就不等；同时断言等于空切片，防"两边都读错且相等"。不允许复制一份"看着一样"的切法——这是"收口纪律"的又一应用。
+**`errors` 是"本轮切片"，不是全量**：`errors` 在 State 里**跨轮累积**（turn_start 只归零五个单轮字段，四个累积 list 刻意不重置——[nodes.py:111](../app/agent/nodes.py)），"本轮"的切法由 `turn_boundaries` 决定（[state.py](../app/agent/state.py) 的 docstring 写死"消费者一律经 `this_turn` 切片"）。`turn_end` 一侧的读法即 `make_turn_end_node` 里的 `this_turn(state, "errors")`。**HTTP 是新消费者** → Step 2 已把切片助手提为 [state.py](../app/agent/state.py) 的公开 `this_turn` / `turn_start_index`（它就是 State 逻辑），nodes.py 不再自带副本（守卫：`test_slice_helpers_have_exactly_one_home_state_module`）。**切片同源由测试钉住——口径（发起人 2026-10-16）：不只测"HTTP 用了这个共享函数"，要测"两条路径读到的切片值一致"**。测试要**能失败**：构造"上一轮有错、本轮无错"的两轮状态——任一路径退化成读全量，值就不等；同时断言等于空切片，防"两边都读错且相等"（实测用例：tests/test_api_agent.py 的 `test_errors_are_current_turn_slice_matching_turn_end_judgment`，另断言全量 errors 仍非空——"干净"必须来自切片）。不允许复制一份"看着一样"的切法——这是"收口纪律"的又一应用。
 
 **错误文本的出站安全**：`errors` 条目由节点/executor 生成，只含异常类型名与业务文案（Day 7 有测试钉住"errors 不携带 `str(exc)`"），可直接出站；500 仍然固定文案，原文只进服务端日志（现有约定不变）。
 
-**一处有意差异（请重点核）**：响应 `status` 的判据是"errors 空**且** answer 非空"，而 `history` 条目的 `status` 只看 errors——两者**相邻但不同**：历史 status 是"本轮有没有失败记录"（记忆语义），HTTP status 是"产物能不能直接用"（展示语义）。合并它们会牺牲一边（纯 errors 判据会让"answer 空但没记错"显示成功）。如果认为"同名不同判据"比差异本身更危险，另一个选择是 HTTP 也用纯 errors 判据（客户端自行看 `answer`）——**列入 §12 请裁**。
+**命名裁定（B：改名区分，2026-10-16 发起人裁定）**：响应字段定名 `answer_status`（不用 `response_status`——避免与 HTTP 状态码混淆），`history` 条目的 `status` 更名为 `history_status`。两个判据各自合理（历史 status = "本轮有没有失败记录"的记忆语义；answer_status = "产物能不能直接用"的展示语义），但**相邻不同判据若同名，就是一处隐性约定**——改名让差异显式。落地四处：响应 schema 的字段名、State 的 `HISTORY_ENTRY_KEYS`、`turn_end` 写入点、intent 提示词里的键名说明（提示词若还说 `status`，模型读到的实际字段 `history_status` 就没人介绍过）。**不预测"零影响"的差异逐条核**：改动命中的消费者全部在编译期可见（键名改动会让所有引用点 ImportError 或 KeyError），全量测试 274 基线上先红 4 例（3 个读条目键的用例 + 1 个断言整条目相等的用例）后全绿，无一处需要行为适配。切片口径（上段）不变：`answer_status` 与 `history_status` 是**不同判据**，共享的只是"读本轮切片"这一实现。
 
 ---
 
@@ -192,6 +192,8 @@ def get_agent_graph():
 1. 出现多客户端 / 前端自动重试等并发调用场景；
 2. **部署 >1 worker**——必须同时解决"共享后端"（否则记忆时有时无，见 Q4）与"串行化"两件事；
 3. 观测到交错症状（如第二轮 history/边界异常，或 `BadRequest` 类状态错误）。
+
+**另一条同日实测的并发约束（lru_cache 不防"并发首次调用"）**：`get_agent_graph` 是 `lru_cache` 的同步依赖，FastAPI 把同步依赖放线程池执行——两个并发首请求可能**都进入函数体**、各编译一份图，后到者覆盖缓存（离线探针实测：双线程同时首次调用，函数体被执行 2 次；缓存建立后的调用返回同一对象）。今天的实际代价只有"多编译一份本地图、丢掉一份"——**记忆不裂**，因为 saver 是模块级单例（§Q4），两份图共享同一 saver；**但这是隐性依赖**：若将来把 saver 挪进被缓存的函数体内，双构建会立刻变成"两份图两份记忆"，且不报任何错。缓解方向=**换显式单例**（模块加载期只构建一次，或用锁保证只构建一次）。触发条件与上面三条合并处理——>1 worker 部署或真实并发出现时，连同"共享后端 + 串行化"一起做，不单独为此引入锁。
 
 **与 observability §7 的 T2 联动**：并发一出现，"日志与某个请求对上"的能力（`run_id`）从"想要"变成"必须"——T2 的触发表里**"接 HTTP 端点"这一格正是本次变更（已亮），但实施不在本步**（见 §9 越界提示）。
 
@@ -242,22 +244,24 @@ def get_agent_graph():
 | `app/api/routes/__init__.py` | include `agent.router` |
 | `app/api/deps.py`（或邻近新模块） | `MemorySaver` 单例 + `lru_cache` 的 `get_agent_graph()`（§4 示意） |
 | `app/api/error_handlers.py` | 新增 `LLMConfigError → 503` 处理器 |
-| `app/agent/nodes.py` | `_this_turn` 提为可复用形式（Q6 末；公开函数或挪位，测试钉两处同源） |
+| `app/agent/state.py`（改） | `this_turn` / `turn_start_index` 从 nodes.py 提为公开（切片单点实现，nodes.py 不再自带副本） |
 | `tests/test_api_agent.py`（新） | 首轮/续轮、404（含"重启"模拟：新 saver）、422、503、200 三态、errors 切片一致性、单例同一性 |
-| `tests/test_agent_graph.py` | 守卫翻新（Q8，先红后绿） |
-| `README.md` | API 表 + 演示 curl + "尚未实现"盘点同步（包括跨轮评测节里的"HTTP 端点未做"） |
+| `tests/test_agent_graph.py` | 守卫翻新（Q8，先红后绿——当天加路由时旧守卫实测红过一次） |
+| README.md | API 表 + 演示 curl + "尚未实现"盘点同步（包括跨轮评测节里的"HTTP 端点未做"） |
 
 零真机（全桩）；不动 `evals/`。
 
+§11 表中的一处落点与设计时预想不同（已按此落地）：切片助手没有留在 `app/agent/nodes.py` 提为公开，而是**挪到 [state.py](../app/agent/state.py)** —— 它就是 State 逻辑，且该模块的 import 白名单（仅 `operator` / `typing`）不需要为它加任何新依赖。
+
 ---
 
-## 12. 拟定清单（请裁定）
+## 12. 裁定清单（2026-10-16 逐条裁定；Step 2 已按此落地）
 
 1. **端点**：`POST /api/v1/agent/chat`，一次性 JSON；流式只预留命名与载荷（§Q1）。
 2. **请求**：`{message, thread_id?}`；**响应恒回 `thread_id`**，客户端原样带回（§Q2）。
 3. **thread_id**：只能服务端颁发；格式 `^[A-Za-z0-9_-]{1,64}$` 非法 → 422；未知 → 404；无鉴权阶段视为访问凭据（风险已标注）（§Q3）。
 4. **共享**：组合根持单例 + `build_agent_graph` 显式传参、签名不动（§0 / §Q4）。
 5. **构图时机**：懒（首次请求）；`LLMConfigError → 503`（§Q5 / §Q6）。
-6. **错误**：200 默认（含 answer 空）；`status` 判据 = "errors 空且 answer 非空"——**与 `history.status` 的差异请重点核**（§Q6）。
+6. **错误**：200 默认（含 answer 空）；`answer_status` 判据 = "errors 空且 answer 非空"；与历史的 `history_status` **改名区分**（**裁定 B**，理由与落地见 §Q6 末）。
 7. **并发**：不实现，三条触发条件已写死（§Q7）。
 8. **守卫**：保留精确路由表断言 + 删除正则 + 注释留史（§Q8）。

@@ -324,7 +324,7 @@ _TEXT_HAS_DEVICE_RE = re.compile(r"\d")
 
 
 def _turn_slice(state: dict[str, Any], key: str) -> list[Any]:
-    """state 里属于"当前轮"的切片（与 app 的 _this_turn 同一把刀，runner 侧只读消费）。
+    """state 里属于"当前轮"的切片（与 app 的 this_turn 同一把刀，runner 侧只读消费）。
 
     逐轮快照里的 turn_boundaries 是那一轮开跑时算的，所以切片恰好是那一轮的记录。
     """

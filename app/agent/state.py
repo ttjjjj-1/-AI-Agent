@@ -5,7 +5,7 @@
 """
 
 from operator import add
-from typing import Annotated, TypedDict
+from typing import Annotated, Any, TypedDict
 
 # 工具回环的硬上限。LangGraph 1.2.15 的 DEFAULT_RECURSION_LIMIT 实测是 10007，
 # 拿它当兜底等于没有兜底（一次越界要烧上万次模型调用），所以轮数必须由这里显式限制。
@@ -17,7 +17,9 @@ TOOL_INPUT_KEYS = ("round", "call_id", "tool", "args_raw", "status", "result")
 
 # history 条目必须包含的键。同 TOOL_INPUT_KEYS 的理由：把契约钉在常量上，
 # 守卫测试与写入方各引一处，改键名时两边一起红。
-HISTORY_ENTRY_KEYS = ("user_input", "final_answer", "status")
+# "history_status" 刻意不叫 "status"：HTTP 响应还有一枚 answer_status，同名会
+# 让两个判据长得一样（Day 11 Q6 裁定 B，见 docs/http-endpoint-design.md）。
+HISTORY_ENTRY_KEYS = ("user_input", "final_answer", "history_status")
 
 # turn_boundaries 必须恰好包含的键：三个"按回合切片"的累积列表名。
 TURN_BOUNDARY_KEYS = ("tool_inputs", "observations", "errors")
@@ -55,12 +57,12 @@ class AgentState(TypedDict):
         executor 发现未注册或高风险工具时也会把它改写为 "high"
     errors: 本轮发生过的失败说明（意图不识别、参数缺失、未知工具、Tool 失败等）
     final_answer: 结果分析汇总出的回复，未生成时为 None
-    history: 跨轮记忆：turn_end 每轮追加一条 {"user_input", "final_answer", "status"}
+    history: 跨轮记忆：turn_end 每轮追加一条 {"user_input", "final_answer", "history_status"}
         （键见 HISTORY_ENTRY_KEYS）。唯一带 reducer 的字段（操作符 add），写入方只返回
         增量 [entry]——返回全量会被 reducer 再并一次，记录静默变两倍（Day 9 实测）。
-        status 为 "ok" / "failed"（failed = 本轮出现过失败记录，含恢复过的失败轮）
+        history_status 为 "ok" / "failed"（failed = 本轮出现过失败记录，含恢复过的失败轮）
     turn_boundaries: 三个累积列表各自的"本轮记录起点"索引（键见 TURN_BOUNDARY_KEYS），
-        由 turn_start 每轮重算。消费者一律经 _this_turn 切片——判"本轮是否/曾出现 X"
+        由 turn_start 每轮重算。消费者一律经 this_turn 切片——判"本轮是否/曾出现 X"
         时读全量会把上一轮的事刻进本轮（缺口 1/2 的修法，见 docs/memory-design.md）
     """
 
@@ -101,3 +103,25 @@ def new_agent_state(user_input: str) -> AgentState:
         history=[],
         turn_boundaries={key: 0 for key in TURN_BOUNDARY_KEYS},
     )
+
+
+def turn_start_index(state: AgentState, key: str) -> int:
+    """本轮起点在 `key` 列表中的索引。
+
+    缺边界时按 0 处理（整列表都属于本轮）——单轮运行与单元测试里的不完整 state
+    都是这个语义；真实多轮里 turn_start 必先写边界，读取永远发生在它之后。
+    """
+    boundaries = state.get("turn_boundaries", {})
+    return int(boundaries.get(key, 0))
+
+
+def this_turn(state: AgentState, key: str) -> list[Any]:
+    """`key` 列表里属于本轮的切片。
+
+    喂提示词、判"本轮是否/曾出现 X"一律经这里（缺口 1/2 的收口点）：读全量会把
+    上一轮的事刻进本轮——空转、旧工具记录回喂、失败误标，都是同一件事的三种症状。
+
+    住在 state.py 而非 nodes.py：它就是 State 逻辑；且 HTTP 路由与 turn_end 是
+    同一判定（本轮 errors 是否为空）的两个消费者，实现只许一份（Day 11 Q6）。
+    """
+    return list(state.get(key, []))[turn_start_index(state, key) :]  # type: ignore[arg-type]

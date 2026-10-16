@@ -72,7 +72,7 @@ async def test_single_turn_records_exactly_one_history_entry(memory_db):
     assert entry == {
         "user_input": "3 号机怎么样",
         "final_answer": "结论：正常。",
-        "status": "ok",
+        "history_status": "ok",
     }
 
 
@@ -80,7 +80,7 @@ async def test_analysis_failure_is_still_recorded_with_failed_status(memory_db):
     """analysis 失败也进历史（"零 app 改动"的验证）。
 
     脚本只给 2 条：第 3 次调用（analysis）时桩耗尽抛 IndexError，被 analysis 自己的
-    except 接住——这就是"模型侧故障"的复现。条目必须仍入册且 status=failed——
+    except 接住——这就是"模型侧故障"的复现。条目必须仍入册且 history_status=failed——
     否则纠正闭环在模型故障这类失败上是断的（Day 7 D-1 同一思路）。
     """
     llm = StubLLM([intent_json("device_health_summary", None), text("")])
@@ -90,15 +90,15 @@ async def test_analysis_failure_is_still_recorded_with_failed_status(memory_db):
     )
 
     assert len(out["history"]) == 1
-    assert out["history"][0]["status"] == "failed"
+    assert out["history"][0]["history_status"] == "failed"
     assert out["history"][0]["final_answer"] == "无法生成分析结果：模型调用失败。"
 
 
 async def test_failed_status_reads_only_the_current_turn_slice(memory_db):
-    """status 判定读切片（memory-design.md §2.1 的单列纪律）。
+    """history_status 判定读切片（memory-design.md §2.1 的单列纪律）。
 
     轮 1：工具参数不合法被拒（errors 非空，但最终回答正常）；轮 2：干干净净。
-    全量 errors 必须仍留着轮 1 的记录（审计），但轮 2 的 status 不能被它带成 failed。
+    全量 errors 必须仍留着轮 1 的记录（审计），但轮 2 的 history_status 不能被它带成 failed。
     """
     d3, _ = await _seed_two_devices(memory_db)
     llm = StubLLM(
@@ -119,8 +119,8 @@ async def test_failed_status_reads_only_the_current_turn_slice(memory_db):
     out = await graph.ainvoke({"user_input": "再看看"}, cfg)
 
     assert any("参数不合法" in error for error in out["errors"]), "全量 errors 是审计，必须保留"
-    assert out["history"][0]["status"] == "failed"
-    assert out["history"][1]["status"] == "ok"
+    assert out["history"][0]["history_status"] == "failed"
+    assert out["history"][1]["history_status"] == "ok"
 
 
 # --- 消费：记忆被送到提示词 -------------------------------------------------
@@ -222,7 +222,7 @@ async def test_second_turn_does_not_spin_when_model_requests_no_tools(memory_db)
         "——多于 7 即旧 tool_inputs 被认领成了本轮动作"
     )
     assert out["tool_round"] == 1
-    assert out["history"][1]["status"] == "ok"
+    assert out["history"][1]["history_status"] == "ok"
 
 
 async def test_second_turn_executor_sees_only_this_turns_tool_records(memory_db):

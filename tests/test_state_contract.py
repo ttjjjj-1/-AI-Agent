@@ -15,6 +15,7 @@ from typing import Annotated, TypedDict
 import pytest
 
 from app.agent import nodes as nodes_module
+from app.agent import state as state_module
 from app.agent.nodes import _restated
 from app.agent.prompts import INTENT_SYSTEM_PROMPT
 from app.agent.state import TOOL_INPUT_KEYS, AgentState, ToolInputMalformedError, new_agent_state
@@ -470,14 +471,14 @@ def test_sliced_lists_are_only_read_through_this_turn():
     扫描面是整个目录而不是消费者清单：将来新增的模块若直读这三个字段，不需要
     有人"记得来登记"——它会直接红。这是"收口是全部还是部分"的回答。
     """
-    assert _read_hits(_SLICED_LISTS) == [], "有读者绕过 _this_turn 切片，缺口 1/2 会复发"
+    assert _read_hits(_SLICED_LISTS) == [], "有读者绕过 this_turn 切片，缺口 1/2 会复发"
 
 
 def test_history_is_read_only_through_the_window_helper():
     """history 只许 `_history_window` 直读——它是唯一带窗口裁剪的入口。
 
     消费者自读会带来两种漂移：各自切片（窗口口径漂移）或全量喂提示词（膨胀）。
-    这是收口纪律的第二次应用（第一次是 _this_turn）。
+    这是收口纪律的第二次应用（第一次是 this_turn）。
     """
     assert _read_hits(("history",)) == ["nodes.py:_history_window -> history"]
 
@@ -499,3 +500,61 @@ def test_history_is_read_only_through_the_window_helper():
 def test_direct_read_guard_can_fire(fake: str, expected: list[str]):
     """变异证明：字面量直读（含自行切片形态）必须被报出来，否则守卫守的是空气。"""
     assert _direct_field_reads(fake, ("tool_inputs", "observations", "errors", "history")) == expected
+
+
+# --- Day 11 Step 2：切片助手提升到 state.py（单点实现 + 行为契约） ----------
+#
+# 端点落地后，"本轮切片"有了第二个生产消费者（HTTP 路由要报本轮 errors）。
+# 若路由照抄一份切片逻辑，两份实现迟早漂移——Q6 的"两条路径切片值一致"就
+# 只是纸面约定。修法：把助手从 nodes.py 私有提为 state.py 公开（它就是 State
+# 逻辑），全项目只有这一份实现。下面的守卫钉两件事：**唯一住处**与**行为契约**。
+
+_SLICE_HELPER_NAMES = {"_this_turn", "_turn_start_index", "this_turn", "turn_start_index"}
+
+
+def _module_function_names_from_source(source: str) -> set[str]:
+    """源码里定义的（含异步）函数名——只看 def，不看 import 进来的名字。"""
+    return {
+        node.name
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+
+def _module_function_names(module) -> set[str]:
+    return _module_function_names_from_source(Path(module.__file__).read_text(encoding="utf-8"))
+
+
+def test_slice_helpers_have_exactly_one_home_state_module():
+    """切片助手只能定义在 state.py 一处；nodes.py 不得再自带副本。
+
+    副本 = 第二份实现 = 迟早漂移。这条按"单点实现"的收口纪律走：加了名，
+    API 路由与 turn_end 才可能真的同一把刀（docs/http-endpoint-design.md §Q6）。
+    """
+    from app.agent.state import this_turn, turn_start_index
+
+    assert callable(this_turn) and callable(turn_start_index)
+    assert {"this_turn", "turn_start_index"} <= _module_function_names(state_module)
+    assert not (_SLICE_HELPER_NAMES & _module_function_names(nodes_module))
+
+
+def test_slice_helper_guard_can_fire():
+    """变异证明：守卫不是"永远提取到空集合"的假绿——def 必须被按名提取。"""
+    fake = "def this_turn(state, key):\n    return []\n\nasync def m(state):\n    return {}\n"
+    assert _module_function_names_from_source(fake) == {"this_turn", "m"}
+
+
+def test_this_turn_slices_by_boundary_and_falls_back_to_full_list():
+    """行为契约两条：有边界按边界切；缺边界时整列表都属于本轮（单轮语义）。"""
+    from app.agent.state import this_turn, turn_start_index
+
+    multi = new_agent_state("q") | {
+        "errors": ["旧错", "本轮错"],
+        "turn_boundaries": {"tool_inputs": 0, "observations": 0, "errors": 1},
+    }
+    assert turn_start_index(multi, "errors") == 1
+    assert this_turn(multi, "errors") == ["本轮错"]
+
+    bare = {"errors": ["a"]}  # 缺 turn_boundaries 的裸 state：按 0 处理
+    assert turn_start_index(bare, "errors") == 0
+    assert this_turn(bare, "errors") == ["a"]

@@ -23,7 +23,7 @@ INTENT_SYSTEM_PROMPT = """你是 SmartOps 设备运维 Agent 的意图识别器�
 输入形式有两种：
 - 首次提问：一段用户文本；
 - 多轮追问：一个 JSON 对象 {"history": [...], "user_input": "..."}。history 是最近几轮
-  的 {"user_input", "final_answer", "status"} 问答记录，user_input 是**本轮**要识别的问题。
+  的 {"user_input", "final_answer", "history_status"} 问答记录，user_input 是**本轮**要识别的问题。
 
 多轮追问先结合 history 消解 user_input 里的指代、省略与承接，再分类。四种情形：
 - 指代：用「它 / 那台机器 / 这台设备」等词指向 history 里最近一次问到的设备；
