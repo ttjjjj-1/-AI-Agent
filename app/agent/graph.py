@@ -5,7 +5,10 @@
     risk_check → (executor | confirm_gate)
     executor → (executor | confirm_gate | analysis)     # Day 6 的回环，受 MAX_TOOL_ROUNDS 约束
     confirm_gate → analysis
-    analysis → END
+    analysis → turn_end → END
+
+turn_start / turn_end 是每轮一头一尾：前者归零单轮字段并重算回合边界，后者把
+本轮问答入册 history（跨轮记忆的写入方）。节点内部规则见 nodes.py。
 
 Risk Check 刻意放在 executor **之前**。AGENTS.md §5 的示意图把它画在结果分析之后，
 但同文件 §7 要求高风险走 `Risk Check → Human Confirmation → Tool`。只有放在执行前
@@ -27,6 +30,7 @@ from app.agent.nodes import (
     make_intent_node,
     make_planner_node,
     make_risk_check_node,
+    make_turn_end_node,
     make_turn_start_node,
     route_after_executor,
     route_after_intent,
@@ -38,9 +42,9 @@ from app.core.config import get_settings
 
 # recursion_limit 只是最后保险：LangGraph 1.2.15 的默认值是 10007，等于不设防。
 # 真正的上限是 MAX_TOOL_ROUNDS（在 route_after_executor 里判）。这里按"每轮 executor
-# 约 2 个 superstep + 首尾节点（turn_start 与 analysis）"折算，留一点余量，越界时能
-# 早一步报错而不是烧上万次调用。
-RECURSION_LIMIT = 2 * MAX_TOOL_ROUNDS + 8
+# 约 2 个 superstep + 首尾节点（turn_start 与 turn_end）+ 余量"折算，越界时能早一步
+# 报错而不是烧上万次调用。
+RECURSION_LIMIT = 2 * MAX_TOOL_ROUNDS + 10
 
 
 def build_agent_graph(
@@ -48,12 +52,17 @@ def build_agent_graph(
     llm: Any,
     session_factory: async_sessionmaker[AsyncSession],
     model: str | None = None,
+    checkpointer: Any | None = None,
 ) -> CompiledStateGraph:
     """装配并编译 Agent 图。
 
     `llm` 与 `session_factory` 都必填：前者决定模型调用打到哪儿（测试注入桩客户端，
     永不出网），后者决定 Tool 连哪个库（测试注入测试库工厂）。默认值会让"忘记注入"
     变成静默读写开发库，和 Day 4 Tool 层同一条理由。
+
+    `checkpointer` 刻意**无默认值**：编译时挂了 checkpointer 而不带 thread_id 调用会
+    直接报错，给默认值等于静默改变既有调用点的语义。脚本级多轮由调用方显式传入
+    MemorySaver 并自持 thread_id（docs/memory-design.md §5）。
 
     `model` 不传时取 `settings.llm_model`，这是 `LLM_MODEL` 配置项的第一个消费方。
     """
@@ -67,6 +76,7 @@ def build_agent_graph(
     graph.add_node("confirm_gate", make_confirm_gate_node())
     graph.add_node("executor", make_executor_node(llm, resolved_model, session_factory))
     graph.add_node("analysis", make_analysis_node(llm, resolved_model))
+    graph.add_node("turn_end", make_turn_end_node())
 
     # turn_start 是每轮唯一入口：带 checkpointer 跑多轮时，继承的脏值在这里归零，
     # 调用方只需要给 user_input。为什么是节点不是别的方案，见 nodes.make_turn_start_node。
@@ -93,8 +103,13 @@ def build_agent_graph(
         {"executor": "executor", "confirm_gate": "confirm_gate", "analysis": "analysis"},
     )
     graph.add_edge("confirm_gate", "analysis")
-    graph.add_edge("analysis", END)
+    # 记忆的入册在 analysis 之后独立成节点：三处返回值合并写 history 是静默隐患
+    # （Step 2 案 C 被否的同一理由），这里一处写入。
+    graph.add_edge("analysis", "turn_end")
+    graph.add_edge("turn_end", END)
 
     # with_config 把 recursion_limit 绑进图本身：调用方忘记传 config 也仍有兜底，
     # 而 LangGraph 的默认值（10007）在这个量级上等同于没有兜底。
-    return graph.compile().with_config({"recursion_limit": RECURSION_LIMIT})
+    return graph.compile(checkpointer=checkpointer).with_config(
+        {"recursion_limit": RECURSION_LIMIT}
+    )

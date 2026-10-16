@@ -1,10 +1,11 @@
 """Agent 状态契约：后续所有节点共享的唯一数据结构。
 
-本模块只依赖标准库 typing，不引入任何框架类型：Phase 3 接 LangGraph 时是把
-AgentState 直接作为图的 state schema 使用，而不是在这里加依赖。
+本模块只依赖标准库（typing + operator），不引入任何框架类型：Phase 3 接 LangGraph 时
+是把 AgentState 直接作为图的 state schema 使用，而不是在这里加依赖。
 """
 
-from typing import TypedDict
+from operator import add
+from typing import Annotated, TypedDict
 
 # 工具回环的硬上限。LangGraph 1.2.15 的 DEFAULT_RECURSION_LIMIT 实测是 10007，
 # 拿它当兜底等于没有兜底（一次越界要烧上万次模型调用），所以轮数必须由这里显式限制。
@@ -13,6 +14,13 @@ MAX_TOOL_ROUNDS = 4
 # executor 每条 tool_inputs 记录必须包含的键。缺任一个即视为契约破坏：
 # 重建历史时不再"缺哪个补默认值"，而是直接炸——静默的空壳会一路发给模型。
 TOOL_INPUT_KEYS = ("round", "call_id", "tool", "args_raw", "status", "result")
+
+# history 条目必须包含的键。同 TOOL_INPUT_KEYS 的理由：把契约钉在常量上，
+# 守卫测试与写入方各引一处，改键名时两边一起红。
+HISTORY_ENTRY_KEYS = ("user_input", "final_answer", "status")
+
+# turn_boundaries 必须恰好包含的键：三个"按回合切片"的累积列表名。
+TURN_BOUNDARY_KEYS = ("tool_inputs", "observations", "errors")
 
 
 class ToolInputMalformedError(RuntimeError):
@@ -47,6 +55,13 @@ class AgentState(TypedDict):
         executor 发现未注册或高风险工具时也会把它改写为 "high"
     errors: 本轮发生过的失败说明（意图不识别、参数缺失、未知工具、Tool 失败等）
     final_answer: 结果分析汇总出的回复，未生成时为 None
+    history: 跨轮记忆：turn_end 每轮追加一条 {"user_input", "final_answer", "status"}
+        （键见 HISTORY_ENTRY_KEYS）。唯一带 reducer 的字段（操作符 add），写入方只返回
+        增量 [entry]——返回全量会被 reducer 再并一次，记录静默变两倍（Day 9 实测）。
+        status 为 "ok" / "failed"（failed = 本轮出现过失败记录，含恢复过的失败轮）
+    turn_boundaries: 三个累积列表各自的"本轮记录起点"索引（键见 TURN_BOUNDARY_KEYS），
+        由 turn_start 每轮重算。消费者一律经 _this_turn 切片——判"本轮是否/曾出现 X"
+        时读全量会把上一轮的事刻进本轮（缺口 1/2 的修法，见 docs/memory-design.md）
     """
 
     user_input: str
@@ -60,13 +75,16 @@ class AgentState(TypedDict):
     risk_level: str | None
     errors: list[str]
     final_answer: str | None
+    history: Annotated[list[dict], add]
+    turn_boundaries: dict[str, int]
 
 
 def new_agent_state(user_input: str) -> AgentState:
     """构造初始状态。
 
-    四个 list 每次都必须新建：状态里的列表是可变的，若在模块级共享同一个对象，
-    同进程内的多次运行会互相写入对方的 observations。
+    五个 list 每次都必须新建：状态里的列表是可变的，若在模块级共享同一个对象，
+    同进程内的多次运行会互相写入对方的 observations。turn_boundaries 同理每次
+    新建（全 0 = 空列表的起点）。
     """
     return AgentState(
         user_input=user_input,
@@ -80,4 +98,6 @@ def new_agent_state(user_input: str) -> AgentState:
         risk_level=None,
         errors=[],
         final_answer=None,
+        history=[],
+        turn_boundaries={key: 0 for key in TURN_BOUNDARY_KEYS},
     )

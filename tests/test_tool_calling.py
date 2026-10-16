@@ -544,7 +544,8 @@ EXPECTED_EDGES = {
     ("executor", "confirm_gate"),
     ("executor", "analysis"),
     ("confirm_gate", "analysis"),
-    ("analysis", "__end__"),
+    ("analysis", "turn_end"),
+    ("turn_end", "__end__"),
 }
 
 

@@ -189,6 +189,24 @@ async def test_turn_start_is_the_first_node_after_START(graph_db):
     assert first_node == "turn_start"
 
 
+async def test_turn_end_is_the_last_node_before_end(graph_db):
+    """拓扑守卫（尾部）：最后一个 superstep 必须来自 turn_end。
+
+    条目入册发生在 analysis 之后；若接错边（比如 END 前丢了 turn_end），历史会静默
+    缺尾巴——全量 astream 一遍，看最后一个 update 来自谁。
+    """
+    device_id = await _seeded_device(graph_db)
+    llm = StubLLM(full_run_script(device_id))
+
+    last_node = None
+    async for chunk in build_agent_graph(
+        llm=llm, session_factory=graph_db
+    ).astream(new_agent_state("看健康"), stream_mode="updates"):
+        last_node = next(iter(chunk))
+
+    assert last_node == "turn_end"
+
+
 async def test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones(graph_db):
     """M-2 探针转回归：带着上一轮的脏值进入第二轮，行为必须与全新一轮一样。
 

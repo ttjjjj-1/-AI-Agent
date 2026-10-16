@@ -235,13 +235,13 @@ def _reducer_field_names(typed_dict: type) -> list[str]:
     ]
 
 
-def test_no_existing_list_field_has_a_reducer():
-    """`AgentState` 现在全是"无 reducer + 返回全量"。
+def test_history_is_the_only_reducer_field():
+    """`history` 是唯一的 reducer 字段——M-4 决策的显式例外（memory-design.md §2.1）。
 
-    这条一旦红，说明有人给现有字段加了 reducer 却没同时把手工追加改成"只返回增量"——
-    那就是双份记录的开始。
+    四个既有 list 字段仍然无 reducer：哪天其中出现 reducer，说明有人没同时把手工
+    追加改成"只返回增量"，那是双份记录的起点。这份白名单就是"一个字段一种风格"的执行点。
     """
-    assert _reducer_field_names(AgentState) == []
+    assert _reducer_field_names(AgentState) == ["history"]
 
 
 def test_reducer_guard_can_fire():
@@ -341,7 +341,9 @@ def test_the_old_value_guard_can_fire():
 # 所以清单**钉在测试里**：Step 3 每加一个"每轮归零"的新字段，这里必须跟着红一次，
 # 逼人同时想清楚"这个字段到底归哪边"。
 
-_TURN_START_FIELDS = {"intent", "device_id", "plan", "risk_level", "tool_round"}
+_TURN_START_FIELDS = {"intent", "device_id", "plan", "risk_level", "tool_round", "turn_boundaries"}
+# turn_boundaries 不是"归零"而是"每轮重算"（值 = 各列表当时的 len），但它必须在场，
+# 所以和 5 个归零字段同列在这张清单里——Step 4 扩展时这条守卫按设计红过一次。
 
 
 def _returned_dict_keys(func) -> set[str]:
@@ -373,3 +375,127 @@ def test_turn_start_key_guard_can_fire():
 
     # 相对清单：少 device_id / risk_level / tool_round，多 observations（越权）
     assert _returned_dict_keys(sloppy_factory) == {"intent", "plan", "observations"}
+
+
+# --- Day 9 Step 4：写入方收口与切片纪律 -------------------------------------
+
+_NODE_FACTORY_NAMES = (
+    "make_turn_start_node",
+    "make_turn_end_node",
+    "make_intent_node",
+    "make_planner_node",
+    "make_risk_check_node",
+    "make_confirm_gate_node",
+    "make_executor_node",
+    "make_analysis_node",
+)
+
+
+@pytest.mark.parametrize(
+    ("key", "expected_writer"),
+    [
+        ("turn_boundaries", "make_turn_start_node"),
+        ("tool_inputs", "make_executor_node"),
+        ("history", "make_turn_end_node"),
+    ],
+)
+def test_each_shared_channel_has_exactly_one_writer(key: str, expected_writer: str):
+    """边界 / 审计表 / 记忆各只有一个节点写（AST 扫全工厂的返回字典）。
+
+    多一个写入方 = 多一条静默覆盖路径；误删唯一写入方的返回键则切片与累积静默失效。
+    把"谁写"钉成恰好一个，两种漂移都会红。
+    """
+    writers = [
+        name for name in _NODE_FACTORY_NAMES if key in _returned_dict_keys(getattr(nodes_module, name))
+    ]
+    assert writers == [expected_writer]
+
+
+_SLICED_LISTS = ("tool_inputs", "observations", "errors")
+
+
+def _direct_field_reads(source: str, fields: tuple[str, ...]) -> list[str]:
+    """直接以字面量字段名读 `fields` 里任一字段的位置（`state.get("x")` / `state["x"]`）。
+
+    收口后这些读取必须全部经助手函数（助手用变量键，天然不在命中里）。命中即说明
+    有读者绕过了回合边界 / 窗口——缺口会原样复发的入口。
+    """
+    hits: list[str] = []
+    for func in ast.walk(ast.parse(source)):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for node in ast.walk(func):
+            field: str | None = None
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "state"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value in fields
+            ):
+                field = str(node.args[0].value)
+            elif (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "state"
+                and isinstance(node.slice, ast.Constant)
+                and node.slice.value in fields
+            ):
+                field = str(node.slice.value)
+            if field is not None:
+                hits.append(f"{func.name} -> {field}")
+    return sorted(hits)
+
+
+def _agent_module_sources() -> list[tuple[str, str]]:
+    """app/agent/ 下全部模块。守卫扫描面是**整个目录**，不是一份消费者白名单。"""
+    root = Path(nodes_module.__file__).parent
+    return [(p.name, p.read_text(encoding="utf-8")) for p in sorted(root.glob("*.py"))]
+
+
+def _read_hits(fields: tuple[str, ...]) -> list[str]:
+    return [
+        f"{name}:{hit}"
+        for name, source in _agent_module_sources()
+        for hit in _direct_field_reads(source, fields)
+    ]
+
+
+def test_sliced_lists_are_only_read_through_this_turn():
+    """三个切片列表不许被 app/agent/ 任何函数按字面量字段名直读。
+
+    扫描面是整个目录而不是消费者清单：将来新增的模块若直读这三个字段，不需要
+    有人"记得来登记"——它会直接红。这是"收口是全部还是部分"的回答。
+    """
+    assert _read_hits(_SLICED_LISTS) == [], "有读者绕过 _this_turn 切片，缺口 1/2 会复发"
+
+
+def test_history_is_read_only_through_the_window_helper():
+    """history 只许 `_history_window` 直读——它是唯一带窗口裁剪的入口。
+
+    消费者自读会带来两种漂移：各自切片（窗口口径漂移）或全量喂提示词（膨胀）。
+    这是收口纪律的第二次应用（第一次是 _this_turn）。
+    """
+    assert _read_hits(("history",)) == ["nodes.py:_history_window -> history"]
+
+
+@pytest.mark.parametrize(
+    ("fake", "expected"),
+    [
+        (
+            'def n(state):\n    return state.get("errors", []) + state["observations"]\n',
+            ["n -> errors", "n -> observations"],
+        ),
+        (
+            # "自行切片"形态：最内层的 state["history"] 也必须被认出来
+            'def m(state):\n    return state["history"][-5:]\n',
+            ["m -> history"],
+        ),
+    ],
+)
+def test_direct_read_guard_can_fire(fake: str, expected: list[str]):
+    """变异证明：字面量直读（含自行切片形态）必须被报出来，否则守卫守的是空气。"""
+    assert _direct_field_reads(fake, ("tool_inputs", "observations", "errors", "history")) == expected

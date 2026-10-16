@@ -96,9 +96,17 @@ def test_new_agent_state_creates_independent_lists():
     assert first["observations"] is not second["observations"]
 
 
-def test_state_module_depends_on_nothing_but_stdlib_typing():
+def test_state_module_imports_are_whitelisted_stdlib():
+    """state.py 的 import 白名单：**精确列举**，不泛化成"任何标准库"。
+
+    `operator` 是 history 的 reducer（`Annotated[list[dict], add]`，
+    docs/memory-design.md §2.1）——标准库、不是框架类型；这条守卫防的是
+    LangGraph / SQLAlchemy 这类依赖被拖进最底层的契约模块。白名单保持逐项
+    列举：新增依赖必须来这行显式登记，而不是"反正也是标准库"。
+    """
     modules, _ = _code_facts(STATE_SOURCE)
-    assert modules == {"typing"}
+    # 判据：恰好等于这份清单——多一个、少一个都红
+    assert modules == {"operator", "typing"}
 
 
 # --- Step 2：Tool 层 ------------------------------------------------------
