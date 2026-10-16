@@ -74,6 +74,36 @@ def _parse_device_id(value: Any) -> int | None:
     return None
 
 
+def make_turn_start_node() -> NodeFn:
+    """每轮入口：把 5 个"改变这一轮行为"的字段无条件归零。
+
+    为什么是独立节点而不是调用方自己重置（Day 9 Step 2 选案 B）：重置规则收进图内
+    才能单点维护、被测试钉住（拓扑测试 + 返回键守卫见 tests/）；为什么不是并进
+    intent：intent 有三个返回点，重置合并进去后"哪些键归谁"会变成静默约定。
+
+    只重置 intent / device_id / plan / risk_level / tool_round。四个累积 list
+    （tool_calls / tool_inputs / observations / errors）刻意不动——它们跨轮怎么
+    处理是 Memory 语义（Step 3 的问题），本节点只负责"让第二轮能跑"。
+
+    两条已知缺口归 Step 3，写在这里防止被读成"漏了"：
+    1. 轮号撞车：继承的 tool_inputs 里旧 round 号与新轮号重叠时，_acted_in_round
+       按号匹配会误判"这一轮动过工具"，第二轮最多空转 4 次且不报错；
+    2. 意外喂历史：_turns_from_state 会把旧 tool_inputs 全量回喂给模型，
+       模型对自身行为的认知会被上一轮污染（与 Day 8 流式设计的 R5 同类）。
+    """
+
+    async def turn_start_node(state: AgentState) -> dict[str, Any]:
+        return {
+            "intent": None,
+            "device_id": None,
+            "plan": [],
+            "risk_level": None,
+            "tool_round": 0,
+        }
+
+    return turn_start_node
+
+
 def make_intent_node(llm: Any, model: str) -> NodeFn:
     async def intent_node(state: AgentState) -> dict[str, Any]:
         try:

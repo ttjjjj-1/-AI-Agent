@@ -532,7 +532,8 @@ async def test_alternating_rejection_is_bounded_by_max_rounds_not_by_the_stall_r
 # 期望的完整边集。写成"恰好等于"而不是"不包含某条"，是为了让**任何新增边**都必须
 # 显式改动这里——回环、旁路、捷径这类问题都属于"多一条边"，宽松断言看不见。
 EXPECTED_EDGES = {
-    ("__start__", "intent"),
+    ("__start__", "turn_start"),
+    ("turn_start", "intent"),
     ("intent", "planner"),
     ("intent", "analysis"),
     ("planner", "risk_check"),

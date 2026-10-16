@@ -167,6 +167,64 @@ async def test_state_after_run_contains_only_declared_channels(graph_db):
     assert set(out) == set(AgentState.__annotations__)
 
 
+# --- Day 9 Step 2：turn_start 每轮入口重置 ----------------------------------
+
+
+async def test_turn_start_is_the_first_node_after_START(graph_db):
+    """拓扑守卫：每个 superstep 的第一个节点必须是 turn_start。
+
+    接线接错（START 仍直连 intent、turn_start 成孤儿）不会报错，只是重置静默失效——
+    所以用 astream 真跑一次，看第一个 update 来自哪个节点。
+    """
+    device_id = await _seeded_device(graph_db)
+    llm = StubLLM(full_run_script(device_id))
+
+    first_node = None
+    async for chunk in build_agent_graph(
+        llm=llm, session_factory=graph_db
+    ).astream(new_agent_state("看健康"), stream_mode="updates"):
+        first_node = next(iter(chunk))
+        break
+
+    assert first_node == "turn_start"
+
+
+async def test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones(graph_db):
+    """M-2 探针转回归：带着上一轮的脏值进入第二轮，行为必须与全新一轮一样。
+
+    不重置的实测后果（Step 1 探针）：route_after_risk_check 与 route_after_executor
+    都被旧值带偏到 confirm_gate，一个无害提问被判"高风险拦停"。
+
+    划界（Step 2 的授权范围）：只重置 5 个"改变这一轮行为"的字段；errors 等 4 个
+    累积字段**明确不动**——继承语义是 Step 3 的 Memory 问题，不是这里漏了。
+    """
+    device_id = await _seeded_device(graph_db)
+    llm = StubLLM(full_run_script(device_id))
+    inherited = new_agent_state("看健康") | {
+        "intent": "device_control",
+        "device_id": 999999,
+        "plan": ["device_control"],
+        "risk_level": "high",
+        "tool_round": 4,
+        "errors": ["上一轮的失败说明"],
+    }
+
+    out = await build_agent_graph(llm=llm, session_factory=graph_db).ainvoke(inherited)
+
+    # 5 个单轮字段：全部被归零后由本轮节点重写，与全新一轮不可区分
+    assert out["intent"] == "device_health_summary"
+    assert out["device_id"] == device_id
+    assert out["plan"] == [TOOL_PERMISSION]
+    assert out["risk_level"] == "low"
+    # 与 test_missing_device_id_no_longer_blocks_execution 同口径：executor 进两次
+    assert out["tool_round"] == 2
+    assert out["tool_inputs"][0]["round"] == 1
+    assert out["final_answer"] == ANALYSIS_REPLY
+    # 累积字段不重置：上一轮的 errors 必须原样还在（这条同时防止有人把
+    # "重置 5 个字段"顺手扩大成"重置全部字段"）
+    assert out["errors"] == ["上一轮的失败说明"]
+
+
 # --- 条件路由 --------------------------------------------------------------
 
 

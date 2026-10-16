@@ -1,6 +1,6 @@
 """LangGraph 图装配：节点逻辑在 `app/agent/nodes.py`，这里只连线。
 
-    START → intent → (planner | analysis)
+    START → turn_start → intent → (planner | analysis)
     planner → (risk_check | analysis)
     risk_check → (executor | confirm_gate)
     executor → (executor | confirm_gate | analysis)     # Day 6 的回环，受 MAX_TOOL_ROUNDS 约束
@@ -27,6 +27,7 @@ from app.agent.nodes import (
     make_intent_node,
     make_planner_node,
     make_risk_check_node,
+    make_turn_start_node,
     route_after_executor,
     route_after_intent,
     route_after_planner,
@@ -37,7 +38,8 @@ from app.core.config import get_settings
 
 # recursion_limit 只是最后保险：LangGraph 1.2.15 的默认值是 10007，等于不设防。
 # 真正的上限是 MAX_TOOL_ROUNDS（在 route_after_executor 里判）。这里按"每轮 executor
-# 约 2 个 superstep + 首尾节点"折算，留一点余量，越界时能早一步报错而不是烧上万次调用。
+# 约 2 个 superstep + 首尾节点（turn_start 与 analysis）"折算，留一点余量，越界时能
+# 早一步报错而不是烧上万次调用。
 RECURSION_LIMIT = 2 * MAX_TOOL_ROUNDS + 8
 
 
@@ -58,6 +60,7 @@ def build_agent_graph(
     resolved_model = model or get_settings().llm_model
 
     graph: StateGraph[AgentState, Any, Any, AgentState] = StateGraph(AgentState)
+    graph.add_node("turn_start", make_turn_start_node())
     graph.add_node("intent", make_intent_node(llm, resolved_model))
     graph.add_node("planner", make_planner_node())
     graph.add_node("risk_check", make_risk_check_node())
@@ -65,7 +68,10 @@ def build_agent_graph(
     graph.add_node("executor", make_executor_node(llm, resolved_model, session_factory))
     graph.add_node("analysis", make_analysis_node(llm, resolved_model))
 
-    graph.add_edge(START, "intent")
+    # turn_start 是每轮唯一入口：带 checkpointer 跑多轮时，继承的脏值在这里归零，
+    # 调用方只需要给 user_input。为什么是节点不是别的方案，见 nodes.make_turn_start_node。
+    graph.add_edge(START, "turn_start")
+    graph.add_edge("turn_start", "intent")
     graph.add_conditional_edges(
         "intent",
         route_after_intent,

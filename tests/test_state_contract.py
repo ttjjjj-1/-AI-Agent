@@ -6,12 +6,16 @@ N-2（state.py 注释与实现漂移）与 N-3（重建路径五字段全用 .ge
 """
 
 import ast
+import inspect
 import re
+import textwrap
 from pathlib import Path
+from typing import Annotated, TypedDict
 
 import pytest
 
 from app.agent import nodes as nodes_module
+from app.agent.nodes import _restated
 from app.agent.prompts import INTENT_SYSTEM_PROMPT
 from app.agent.state import TOOL_INPUT_KEYS, AgentState, ToolInputMalformedError, new_agent_state
 from app.core.enums import DeviceStatus
@@ -198,3 +202,174 @@ def test_high_risk_intents_are_declared_before_read_only():
     """
     listed = set(re.findall(r"^- ([a-z_]+)：", INTENT_SYSTEM_PROMPT, flags=re.MULTILINE))
     assert nodes_module.HIGH_RISK_INTENTS <= listed
+
+
+# --- M-4：一个字段只能有一种追加风格（Day 9 Step 1 的前置决策）--------------
+#
+# 现状：**手工追加**。节点先 `_restated(state, k)` 把旧值读全，再 `+ [x]` 返回**全量**；
+# LangGraph 对无 reducer 的字段是"最后写入者胜"，于是全量覆盖恰好等效于追加。
+#
+# Day 9 上 checkpointer 或加跨轮字段时，最顺手的写法是"给 list 字段加个 operator.add
+# reducer"。但加了 reducer 还返回全量，框架会把"旧值+新值"整批再并进去一次 ——
+# **记录静默变两倍，不报错**。所以决策是：
+#
+#   现有四个 list 字段一律不加 reducer，保持手工追加；将来真要跨轮累加的，
+#   另起字段名并按 reducer 风格**只返回增量**。一个字段一种风格。
+#
+# 双份不是推测，探针实测过：同一个"读旧值 + 返回全量"的节点，字段带 reducer 时得到
+# `['旧1', '旧2', '旧1', '旧2', '新']`（5 条），不带 reducer 时得到 3 条。所以这不是风格偏好。
+#
+# 下面三条用例分别钉：现状（无 reducer）、守卫本身能失败、以及"漏读旧值"能被查出来。
+
+_APPEND_FIELDS = ("tool_calls", "tool_inputs", "observations", "errors")
+
+
+def _reducer_field_names(typed_dict: type) -> list[str]:
+    """列出该 TypedDict 里带 Annotated（reducer）注解的字段名。"""
+    import typing
+
+    return [
+        name
+        for name, hint in typing.get_type_hints(typed_dict, include_extras=True).items()
+        if hasattr(hint, "__metadata__")
+    ]
+
+
+def test_no_existing_list_field_has_a_reducer():
+    """`AgentState` 现在全是"无 reducer + 返回全量"。
+
+    这条一旦红，说明有人给现有字段加了 reducer 却没同时把手工追加改成"只返回增量"——
+    那就是双份记录的开始。
+    """
+    assert _reducer_field_names(AgentState) == []
+
+
+def test_reducer_guard_can_fire():
+    """守卫必须能失败：拿一个真带 reducer 的 TypedDict 喂它，要报出字段名。
+
+    少了这条，上一条可能只是"检查函数写坏了、永远返回空列表"的假绿。
+    """
+    class WithReducer(TypedDict):
+        notes: Annotated[list[str], lambda old, new: old + new]
+        plain: list[str]
+
+    assert _reducer_field_names(WithReducer) == ["notes"]
+
+
+
+def _tree(func) -> ast.AST:
+    """取函数的 AST。闭包/嵌套函数要先 dedent，否则 ast.parse 会因缩进报错。"""
+    return ast.parse(textwrap.dedent(inspect.getsource(func))).body[0]
+
+
+def _restated_fields(tree: ast.AST) -> set[str]:
+    """这棵树上所有 `_restated(state, "<字段>")` 调用涉及的字段名。"""
+    fields: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_restated"
+            and len(node.args) > 1
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            fields.add(node.args[1].value)
+    return fields
+
+
+def _fields_written_without_reading_old(func) -> list[str]:
+    """字典字面量里写了四个追加字段之一，但整个函数里没有任何
+    `_restated(state, "<字段>")` —— 说明旧值没被读回来，会被整字段静默覆盖。
+
+    它查的是"**有没有读旧值**"这一件事。不查读回来的值有没有真的进到返回值里
+    （那需要数据流分析，代价远大于收益）。空列表 `[]` 视为有意的开局重置，不算违规。
+    """
+    tree = _tree(func)
+    read_first = _restated_fields(tree)
+    offenders: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Dict):
+            continue
+        for key, value in zip(node.keys, node.values):
+            if not (isinstance(key, ast.Constant) and key.value in _APPEND_FIELDS):
+                continue
+            if isinstance(value, ast.List) and not value.elts:
+                continue  # 有意重置
+            if str(key.value) not in read_first:
+                offenders.add(str(key.value))
+    return sorted(offenders)
+
+
+@pytest.mark.parametrize("factory", ["make_planner_node", "make_executor_node", "make_confirm_gate_node"])
+def test_appending_nodes_read_old_values_first(factory):
+    """写这四个字段的节点都必须先 `_restated` 读旧值。
+
+    Day 5 实测：无 reducer 字段是"最后写入者胜"。漏读旧值不会报错，
+    而是**前面几轮的记录整批消失** —— 这类缺陷只能靠结构守卫拦。
+    """
+    builder = getattr(nodes_module, factory)
+    offenders = _fields_written_without_reading_old(builder)
+    assert offenders == [], f"{factory} 写了 {offenders} 却没先读旧值"
+
+
+def test_the_old_value_guard_ignores_compliant_nodes():
+    """正面对照：一个规规矩矩先读旧值的假节点，必须**不**被报出来。
+
+    少了这条，上一条可能只是因为解析逻辑没识别到任何字段而"全绿"。
+    """
+    async def compliant_node(state):
+        observations = _restated(state, "observations")
+        return {"observations": observations + ["新的一条"]}
+
+    assert _fields_written_without_reading_old(compliant_node) == []
+
+
+def test_the_old_value_guard_can_fire():
+    """变异测试：故意写一个"只返回新值、没读旧值"的假节点，守卫必须报出来。"""
+    async def sloppy_node(state):
+        return {"observations": ["只有这一条"]}
+
+    assert _fields_written_without_reading_old(sloppy_node) == ["observations"]
+
+
+# --- Day 9 Step 2：turn_start 的重置清单守卫 --------------------------------
+#
+# 重置逻辑收进图内（选案 B）后，清单的正确性只有一个地方可守：turn_start 的返回键。
+# 少一个键 → 该字段静默继承上一轮，症状是 M-2 探针里那种"无害提问被判拦停"；
+# 多一个键 → 越权重置，将来某个累积字段会在这里被悄悄清空。
+# 所以清单**钉在测试里**：Step 3 每加一个"每轮归零"的新字段，这里必须跟着红一次，
+# 逼人同时想清楚"这个字段到底归哪边"。
+
+_TURN_START_FIELDS = {"intent", "device_id", "plan", "risk_level", "tool_round"}
+
+
+def _returned_dict_keys(func) -> set[str]:
+    """函数体内所有 `return {...}` 字面量写出的字符串键。"""
+    keys: set[str] = set()
+    for node in ast.walk(_tree(func)):
+        if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict):
+            for key in node.value.keys:
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    keys.add(key.value)
+    return keys
+
+
+def test_turn_start_returns_exactly_the_reset_list():
+    from app.agent.nodes import make_turn_start_node
+
+    assert _returned_dict_keys(make_turn_start_node) == _TURN_START_FIELDS, (
+        "turn_start 的返回键必须恰好等于 5 字段重置清单：少一个=静默继承，多一个=越权清空"
+    )
+
+
+def test_turn_start_key_guard_can_fire():
+    """变异证明：守卫不是"永远提取到空集合"的假绿——少键、多键都能被原样提取。"""
+    def sloppy_factory():
+        async def sloppy_turn_start(state):
+            return {"intent": None, "plan": [], "observations": []}
+
+        return sloppy_turn_start
+
+    # 相对清单：少 device_id / risk_level / tool_round，多 observations（越权）
+    assert _returned_dict_keys(sloppy_factory) == {"intent", "plan", "observations"}
