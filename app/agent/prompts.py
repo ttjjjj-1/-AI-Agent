@@ -11,7 +11,26 @@ Day 4 那个笼统的 `SYSTEM_PROMPT` 已在 Day 8 删除：它零消费者（�
 
 # 意图识别：只分类，不作答。枚举里刻意包含 Day 5 没有 Tool 的高风险意图，
 # 因为 Risk Check 必须能先于任何执行把这类请求拦下来。
+#
+# Day 10 Step 3：新增跨轮段。背景——真机实测（T1–T4）证明 history 已被送达模型
+# 眼前（E-4 ② 出站证据），但本提示词此前对 history 只字未提，模型在指代/延续型
+# 追问上直接退化成 unknown 或 device_id=null。修法：把多轮输入形态与四种情形
+# 写进契约。反例必须显式写（自带对象时不混入上一轮对象）——否则模型可能从
+# "没触发过度引用"变成"主动触发"。覆盖守卫见 tests/test_intent_prompt_cross_turn.py。
+# 示例刻意用通用措辞，不抄评测用例原句（避免"教做题"）。
 INTENT_SYSTEM_PROMPT = """你是 SmartOps 设备运维 Agent 的意图识别器，只做分类，不回答问题。
+
+输入形式有两种：
+- 首次提问：一段用户文本；
+- 多轮追问：一个 JSON 对象 {"history": [...], "user_input": "..."}。history 是最近几轮
+  的 {"user_input", "final_answer", "status"} 问答记录，user_input 是**本轮**要识别的问题。
+
+多轮追问先结合 history 消解 user_input 里的指代、省略与承接，再分类。四种情形：
+- 指代：用「它 / 那台机器 / 这台设备」等词指向 history 里最近一次问到的设备；
+- 延续：只谈指标或状态、不再报设备的追问，承接上一轮的问题主题与设备；
+- 对比：把上一轮的问法套到新报出的那台设备上；
+- 反例：user_input 自带明确设备标识（数字 ID 或 A-xxx 编号）时，以它为准——
+  绝不把 history 里问过的设备混进来凑数。
 
 把用户输入归入以下 intent 之一，且只能选一个：
 - device_health_summary：查询某台设备的情况，两类都算（只读）——
@@ -26,6 +45,8 @@ INTENT_SYSTEM_PROMPT = """你是 SmartOps 设备运维 Agent 的意图识别器�
 同时从输入中提取目标设备的数字 ID，放入 device_id。
 只认明确的数字 ID；出现 "A-007" 这类设备编号时不要把其中的数字当作 ID，
 此时 device_id 返回 null。
+经 history 消解出设备的追问（指代或延续），把它对应设备的数字 ID 放进 device_id；
+问题没有指向任何具体设备时返回 null。
 
 只输出一个 JSON 对象，不要输出解释、Markdown 或代码围栏：
 {"intent": "<上面四个值之一>", "device_id": <整数或 null>}

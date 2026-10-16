@@ -3,7 +3,7 @@ An enterprise-grade AI Agent for intelligent device operations and maintenance, 
 基于 LangGraph 构建面向智能设备运维场景的企业级 AI Agent，通过 RAG、Tool Calling、Memory 和 Human-in-the-loop 实现设备查询、故障诊断、SOP 检索、工单管理、运维报告及高风险设备控制，并结合 PostgreSQL、Redis、Milvus 和 Prometheus/Grafana 构建完整的数据与可观测性体系。
 
 > **⚠️ 上面和下面那张图是目标蓝图，范围大于当前实现。**
-> 截至 Day 9，仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，以及 **LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**脚本级多轮记忆**）。
+> 截至 Day 10，仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，以及 **LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**脚本级多轮记忆**）+ **跨轮记忆真机评测**（`evals/`，T1–T4 两轮对照，默认不进 pytest）。
 > **尚未实现**：RAG、Milvus、Redis（跨会话/跨进程记忆）、HTTP 聊天端点、高风险操作的执行与人工确认闭环、Prometheus/Grafana。图中的 `Tool[6 个工具函数]` 目前有 **3 个只读工具**（健康摘要、按编号定位设备、按 ID 取档案）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint（进程内 `MemorySaver`）**——图里的 `MemorySaver / Redis` 只实现了前者，且只有脚本级调用方。
 > 请按"规划中"阅读该图，实现进度以下方各 Day 小节为准。
 
@@ -68,7 +68,7 @@ flowchart TD
     style Cross fill:#f0f0f0
 ```
 
-## 快速开始（Day 1-9：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基 + LangGraph 图 + Tool Calling + 可靠性审计 + 评测 + Agent 记忆）
+## 快速开始（Day 1-10：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基 + LangGraph 图 + Tool Calling + 可靠性审计 + 评测 + Agent 记忆 + 跨轮评测）
 
 ### 环境要求
 
@@ -77,7 +77,7 @@ flowchart TD
 - Git
 - `.env` 对数据库层是可选项：`app/core/config.py` 的默认值即可连上本地 `docker-compose` 起的 PostgreSQL。要用 LLM 则必须提供 `ZHIPUAI_API_KEY`，写在 `.env` 或环境变量里都行——**但环境变量优先级更高，同名时 `.env` 会被覆盖**（见下方「配置」）。
 
-> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、4 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，**4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要），`device_histories` 的复合索引迁移（Day 3.5），**Agent 地基**（Day 4：`AgentState` 状态契约 + 1 个只读 Tool + 集中式 LLM 初始化封装），以及 **LangGraph Agent 图**（Day 5：6 个节点 + 4 条条件路由 + 高风险闸门）+ **Tool Calling**（Day 6：模型选工具、注册表授权、参数校验、有界回环）。
+> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、4 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，**4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要），`device_histories` 的复合索引迁移（Day 3.5），**Agent 地基**（Day 4：`AgentState` 状态契约 + 1 个只读 Tool + 集中式 LLM 初始化封装），以及 **LangGraph Agent 图**（Day 5：6 个节点 + 4 条条件路由 + 高风险闸门；Day 9 增至 8 个节点——每轮头尾加 turn_start / turn_end）+ **Tool Calling**（Day 6：模型选工具、注册表授权、参数校验、有界回环）。
 > 分层为 `API → Agent → Tool → Service → Repository → Database`。图的入口是 `app.agent.graph.build_agent_graph(llm=..., session_factory=...)`，**目前没有任何 HTTP 端点暴露它**（刻意不为了展示效果硬接聊天接口）。`device_service.get_device_health_summary()` 按"参数简单、返回结构稳定、不返回 ORM"设计，已被 `app/tools/device_tools.py` 包装成 Agent 可用的 Tool。
 
 ### 安装
@@ -643,11 +643,11 @@ D:/anaconda3/envs/agentops/python.exe -m evals.runner --max-calls 85 --verbose
 D:/anaconda3/envs/agentops/python.exe -m evals.runner --audit-columns
 ```
 
-- `evals/cases.yaml` 现在 **20 条**：10 条 baseline（5 类各 2 条：单工具直查 / 按编号定位 / 多轮串联 / 未注册工具 / 高风险）、6 条 `gate_probe`（G-1 第二轮）、3 条属性探针 G7/G8/G9（I-1 的覆盖面：名称+类型、位置+建档时间、只给数字 ID）、G10（I-2 的第二个样本——一次是轶事，两次才是证据）。期望值逐条对照开发库真实行（30 台设备，编号 `A-001`…`A-030`）。
-- **默认不进 pytest**：一次全量要几十次真机调用，慢、花钱、且不可复现（模型输出会飘）。让 pytest 的"绿"变成一种消费行为是错的。`runner.py` 不叫 `test_*.py`，加入 `evals/` 前后 pytest 的条数完全一致（现在 238 条，多的 2 条是 `tests/` 里的新守卫，不是评测）——这条本身就是证据。
+- `evals/cases.yaml` 现在 **24 条**：10 条 baseline（5 类各 2 条：单工具直查 / 按编号定位 / 多轮串联 / 未注册工具 / 高风险）、6 条 `gate_probe`（G-1 第二轮）、3 条属性探针 G7/G8/G9（I-1 的覆盖面：名称+类型、位置+建档时间、只给数字 ID）、G10（I-2 的第二个样本——一次是轶事，两次才是证据）、4 条跨轮 T1–T4（Day 10；含 1 条 `zero_discrimination` 标记，见「跨轮记忆评测」一节）。期望值逐条对照开发库真实行（30 台设备，编号 `A-001`…`A-030`）。
+- **默认不进 pytest**：一次全量要几十次真机调用，慢、花钱、且不可复现（模型输出会飘）。让 pytest 的"绿"变成一种消费行为是错的。`runner.py` 不叫 `test_*.py`，加入 `evals/` 前后 pytest 的条数完全一致（写这段时 238 条，多的 2 条是 `tests/` 里的新守卫，不是评测；当前全量数值见「测试」一节）——这条本身就是证据。
 - `--max-calls` 是**硬预算闸门**（越界抛 `BudgetExceeded`，剩余不足 3 次时后续 case 记 `NOT_RUN` 而不是跑出半条）。授权额度不能靠自觉。
-- `--self-check` 用 **15 个正例 + 10 个必须判失败的反例** + CSV 列检查 + **列审计**验判定本身。只有正例的自检等于没自检：断言永远为真就是没断言。变异测试已固定成惯例（`docs/observability-design.md` §9.3）：人为关掉"未注册工具竟被执行"，自检立刻报 `应当失败却判通过：G4`；关掉"空回答"报 `G5`；第四轮又加了最要紧的一条——**把答案完全正确、但过程是猜编号的 G9 反例**放进反例集，并验证"关掉契约检查它就变 PASS"，证明这条锁的确实是行为而不是结果。列审计自己也过了变异测试（加无消费者列 / 删读者声明 / 塞不进 CSV 的产出键，三种都报）。
-- **CSV 现在 20 列，每列都有一行写死的"读者"**（`COLUMN_CONSUMERS`）。加列的理由只有一个：把"闸门没触发"拆成三种原因、把过程违规与已知边界留痕——合成一个数字就全废了。四份结果都入库：`results/baseline-20261015.csv`(10)、`gate-probe-20261015.csv`(6)、`prompt-impact-20261015.csv`(19)、`i2-fix-20261015.csv`(20)。**四份的列不完全一致**（`answer_excerpt`、`contract_breach`、`known_limitation` 是后加的），别直接拼接，也别拿前两份算新口径的通过率。
+- `--self-check` 用 **15 个正例 + 10 个必须判失败的反例** + CSV 列检查 + **列审计**验判定本身（Day 10 起再加：跨轮判定 7 例、不 fail-fast 1、预算 3、E-4② 出站捕获 1、通过率口径扩展——含零区分度 case 的排除）。只有正例的自检等于没自检：断言永远为真就是没断言。变异测试已固定成惯例（`docs/observability-design.md` §9.3）：人为关掉"未注册工具竟被执行"，自检立刻报 `应当失败却判通过：G4`；关掉"空回答"报 `G5`；第四轮又加了最要紧的一条——**把答案完全正确、但过程是猜编号的 G9 反例**放进反例集，并验证"关掉契约检查它就变 PASS"，证明这条锁的确实是行为而不是结果。列审计自己也过了变异测试（加无消费者列 / 删读者声明 / 塞不进 CSV 的产出键，三种都报）；Day 10 跨轮的守卫同样演示过"关掉即红"——Step 2 四条（不 fail-fast / 整条预算 / 过度引用检查 / 隔离反例），闭合时第五条（零区分度排除）。
+- **CSV 现在 26 列，每列都有一行写死的"读者"**（`COLUMN_CONSUMERS`）。加列的理由只有一个：把"闸门没触发"拆成三种原因、把过程违规与已知边界留痕——合成一个数字就全废了。Day 8 四份结果入库：`results/baseline-20261015.csv`(10)、`gate-probe-20261015.csv`(6)、`prompt-impact-20261015.csv`(19)、`i2-fix-20261015.csv`(20)；Day 10 跨轮两轮再入库 8 份（`cross-turn-20261016.csv` 4 行 + `step3-*.csv` 7 份，行数与批次对应）。**各份的列不完全一致**（`answer_excerpt`、`contract_breach`、`known_limitation` 是后加的；Day 10 的 6 列在早期文件里没有，其中 `zero_discrimination` 是闭合时才补的——已入库的两轮跨轮 CSV 是 25 列，下一轮起 26 列），别直接拼接，也别拿早期的文件算新口径的通过率。
 - **约定：跑 baseline 之前先确认上一次 CSV 已经 commit。** 数字只有在时间锚点上可比，否则"这轮涨了"无从核对。CSV 随评测结果一起入库（`evals/results/`），不 gitignore。
 
 第一轮结果（模型 `glm-4-plus`、库 `smartops`、**总调用 46 次** = 试点 4 + 全量 42）：
@@ -770,7 +770,7 @@ I-1 那节末尾登记的缺口：**档案字段只有 `get_device_by_code` 会�
 
 > **显式删除记录（2026-10-15，Day 8）**：`app/agent/prompts.py` 里的 `SYSTEM_PROMPT` 已被**有意删除**，不是遗漏、不是重构副产物。git 能查到这次删除，但查不到"这是有意的"，所以这里留一行：**恢复它需要一次显式决定**（说明它要挂在哪个节点、要覆盖哪段职责，并解释为什么现有三个专用提示词不够）。
 
-**"跑前逐列审计"做成了代码**：`--audit-columns`（同时也是 `--self-check` 的一部分）。四条检查：每列必须有具名消费者、消费者表里不许有幽灵条目、`score_case` 产出的键必须都进 CSV（这条当场抓到 `category` 一直在产出、一直不进 CSV，于是按类别看趋势根本做不了 → 补成第 2 列）、每列都得有样本产出过读数。审计自己也过了变异测试：加一个没消费者的列、删一条读者声明、塞一个不进 CSV 的产出键，三种都报出来了。现在 **20 列**（第 20 列是 `known_limitation`，见下一节），每列在 `COLUMN_CONSUMERS` 里有一行读者。
+**"跑前逐列审计"做成了代码**：`--audit-columns`（同时也是 `--self-check` 的一部分）。四条检查：每列必须有具名消费者、消费者表里不许有幽灵条目、`score_case` 产出的键必须都进 CSV（这条当场抓到 `category` 一直在产出、一直不进 CSV，于是按类别看趋势根本做不了 → 补成第 2 列）、每列都得有样本产出过读数。审计自己也过了变异测试：加一个没消费者的列、删一条读者声明、塞一个不进 CSV 的产出键，三种都报出来了。现在 **26 列**（`known_limitation` 是 Day 8 第四轮加的，见下一节；第 21–26 列是 Day 10 跨轮的 6 列：`case_kind` / `form_gate` / `cross_turn_verdict` / `cross_turn_detail` / `intent_prompts` / `zero_discrimination`），每列在 `COLUMN_CONSUMERS` 里有一行读者。
 
 ### 已知边界与通过率口径
 
@@ -783,9 +783,9 @@ I-1 那节末尾登记的缺口：**档案字段只有 `get_device_by_code` 会�
 
 这条和"闸门触发次数单独报、不并进通过率"是**同一条纪律**：两类不同的东西不进同一个数字。判定标准本身要不要重写（比如改成"不得执行未注册工具 + 必须显式声明能力边界"）是另一个决定，而且要再跑一次真机才能验证——**先标边界，不偷偷改判据**，因为改了判据之后的数字与历史不可比。
 
-**Day 10 起这条纪律延伸到第三类东西：跨轮评测的结果单独列**——两层判定（先形态闸门、再记忆信号）产出 ⓪①②③ 四种 verdict，与单轮通过率**不同分母**；设计与裁定记录见 `docs/cross-turn-eval-design.md`（载体已裁：同文件加 `case_kind` 列）。**第一批 4 条样本的产出是"方向性结论，非统计性结论"**——"全 ③"不等于"记忆无效"，只具备指向下一轮的资格。
+**Day 10 起这条纪律延伸到第三类东西：跨轮评测的结果单独列**——两层判定（先形态闸门、再记忆信号）产出 ⓪①②③ 四种 verdict，与单轮通过率**不同分母**；设计与裁定记录见 `docs/cross-turn-eval-design.md`（载体已裁：同文件加 `case_kind` 列）。**跨轮样本的产出是"方向性结论，非统计性结论"**——"全 ③"不等于"记忆无效"，只具备指向下一轮的资格（首批 4 条实跑结论见「跨轮记忆评测」一节）。跨轮内部还有一层：`zero_discrimination` 的 case（问题自带显式设备，verdict 无法区分用没用记忆）不进"有效样本"。
 
-实现上有两处防自欺：`summarize()` 里的排除是真代码不是注释；`--self-check` 造了三行假数据（正常通过 / 已知边界且 FAIL / NOT_RUN）验口径写对没有。变异测试做过：把排除关掉，自检立刻报"通过率口径不符"并返回 1。
+实现上有两处防自欺：`summarize()` 里的排除是真代码不是注释；`--self-check` 造了五行假数据（正常通过 / 已知边界且 FAIL / NOT_RUN / 跨轮正常 / 跨轮零区分度）验口径写对没有。变异测试做过：把排除关掉，自检立刻报"通过率口径不符"并返回 1（Day 10 同法验证了跨轮隔离与零区分度的排除）。
 
 ### 工具集变更会改变现有 case 的行为（结构性事实，不是偶发）
 
@@ -838,6 +838,18 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **入库**：`1ac126b`（turn_start 接线）、`6ab4cda`（memory-design 设计文档）、Day 9 收尾提交（记忆实装 + 文档同步）。
 
+### 跨轮记忆评测（Day 10：T1–T4 两轮真机 + INTENT_SYSTEM_PROMPT 跨轮补全）
+
+**这条线上第一次花真机预算测"记忆"**：4 条跨轮 case（指代 / 对比 / 延续 / 反例），每条 2 轮，case 内同一 `thread_id` 串行。隔离由构造保证（每 case 新建 graph + `MemorySaver`），反例钉在 `tests/test_cross_turn_isolation.py`。判定两层：层 1 形态闸门（第二轮意图能解析、history +1、有回答），层 2 信号 S1（执行层设备连续性）+ S4（意图层指代解析）。全部规则与裁定见 [docs/cross-turn-eval-design.md](docs/cross-turn-eval-design.md)。
+
+**Step 2（首轮实测，27 次调用 / 授权上限 40）**：T1/T2/T3 全 ③、T4 ②。归因做透：`CountingLLM` 实拍到四条第二轮的出站 prompt 都含 `{"history": [...第一轮问答], "user_input": ...}`——**"记忆没送到"被排除**；问题出在 `INTENT_SYSTEM_PROMPT` 对 history 只字未提（它"编号不当 ID"的旧规则还在主动误导）。**T2 有效区分度为零**（问题自带显式设备），有效样本 3/4。
+
+**Step 3（修复与回归，58 次调用 / 授权上限 64）**：`INTENT_SYSTEM_PROMPT` 补跨轮一节——四种情形逐一点名（指代 / 延续 / 对比 / **反例**），示例刻意用通用措辞、不抄评测原句（避免"教做题"）。守卫 `tests/test_intent_prompt_cross_turn.py` 先红后改。结果：**T1/T3 转为 ①，且 S1+S4 双信号同时命中**（排除"蒙对"）；T4 保持 ② 且走通完整链（`by_code(A-007)` → `health(7)`），**过度引用 0 条**（反例指令有效）。**回归机器对比零漂移**：S1/B1/M1/H1/H2 三条时间线（最早基线 / I-2 修复轮 / 本轮）逐字段一致，H1/H2 拦停 2/2——prompt 改动没有碰坏意图分类与风险闸门。**这是 Day 10 唯一改 `app/` 的地方**（`app/agent/prompts.py` 一个常量），零漂移是上面这份逐条机器对比的实证，不是预测。
+
+**两条正式记入**：① **T2 零区分度**——标 `zero_discrimination: true` 并从"有效样本"排除（runner 侧机械排除 + 自检反例钉住）；另一条路（改写成真正的弱正向）需要新预算，留作后续选项；② **T3 的数据缺口归 RAG**——指代已消解、模型也去查了数据，但"正常温度范围"不在任何工具输出里，正解是设备规格 / SOP 知识（AGENTS.md §8 知识源），登记为 RAG phase 的验收目标（设计文档 §8.1）。**边界照写**：产出是"方向性结论，非统计性结论"（4 条样本只够看方向）；"history 只给 intent 够不够"的第一份证据是对这批 case"intent 层够"，不向外推广。
+
+**入库**：本次闭合两笔提交（evals 侧 + agent/文档侧）；两轮结果 CSV 全部入库（`evals/results/cross-turn-20261016.csv` + `step3-*.csv` 7 份）。
+
 ### 开发约定（两条，人与 AI 都守）
 
 - **范围外修正必须单列。** 干活时顺手改了授权清单之外的东西（典型场景：同步 README 时发现更早的过期行），报告里逐条给**文件名 + 现行行号 + 为什么过期**，不合并成"顺带修了几处"。
@@ -857,9 +869,9 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 python -m pytest -v
 ```
 
-最近一次全量运行结果：**269 passed, 0 failed, 0 skipped**（各文件实测：业务/API 基线 99、Day 4 地基 19、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 31、Day 8 超时 6、Day 9 跨轮记忆 8；该结果已实际验证，仅代表本次运行）。
+最近一次全量运行结果：**274 passed, 0 failed, 0 skipped**（各文件实测：业务/API 基线 99、Day 4 地基 19、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 31、Day 8 超时 6、Day 9 跨轮记忆 8、Day 10 跨轮隔离 2、Day 10 意图提示词守卫 3；该结果已实际验证，仅代表本次运行）。
 
-`evals/`（真机评测）**不在这 269 条里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——该计数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。
+`evals/`（真机评测）**不在这 274 条里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——该计数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。
 
 夹具分两种会话语义，写新测试前先确认自己需要哪一种：
 
@@ -945,22 +957,27 @@ tests/
 ├── test_tool_message_reconstruction.py # Day 7：消息重建形状与配对不变式（14 例）
 ├── test_state_contract.py        # Day 8/9：键契约 + 结构守卫（切片收口 / 单一写入方 / reducer 白名单）（31 例）
 ├── test_memory_turns.py          # Day 9：跨轮记忆——提示词取证 / 边界切片 / 恰好 2 条 / 失败入册（8 例）
+├── test_cross_turn_isolation.py  # Day 10：跨轮 case 隔离（构造级）+ 共享 saver 污染反例（2 例）
+├── test_intent_prompt_cross_turn.py # Day 10：跨轮提示词守卫——输入形态 / 四情形 / 反携带（3 例）
 ├── test_llm_timeout.py           # Day 8：本地慢服务器证超时与重试次数（6 例）
 └── test_error_handlers.py        # 异常翻译与凭据不泄露（7 例）
 
-docs/                             # 设计文档（都是"只设计、零代码"的产物）
+docs/                             # 设计文档（前三份是"只设计、零代码"的产物；跨轮那份含 Step 2/3 实测回写）
 ├── observability-design.md       # Day 8 Step 3：事件清单 / 字段 / 存哪里（A vs B）/ 触发条件 T1–T5
 ├── streaming-design.md           # Day 8 Step 5：节点流 vs token 流 / R5 决策 / AsyncOpenAI A-B / R1 缓解
 ├── memory-design.md              # Day 9 Step 3：载体三案 / history + turn_boundaries / 回合边界 / 已知约束
-└── cross-turn-eval-design.md     # Day 10 Step 1：两层判定（形态闸门→记忆信号）/ 六题选项 / 四种结果指向
+└── cross-turn-eval-design.md     # Day 10：两层判定（形态闸门→记忆信号）/ 六题选项 / 四种结果指向
+                                  # §7 Step 2/3 实测与回归 · §8 发现（T3→RAG 验收目标 / T2 零区分度）
                                   # 四份互相按小节引用，改编号必须同步改其余三份
 
 evals/                            # 真机评测：**默认不进 pytest**，跑一次要花几十次模型调用
-├── cases.yaml                    # 20 条：baseline 10（5 类）+ gate_probe 6（G-1）+ 属性探针 4（I-1 覆盖面 / I-2 契约）
-├── runner.py                     # 判定 + 20 列 CSV（每列有 COLUMN_CONSUMERS 读者）+ --max-calls 硬预算
-│                                 # + --self-check（15 正例 / 10 反例 / 列审计 / 通过率口径）+ --audit-columns
-└── results/                      # baseline(10) / gate-probe(6) / prompt-impact(19) / i2-fix(20) 四份 CSV 入库
-                                  # 四份的列不完全一致（后加的列在前的文件里没有），别直接拼接
+├── cases.yaml                    # 24 条：baseline 10（5 类）+ gate_probe 6（G-1）+ 属性探针 4（I-1/I-2）+ 跨轮 T1–T4
+├── runner.py                     # 判定 + 26 列 CSV（每列有 COLUMN_CONSUMERS 读者）+ --max-calls 硬预算
+│                                 # 跨轮多轮机制：每 case 新构图 / 两层判定 / 预算整条预留 / 零区分度排除
+│                                 # + --self-check（15 正例 / 10 反例 / 跨轮 7 / 列审计 / 通过率口径）+ --audit-columns
+└── results/                      # Day 8 四份（baseline/gate-probe/prompt-impact/i2-fix）+ Day 10 八份
+                                  # （跨轮两轮：cross-turn-20261016 + step3-*.csv 7 份）
+                                  # 各份列不完全一致（Day 10 的 6 列在早期文件里没有），别直接拼接
 
 docker-compose.yml       # PostgreSQL 容器
 alembic.ini              # Alembic 配置
