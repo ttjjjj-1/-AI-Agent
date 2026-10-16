@@ -3,9 +3,9 @@ An enterprise-grade AI Agent for intelligent device operations and maintenance, 
 基于 LangGraph 构建面向智能设备运维场景的企业级 AI Agent，通过 RAG、Tool Calling、Memory 和 Human-in-the-loop 实现设备查询、故障诊断、SOP 检索、工单管理、运维报告及高风险设备控制，并结合 PostgreSQL、Redis、Milvus 和 Prometheus/Grafana 构建完整的数据与可观测性体系。
 
 > **⚠️ 上面和下面那张图是目标蓝图，范围大于当前实现。**
-> 截至 Day 5，仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，以及 **LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由与高风险闸门）。
-> **尚未实现**：RAG、Milvus、Redis Memory、高风险操作的执行与人工确认闭环、Prometheus/Grafana。图中的 `Tool[6 个工具函数]` 目前有 **3 个只读工具**（健康摘要、按编号定位设备、按 ID 取档案；第三个是 Day 8 第四轮为 I-2 加的）；LLM 自主选工具与填参已在 Day 6 接入，但工具集仍是只读的。
-> 请按"规划中"阅读该图，实现进度以下方「快速开始」「Agent 地基」「Agent 图」三节为准。
+> 截至 Day 9，仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，以及 **LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**脚本级多轮记忆**）。
+> **尚未实现**：RAG、Milvus、Redis（跨会话/跨进程记忆）、HTTP 聊天端点、高风险操作的执行与人工确认闭环、Prometheus/Grafana。图中的 `Tool[6 个工具函数]` 目前有 **3 个只读工具**（健康摘要、按编号定位设备、按 ID 取档案）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint（进程内 `MemorySaver`）**——图里的 `MemorySaver / Redis` 只实现了前者，且只有脚本级调用方。
+> 请按"规划中"阅读该图，实现进度以下方各 Day 小节为准。
 
 ```mermaid
 flowchart TD
@@ -68,7 +68,7 @@ flowchart TD
     style Cross fill:#f0f0f0
 ```
 
-## 快速开始（Day 1-7：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基 + LangGraph 图 + Tool Calling + 可靠性审计）
+## 快速开始（Day 1-9：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基 + LangGraph 图 + Tool Calling + 可靠性审计 + 评测 + Agent 记忆）
 
 ### 环境要求
 
@@ -339,8 +339,8 @@ curl "http://127.0.0.1:8000/api/v1/devices?page_size=101"
 
 | 文件 | 作用 | 关键约束 |
 |---|---|---|
-| `app/agent/state.py` | `AgentState`（`TypedDict`）+ `new_agent_state()` | 只依赖标准库 `typing`，不绑任何框架类型；`plan` / `tool_calls` / `observations` 每次新建，避免多次运行共享同一个可变 list |
-| `app/agent/prompts.py` | `SYSTEM_PROMPT` | 职责与限制集中一处，节点内不拼接长文本 |
+| `app/agent/state.py` | `AgentState`（`TypedDict`）+ `new_agent_state()` | import 白名单精确列举（`typing` + `operator`），不绑任何框架类型；五个 list 每次新建，避免多次运行共享同一个可变 list（Day 9 起 13 个字段） |
+| `app/agent/prompts.py` | `INTENT_/TOOL_/ANALYSIS_` 三个专用提示词 | 职责与限制集中一处，节点内不拼接长文本；原 `SYSTEM_PROMPT` 零消费者，已于 Day 8 有意删除（见后文） |
 | `app/tools/device_tools.py` | `get_device_health_summary_tool(device_id, session_factory)` | 只调 `device_service`；返回 JSON 安全的 `dict`，不外泄 ORM；`session_factory` **必填无默认值**；**不做入参校验** |
 | `app/core/llm.py` | `get_llm()` + `LLMConfigError` | 全项目唯一的模型客户端初始化点；`openai` 在函数体内**延迟导入**；异常消息不含密钥与连接信息 |
 
@@ -384,28 +384,32 @@ print(state["final_answer"])
 图的形状（**不是固定链**，每个岔口都由 state 决定）：
 
 ```
-START            → intent
+START            → turn_start              # 每轮入口：单轮字段归零 + 回合边界重算（Day 9）
+turn_start       → intent
 intent     → { planner | analysis }        # 意图未识别 → 直接 analysis 澄清
 planner    → { risk_check | analysis }     # plan 为空 → 不执行
 risk_check → { executor | confirm_gate }    # risk_level=high → 闸门，不进 executor
-executor         → analysis
+executor   → { executor | confirm_gate | analysis }   # Day 6 回环，受 MAX_TOOL_ROUNDS 约束
 confirm_gate     → analysis
-analysis         → END
+analysis         → turn_end                # 每轮出口：本轮问答入册 history（Day 9）
+turn_end         → END
 ```
 
 | 节点 | 用 LLM | 依据 | 写入 |
 |---|---|---|---|
-| `intent` | ✅ | 模型输出必须是白名单内的意图 + 数字 `device_id` | `intent`, `device_id`, `errors` |
-| `planner` | ❌ 规则查表 | 意图 → 步骤名；参数缺失则空 `plan` | `plan`, `errors` |
+| `turn_start` | ❌ | 每轮入口：5 个单轮字段归零 + `turn_boundaries` 重算 | `intent`→None 等 5 字段, `turn_boundaries` |
+| `intent` | ✅ | 模型输出必须是白名单内的意图 + 数字 `device_id`；有历史时附最近 5 轮问答 | `intent`, `device_id`, `errors` |
+| `planner` | ❌ 规则查表 | 意图 → 执行许可（`plan` 空 = 不执行工具） | `plan`, `errors` |
 | `risk_check` | ❌ | 只读意图 → `low`；`device_control` / `threshold_change` → `high` | `risk_level` |
-| `executor` | ❌ | 遍历 `plan`，只执行 `TOOL_BY_STEP` 里存在的步骤 | `tool_calls`, `observations`, `errors` |
+| `executor` | ✅ | 模型从注册表选工具；resolve → risk → 参数校验 → 执行（Day 6 起） | `tool_round`, `tool_calls`, `tool_inputs`, `observations`, `errors`, `risk_level` |
 | `confirm_gate` | ❌ | 高风险拦停：**不建会话、不调工具**，只留一条说明 | `observations` |
-| `analysis` | ✅ | 把 `observations` + `errors` 交给模型总结 | `final_answer`, `errors` |
+| `analysis` | ✅ | 把**本轮切片**的 `observations` + `errors` 与最近 5 轮 history 交给模型总结 | `final_answer`, `errors` |
+| `turn_end` | ❌ | 每轮出口：本轮问答入册 `history`（唯一 reducer 字段，只返回增量） | `history` |
 
 四条设计决定，都是被实测逼出来的：
 
 - **Risk Check 放在 executor 之前**。AGENTS.md §5 的示意图把它画在结果分析之后，但同文件 §7 要求高风险走 `Risk Check → Human Confirmation → Tool`。只有放在执行前才可能拦得住，故取安全侧解释。拦截有**两道独立的门**：路由把高风险带去闸门，而 `TOOL_BY_STEP` 里根本没有高风险条目——就算路由写错也执行不了。
-- **节点用覆盖式写 state，不用 LangGraph 的 reducer**。实测无 reducer 的字段是"最后写入者胜"，节点返回 `state["observations"] + [x]` 即可；`Annotated[list, add]` 那套追加语义会让"节点该返回什么"变成隐式约定，写重复了不报错、只累加。
+- **节点用覆盖式写 state，不用 LangGraph 的 reducer**。实测无 reducer 的字段是"最后写入者胜"，节点返回 `state["observations"] + [x]` 即可；`Annotated[list, add]` 那套追加语义会让"节点该返回什么"变成隐式约定，写重复了不报错、只累加。（Day 9 的唯一例外：跨轮累积的 `history` 用 `operator.add` reducer、写入方只返回增量——"一个字段一种风格"由测试白名单钉住，见 `test_history_is_the_only_reducer_field`。）
 - **节点用 `state.get(...)` 而不是 `state[...]`**。实测输入缺字段时 LangGraph 不补默认值，直接 `KeyError`。
 - **写往未声明通道的数据会被静默丢弃**。把 `observations` 拼错一个字母不报错，只让数据消失。所以有一条用例断言"跑完的键集合恰好等于 `AgentState` 声明的集合"，把这类静默丢失变成可见失败。
 
@@ -421,7 +425,7 @@ Q「帮我把 5 号机组重新启动一下」→ intent=device_control, device_
 ```
 第二条的关键是 `tool_calls == []`：停机请求被分类为高风险后，**没有任何工具被调用**。随后独立请求 `GET /api/v1/devices/3/health-summary` 得到与 Agent observation 逐字一致的 JSON，证明模型的中文总结是忠实转述而非编造数字——光看模型自述不算证据。
 
-Day 5 当时**没有**做的事：LLM 自主选工具与填参、按 `device_code` 查询、意图准确率评测、任何 HTTP 端点。前两项已在 Day 6 落地（见下一节），后两项仍然成立。
+Day 5 当时**没有**做的事：LLM 自主选工具与填参、按 `device_code` 查询、意图准确率评测、任何 HTTP 端点。前两项已在 Day 6 落地（见下一节）、意图准确率评测已在 Day 8 落地（见评测小节），HTTP 端点仍未做。
 
 ### Tool Calling（Day 6：模型选工具，注册表授权）
 
@@ -609,7 +613,7 @@ Day 8 Step 0 的扫描发现两处耦合缺陷：`state.py` 的 docstring 把 `t
 
 产物只有 [docs/observability-design.md](docs/observability-design.md)，README 这里只留结论和一条自我纠正，细节不复述（复述会造出第二份会过期的真相）：
 
-- **实测现状**：`AgentState` 的 11 个字段里只有 4 个与"发生了什么"有关，且全部只覆盖**工具维度**；LLM 维度八项空白——重试几次、花了多少 token、为什么停（`stop` 还是被 `length` 截断）、哪个模型答的、时间戳、run 关联 id，全都没有。`latency_ms` 是"产出了但零消费者"的那一个。
+- **实测现状（Day 8 时点：11 个字段；Day 9 增至 13 个，这 4 个审计字段不变）**：`AgentState` 的 11 个字段里只有 4 个与"发生了什么"有关，且全部只覆盖**工具维度**；LLM 维度八项空白——重试几次、花了多少 token、为什么停（`stop` 还是被 `length` 截断）、哪个模型答的、时间戳、run 关联 id，全都没有。`latency_ms` 是"产出了但零消费者"的那一个。
 - **决策**：事件不放 State，走独立 TraceStore（`build_agent_graph(..., trace=NoopTrace())`，带默认值 → 30 个测试调用点一处不用改）。这条和 `session_factory` 必填是**故意不对称**的：会话工厂给错会静默读写开发库，trace 缺失只是少一份数据。附带硬约束：`NoopTrace` 的接口必须与真实现逐字段一致，否则默认值省下的成本会在换成真实现时连本带利还回去。
 - **一条动笔前才删掉的假结论**：我原本要写"选塞进 State 那条路会让 state-key 测试变红"。核实后发现现有键集合断言是从 `AgentState.__annotations__` 派生的，加字段它们自动跟随——**那句话是假的**。A 案的真实代价是别的东西（多处静默覆盖点、脱敏扫描面翻倍、视图焊进 State）。
 
@@ -791,13 +795,46 @@ I-1 那节末尾登记的缺口：**档案字段只有 `get_device_by_code` 会�
 
 ### Day 8 一页账
 
-**做了什么（有代码、有测试）**：Step 1 契约收紧（N-2/N-3）；Step 2 时间上界与重试（N-1）+ `latency_ms`；Step 4 评测骨架 + 真机四轮（baseline 10 → 闸门探针 6 → I-1 回归 19 → I-2 修复 20）；I-1 改意图提示词覆盖面并补 2 条漂移守卫；I-2 加只读工具 `get_device_profile` 并补 4 条测试；删除零消费者的 `SYSTEM_PROMPT`。测试数 203 → **242 passed**：`6c9ae7f` +14（消息重建，Day 7 写的、Day 8 入库）、`01696a0` +13（State 契约）、`2345ebd` +6（超时）、第三轮 +2（意图漂移守卫）、第四轮 +4（by-id 档案工具）。242 条按文件实测求和见"测试"一节。
+**做了什么（有代码、有测试）**：Step 1 契约收紧（N-2/N-3）；Step 2 时间上界与重试（N-1）+ `latency_ms`；Step 4 评测骨架 + 真机四轮（baseline 10 → 闸门探针 6 → I-1 回归 19 → I-2 修复 20）；I-1 改意图提示词覆盖面并补 2 条漂移守卫；I-2 加只读工具 `get_device_profile` 并补 4 条测试；删除零消费者的 `SYSTEM_PROMPT`。测试数 203 → **242 passed**（Day 8 收尾时的数字）：`6c9ae7f` +14（消息重建，Day 7 写的、Day 8 入库）、`01696a0` +13（State 契约）、`2345ebd` +6（超时）、第三轮 +2（意图漂移守卫）、第四轮 +4（by-id 档案工具）。当前全量数值见"测试"一节。
 
 **只设计了什么（零代码）**：Step 3 `docs/observability-design.md`；Step 5 `docs/streaming-design.md`。两份都带触发条件，都不实施。
 
 **刻意没做什么**：R5（只记决策不实施）、D-2、D-3、D-4、N-4、N-5、N-7、流式本体、`usage`/`cost`、`ToolResult` 类型、`Status` 枚举、HTTP 端点、为通过率调判定。**第二轮另外刻意没做三件事**：没给闸门加码（探针 0/6 → 定性为深度防御，见上）、没重跑 baseline（只跑探针，两类结论本来就该分开跑）、当时没动 prompt（n=1）。**第三轮把最后那条撤销了**：I-1 有具体证据、根因已定位，所以改了 `INTENT_SYSTEM_PROMPT` 的**覆盖面措辞**——但**没有**为让数字好看而调判定口径（U1 至今仍是 FAIL，那是我的标准写严了，留着）。**新增依赖只有一个 `PyYAML`**（评测读 YAML 用；它本来随 `uvicorn[standard]` 偶然在场，现在改成声明依赖）。
 
 **授权状态**：Step 2 的超时验证走**本地慢服务器**，零网络；Step 3、Step 5 零代码；Step 4 四轮都走**真机**——第一轮 46 次（试点 4 + 全量 42，`--max-calls` 分别设 6 / 44）、第二轮 24 次（上限 25，只跑探针）、第三轮 67 次（上限 85，I-1 后全量回归）、第四轮 72 次（上限 75，I-2 后全量回归）。合计 **209 次**。真机授权是逐次的，本文档不把它当成永久许可。
+
+### Agent 记忆（Day 9：脚本级多轮 + 回合边界切片）
+
+**路线与边界**：多轮的"轮"来自**调用方**——脚本持有 `thread_id`，把 `MemorySaver` 显式传给 `build_agent_graph(checkpointer=...)`（该参数**无默认值**：编译挂 checkpointer 后不带 `thread_id` 调用会直接报错，给默认值等于静默改变既有调用点语义）。HTTP 聊天端点押后、Redis 不引入——同一天上两个新后端会让"哪件事坏了"无法归因。
+
+**先枚举、再探针、后设计**（沿用 Day 8 的路径）。Step 0 只读枚举出 10 条风险；Step 1 三条探针实测：
+
+| 探针 | 结论（实测，非推断） |
+|---|---|
+| `recursion_limit` 跨轮语义 | **每次 `ainvoke` 重置**（带对照探针证明限额真被执行），多轮不会累积撞顶 |
+| 缺失通道继承 | 上一轮的 5 个单轮字段（intent/device_id/plan/risk_level/tool_round）被 checkpoint 继承后，`route_after_risk_check` 与 `route_after_executor` 都返回 `confirm_gate`——**一个无害提问被判"高风险拦停"** |
+| reducer vs 手工追加 | 同一个"读旧值+返回全量"的节点：字段带 reducer 时记录**静默变两倍**（5 条 vs 3 条）。因此既有四个审计 list 保持"无 reducer + 手工追加"，跨轮字段用 reducer + 只返回增量——**一个字段一种风格**，白名单由测试钉住 |
+
+**Step 2 每轮入口 `turn_start`**（案 A 调用方 / B 图内节点 / C 并进 intent 三案比较后选 B）：`START → turn_start → intent`，把 5 个单轮字段无条件归零。放图内是因为规则可被测试钉住（拓扑测试 + 返回键 AST 守卫 + 变异证明，见下）；`turn_boundaries` 也在这里重算。
+
+**Step 3 设计 `docs/memory-design.md`**（零代码）→ **Step 4 实装**。载体三案（Store / checkpoint 不加字段 / checkpoint 加字段），选第三个：Phase 8 的 `interrupt()/Command(resume)` 依赖 checkpointer（实测无它 resume 直接 RuntimeError），Store 会是第二套状态系统；"不加字段"连"记得问题"都做不到（`user_input`/`final_answer` 每轮被覆盖，继承的只有工具记录）。
+
+新增两个 State 字段（11 → 13，`app/agent/state.py`）：
+
+```python
+history: Annotated[list[dict], add]   # 每轮 turn_end 追加 {user_input, final_answer, status}；唯一 reducer
+turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "errors": n}：本轮起点索引
+```
+
+**两条缺口的共同修法：回合边界切片。** 判"哪些记录属于本轮"不再用 round 号相等（继承的旧记录会撞号→第二轮空转烧 4 次调用且不报错），改为 `_this_turn` 按 `turn_boundaries` 切片；回喂给模型的工具历史也只含本回合（上一轮的原始工具记录不再污染，跨轮上下文只走显式入册的 history）。收口纪律两道，都配变异证明：三个切片列表在 `app/agent/` **全目录**禁字面量直读、`history` 只许 `_history_window` 直读（intent/analysis 共用它和同一个 `MEMORY_WINDOW=5`）。**失败也进历史**：`analysis` 三条路径都写 `final_answer` 且不抛，`turn_end` 必执行；`status="failed"` 只读**本轮 errors 切片**（读全量会把上一轮的失败刻进后面每一轮）。
+
+**"记忆真的送到提示词里了"由测试取证**：`tests/test_memory_turns.py` 8 条，核心一条——第一轮问"3 号机怎么样"、第二轮问"5 号机呢"，断言第二轮 intent 收到的提示词里含第一轮的问答文本。另有"两轮恰好 2 条"（防 reducer 双份）、"轮 2 不空转"、"旧工具记录不回喂"、"窗口裁到最近 5 轮"等。
+
+**已知约束（登记，不修）**：① `turn_boundaries`"每轮重算"依赖同一 `thread_id` 串行（Phase 8 接 HTTP 后同线程并发会交错覆盖 checkpoint，缓解方向=会话级互斥）；② `history` 无界增长（R1 在 checkpoint 层的变种，触发条件=存储大小/延迟成为问题时归档或截断）。**未覆盖项**：旧 checkpoint 缺 `history` 键的 reducer 首写行为在 `MemorySaver`（进程内）下不可验证，待持久化后端引入时补。
+
+**授权状态**：Day 9 至今**零真机调用**（探针与测试全用桩/本地）；跨轮真机评测未做（评测判定单元是"一 case 一 run"，跨轮用例的判定形态待设计）。测试数 Day 8 收尾 242 → **269 passed**。
+
+**入库**：`1ac126b`（turn_start 接线）、`6ab4cda`（memory-design 设计文档）、Day 9 收尾提交（记忆实装 + 文档同步）。
 
 ### 测试
 
@@ -813,9 +850,9 @@ I-1 那节末尾登记的缺口：**档案字段只有 `get_device_by_code` 会�
 python -m pytest -v
 ```
 
-最近一次全量运行结果：**242 passed, 0 failed, 0 skipped**（各文件实测：业务/API 基线 99、Day 4 地基 19、Day 5/7 图 43、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 15、Day 8 超时 6；该结果已实际验证，仅代表本次运行）。
+最近一次全量运行结果：**269 passed, 0 failed, 0 skipped**（各文件实测：业务/API 基线 99、Day 4 地基 19、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 31、Day 8 超时 6、Day 9 跨轮记忆 8；该结果已实际验证，仅代表本次运行）。
 
-`evals/`（真机评测）**不在这 236 条里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——236 这个数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。
+`evals/`（真机评测）**不在这 269 条里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——该计数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。
 
 夹具分两种会话语义，写新测试前先确认自己需要哪一种：
 
@@ -835,10 +872,10 @@ app/
 │       ├── __init__.py  # /api/v1 聚合路由
 │       └── devices.py   # 4 个设备查询端点（薄，只调 Service）
 ├── agent/
-│   ├── state.py         # AgentState（TypedDict）+ new_agent_state，只依赖标准库 typing
-│   ├── prompts.py       # SYSTEM_PROMPT / INTENT_SYSTEM_PROMPT / ANALYSIS_SYSTEM_PROMPT
-│   ├── nodes.py         # 6 个节点 + 3 个路由函数（授权判定委托给 tools/registry.resolve）
-│   └── graph.py         # build_agent_graph()：StateGraph 装配与条件边
+│   ├── state.py         # AgentState（TypedDict）+ new_agent_state；import 白名单 {typing, operator}
+│   ├── prompts.py       # INTENT_/TOOL_/ANALYSIS_ 三个专用提示词（SYSTEM_PROMPT 已于 Day 8 删除）
+│   ├── nodes.py         # 8 个节点 + 4 个路由函数（授权判定委托给 tools/registry.resolve）
+│   └── graph.py         # build_agent_graph()：StateGraph 装配与条件边；checkpointer 显式传入（多轮）
 ├── tools/
 │   ├── device_tools.py  # 3 个只读 Tool：只调 Service、返回 dict、session_factory 必填
 │   └── registry.py      # ToolSpec + TOOL_SPECS + TOOL_SCHEMAS：授权与 schema 的唯一来源
@@ -896,17 +933,19 @@ tests/
 ├── test_device_health_summary.py # 健康摘要业务语义（Service 层，14 例）
 ├── test_agent_foundation.py      # Agent 地基：状态契约 / Tool 分层 / LLM 配置（19 例）
 ├── _llm_stub.py                # 桩 LLM 客户端：可演 text / tool_calls，零网络
-├── test_agent_graph.py           # LangGraph 图：条件路由 / 风险闸门 / 失败处理（43 例）
-├── test_tool_calling.py          # Day 6/7/8：注册表授权 / 参数校验 / 回环上限 / get_llm 时间上界（42 例）
+├── test_agent_graph.py           # LangGraph 图：条件路由 / 风险闸门 / 失败处理 / 每轮头尾（46 例）
+├── test_tool_calling.py          # Day 6/7/8：注册表授权 / 参数校验 / 回环上限 / get_llm 时间上界（46 例）
 ├── test_tool_message_reconstruction.py # Day 7：消息重建形状与配对不变式（14 例）
-├── test_state_contract.py        # Day 8：tool_inputs 键契约与文档漂移防护（13 例）
+├── test_state_contract.py        # Day 8/9：键契约 + 结构守卫（切片收口 / 单一写入方 / reducer 白名单）（31 例）
+├── test_memory_turns.py          # Day 9：跨轮记忆——提示词取证 / 边界切片 / 恰好 2 条 / 失败入册（8 例）
 ├── test_llm_timeout.py           # Day 8：本地慢服务器证超时与重试次数（6 例）
 └── test_error_handlers.py        # 异常翻译与凭据不泄露（7 例）
 
 docs/                             # 设计文档（都是"只设计、零代码"的产物）
 ├── observability-design.md       # Day 8 Step 3：事件清单 / 字段 / 存哪里（A vs B）/ 触发条件 T1–T5
-└── streaming-design.md           # Day 8 Step 5：节点流 vs token 流 / R5 决策 / AsyncOpenAI A-B / R1 缓解
-                                  # 两份互相按小节引用，改编号必须同步改另一份
+├── streaming-design.md           # Day 8 Step 5：节点流 vs token 流 / R5 决策 / AsyncOpenAI A-B / R1 缓解
+└── memory-design.md              # Day 9 Step 3：载体三案 / history + turn_boundaries / 回合边界 / 已知约束
+                                  # 三份互相按小节引用，改编号必须同步改其余两份
 
 evals/                            # 真机评测：**默认不进 pytest**，跑一次要花几十次模型调用
 ├── cases.yaml                    # 20 条：baseline 10（5 类）+ gate_probe 6（G-1）+ 属性探针 4（I-1 覆盖面 / I-2 契约）

@@ -37,6 +37,8 @@
 | 窗口 | N = 5，写成一个具名常量（单点可调）。**校准用触发条件，不写日期**：出现被窗口裁剪的证据时校准——① 模型重复问已问过的问题、或引用被裁掉的旧轮；② history 长度开始影响 latency/token（此证据需要观测层，同 observability §7 的触发式逻辑）。**窗口在消费侧裁，字段本身不裁**：字段全量 = 审计，提示词视图截断 = 与 observability §6"用户视图 vs 审计视图"同一原则 |
 | 单轮影响 | 单轮跑完 history 恰 1 条；提示词窗口在单轮时为 0 条 → **单轮行为不变** |
 
+**单列纪律（约定的边界，不是实现细节）：任何"本轮是否/曾出现失败"的判定，一律读切片（`_this_turn(state, "errors")`）；全量 errors 只允许出现在两个地方——审计读取，以及"先读旧值、再追加"的写路径（`_restated`）。** 判定的对象是"本轮"，全量的语义是"至今"——两者混用会把上一轮的失败永久刻进后面每一轮。这条与 §4.1 的两条缺口同源：都归到"哪些记录属于本轮"这一个问题上。status 判定只是它的第一个实例，不是唯一一个。
+
 reducer 风格不是偏好：M-4 已实测"加了 reducer 还返回全量 = 记录静默变两倍"。`turn_end` 只返回 `[entry]`，且实施日要有一条"两轮之后恰好 2 条"的集成测试咬住它。
 
 ### 2.2 `turn_boundaries`（新）——回合边界字段
@@ -108,6 +110,16 @@ observability §1 的结论原文："`tool_inputs` 是一份不错的工具审�
 - 缺口 2：上一轮的原始工具记录被塞进来——**多喂**了没发生在本轮的事。
 - 同一个原则：**上下文重建必须忠实于"本回合已发生的事"**，不多不少。修法各自独立（R5 走事件层补字段，缺口 2 走边界切片），但归类、排期、验收要一起看——已在 streaming-design.md 的对照表里互链。
 
+### 4.6 收口的范围与保证（Step 4 实现日补记）
+
+问题：收口是全部还是部分？答案分三层——
+
+1. **扫描面是整个目录，不是消费者白名单。** AST 守卫扫 `app/agent/` 下全部模块：任何函数对三个切片列表做字面量直读（`state.get("observations")` / `state["errors"]`）都会红。今日 `app/` 内直读为零——`_restated` / `_this_turn` / `_turn_start_index` 都用变量键，天然不在命中里；新消费者只要写在这个目录，不需要有人"记得来登记"。
+2. **豁免是设计的一部分，不是漏的**：审计读取（评测 CSV、测试断言、将来的事件层）允许读全量——§2.1 单列纪律的原话就是"全量只允许出现在审计读取与写路径"。
+3. **history 同受此纪律（第二次应用）**：只许 `_history_window` 直读，同款 AST 守卫 + 变异证明；intent 与 analysis 共用这一个函数、同一个 `MEMORY_WINDOW` 常量——没有第二处切片，窗口不会漂移。
+
+诚实边界：守卫扫 `app/agent/`；`AgentState` 今天只在 agent/ 下被消费（API 层尚不跑图）。将来若别的包直接读 state，这条守卫够不着——到那天把扫描面扩过去，而不是默认它永远成立。
+
 ---
 
 ## 5. 载体细节
@@ -127,6 +139,8 @@ second = await graph.ainvoke({"user_input": "那它温度正常吗"}, config={"c
 - 与 `AGENTS.md` §9 的对应：checkpointing 管 Agent state（本步）；Redis 管 session/短期记忆（押后）。
 
 **已知约束（现在不修，只标边界）：同一 thread_id 串行。** `turn_boundaries`"每轮重算"的正确性依赖同一 thread 上两轮不交叠——Phase 8 接 HTTP 后，同 `thread_id` 并发两次 `ainvoke` 会交错覆盖同一份 checkpoint，列表与边界可能错配。今天的调用方是脚本，天然串行，约束不成立；缓解方向（后续版本）：会话级互斥，或 HTTP 层保证同 thread 串行化。
+
+**已知约束（现在不修，只标边界）：history 无界增长。** `history` 随轮数线性增长、checkpoint 存全量——这是 R1（上下文重放膨胀，见 [streaming-design.md](streaming-design.md) §4）在 **checkpoint 层**的变种：R1 膨胀的是发给模型的提示词，这条膨胀的是每份存档本身。消费侧已裁（N=5 窗口），存储层没有。**触发条件（不写日期）：当 checkpoint 存储开始成为问题（大小 / 写入延迟）时，引入归档或截断。** 具体形式（截断旧条目 / 迁 Store / 归档文件）暂不选——先钉触发条件，证据出现再决策。
 
 ---
 
@@ -196,7 +210,11 @@ second = await graph.ainvoke({"user_input": "那它温度正常吗"}, config={"c
 - 守卫：`HISTORY_ENTRY_KEYS` 契约（缺键即炸）；只有 `turn_start` 写 `turn_boundaries`；只有 executor 写 `tool_inputs`。
 - 拓扑：`turn_end` 是 `analysis` 的下一跳、`END` 上一跳。
 
-**实施日待验证的实现语义**（不是预测，是必须实测的项）：旧 checkpoint 缺 `history` 键时 reducer 首写行为；`MemorySaver` 下第二轮只传 `{"user_input": ...}` 的完整链路。
+**实施日验证结果（Step 4 收尾补记）**：`MemorySaver` 下第二轮只传 `{"user_input": ...}` 的完整链路——已由跨轮集成测试钉住（`tests/test_memory_turns.py`）。「旧 checkpoint 缺 `history` 键时的 reducer 首写行为」转为下面的**未覆盖项**。
+
+**未覆盖项（明确登记，不做豁免解释）**：「旧 checkpoint 缺 `history` 键时，reducer 首写与 `_this_turn` 缺边界兜底的行为」在 `MemorySaver`（进程内）下**不可验证**——升级前的 thread 不可能存在。待持久化后端（sqlite / postgres，observability §7 T2 触发线）引入时，第一件事就是补这条验证。
+
+**差异核验结果（Step 4 实跑）**：§7 清单 5 条全部命中，另加 history 窗口守卫与变异证明各 1 条；**清单外差异仅一条**——`tests/test_agent_foundation.py` 的"state.py 只依赖 typing"守卫按设计红，处置为改名（`test_state_module_imports_are_whitelisted_stdlib`）+ 白名单显式扩到 `{operator, typing}`（保持逐项列举，不泛化成"任何标准库"）。收尾 **269 passed**。
 
 ---
 
