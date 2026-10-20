@@ -22,16 +22,21 @@
    `zero_discrimination` 同一类错误），此时真机的数字也不能信。两条曲线之间的差距才是
    "embedding 有贡献"的证据。
 
-**两个口径的名字按语义定，不合并（§12.7 的裁定）**：
+**两个口径的名字按语义定，不合并（§12.7）；但它们的地位不同（§12.11 裁定降级）**：
 
-| 口径 | 含义 | 什么条件下才可能达到 |
+| 口径 | 地位 | 含义 |
 |---|---|---|
-| **节级 section-level** | `source_file` 命中期望文档，**且**块的 `section` 以期望节号开头 | **需要 C 案切块**（三级小节独立成块 + 父标题回填）才能真实改善；A 案下它测的是"切块粒度的符合度"，不是检索质量 |
-| **块级 chunk-level** | 文档命中，且该 `##` 块内含期望的三级小节（`### 4.2` 在块文本里） | **A 案切块下的实际效果**，即当前系统真正能给到用户的召回可用性 |
+| **块级 chunk-level** | **KPI** | 文档命中，且该 `##` 块内含期望的三级小节（`### 4.2` 在块文本里）——A 案切块下的实际效果，即当前系统真正能给到用户的召回可用性 |
+| **节级 section-level** | **参考指标（reference），不是 KPI** | 还要求块的 `section` 正好是期望节号 |
 
-**引用这两个数字时必须一起带上这句：块级命中率是当前真实可用性；节级命中率的差额是
-"C 案切块值不值得做"的度量，不是"检索质量差多少"。**合并成一个数就失去了这个区分度——
-这正是发起裁定不合并的理由（§12.7）。
+**节级为什么被降成参考指标**：它唯一的改善路径是 C 案切块（三级小节独立成块 + 父标题回填），
+而 C 案已在 §12.11 正式放弃。所以节级差额现在量的是"问答对的引用粒度与 A 案切块粒度的错位
+量"——这是语料与断言集的固有属性，检索做得再好也不会动它。**因此不许把节级命中率当失败率
+报**：60.7% 不等于"39.3% 的题检索失败"；块级 92.9% 才是可用性口径，真失败只有 `section-other`
+与 `doc-miss` 两类。
+
+保留而不删除的理由与"不合并"的理由同源：它是判断 §12.11 触发条件之二（"节级精度影响答案
+质量"）的唯一量化入口。删掉它，那条触发条件就没有可观测的信号了。
 
 第三个维度是**过滤对比**：同一批查询向量、同一批块向量，只改 `filters`，比较块级命中率。
 这是 §9 第 4 项"`device_type` 过滤是必需项"的第一手证据（K-3：阈值五类相同，语义分不开，
@@ -119,6 +124,9 @@ CSV_COLUMNS = [
     "expected_docs",
     "expected_sections",
     "smoke",  # 消费者：§7.2"前三条是最易档不许混算"——--limit 跑的条目靠它标出来
+    # 节级四列是**参考指标**（非 KPI），块级四列才是 KPI；两者地位不同见模块 docstring 与 §12.11。
+    # 列名保留 hit_section_* 而不改成 hit_reference_*：CSV 是历史产物，改名会让已入库的五张
+    # rag-layer1-* 结果文件与新文件不同构、无法纵向对比。"这不是 KPI"由表头与报告承担，不由列名承担。
     "hit_section_k1",
     "hit_section_k3",
     "hit_section_k5",
@@ -146,11 +154,14 @@ CSV_COLUMNS = [
     "note",
 ]
 
-# cause 的四个取值，对应四种不同的下一步动作——混成一个"失败"就没法决策。
-CAUSE_HIT = "hit"  # 节级口径命中
+# cause 的取值对应不同的下一步动作——混成一个"失败"就没法决策。
+# 注意 hit 与 chunk-shape 是嵌套关系（节级命中 ⊂ 块级命中），所以按 KPI 读要把两类相加：
+# 块级命中 = hit + chunk-shape；真失败只有 section-other 与 doc-miss 两类
+# （judge-narrow 属评测集问题，negative/unresolved 不计入分母）。
+CAUSE_HIT = "hit"  # 节级也命中（最严口径；块级命中的子集）
 CAUSE_DOC_MISS = "doc-miss"  # 期望文档完全没进 top-5：查 filters / 语料是否真有该内容 / 嵌入语义
 CAUSE_SECTION_OTHER = "section-other"  # 文档进了但节不对：题面与目标节措辞不符，或排序问题
-CAUSE_CHUNK_SHAPE = "chunk-shape"
+CAUSE_CHUNK_SHAPE = "chunk-shape"  # 块级命中、仅节级未命中：**不算失败**，是参考指标的差额
 # 第 5 类是 1B 之后补的：期望文档没进 top-5，**但召回上来的文档同样能回答这题**（含答案关键
 # token）。那不是检索失败，而是 `expected_source` 写窄了——1B 的 [5][6][9][16][18] 全是这一类。
 # 与真正的 doc-miss 分开，才能一眼看出"低命中里有多少是评测集自己的问题"。
@@ -210,11 +221,11 @@ def _off_type_count(window: list[Chunk], device_type: str | None) -> str:
     )
 
 
-def _hit_section(ranked, expected, k):  # 节级：需要 C 案切块才可能普遍达到
+def _hit_section(ranked, expected, k):  # 节级（参考指标，非 KPI）：唯一改善路径是已放弃的 C 案
     return _hit(ranked, expected, lenient=False, k=k)
 
 
-def _hit_chunk(ranked, expected, k):  # 块级：A 案切块下的实际可用性
+def _hit_chunk(ranked, expected, k):  # 块级（KPI）：A 案切块下的实际可用性
     return _hit(ranked, expected, lenient=True, k=k)
 
 
@@ -305,9 +316,11 @@ def _rate(rows: list[dict[str, Any]], column: str, subset: list[dict[str, Any]])
 def report(rows: list[dict[str, Any]], *, title: str) -> None:
     print(f"\n=== {title}：层 1 检索命中率 ===")
     print(
-        "口径：**块级 chunk** = 文档命中且该 ## 块内含期望的三级小节 —— A 案切块下的**真实可用性**；\n"
-        "      **节级 section** = 还要求块的 section 正好是期望节号 —— 差额**只能由 C 案切块改善**，\n"
-        "      不是'检索质量差多少'。两个数不许合并、不许只引用其中一个（§12.7 的裁定）。"
+        "口径：**块级 chunk = KPI** —— 文档命中且该 ## 块内含期望的三级小节，是 A 案切块下的\n"
+        "      **真实可用性**；**节级 section = 参考指标，不是 KPI** —— 还要求块的 section 正好是\n"
+        "      期望节号。节级唯一的改善路径是 C 案切块，而 C 案已正式放弃（§12.11），所以\n"
+        "      **节级命中率不许当失败率报**：真失败只有'文档在场但节不对'与'期望文档没进 top-5'两类。\n"
+        "      两个数不许合并、不许只引用其中一个（§12.7 的裁定）。"
     )
     scored = [row for row in rows if row["note"] == "positive"]
     print(f"计入分母 {len(scored)} 条；不计入：反例 "
@@ -322,17 +335,17 @@ def report(rows: list[dict[str, Any]], *, title: str) -> None:
         print(f"  {label}")
         for k in TOP_KS:
             print(
-                f"    k={k:<3} 块级 {_rate(rows, f'hit_chunk_k{k}', subset):<18}"
-                f" 节级 {_rate(rows, f'hit_section_k{k}', subset)}"
+                f"    k={k:<3} 块级/KPI {_rate(rows, f'hit_chunk_k{k}', subset):<18}"
+                f" 节级/参考 {_rate(rows, f'hit_section_k{k}', subset)}"
             )
-    print("\n按期望文档（每行给块级与节级两列，k=5）：")
+    print("\n按期望文档（块级 = KPI，节级 = 参考指标，k=5）：")
     groups = sorted({row["group"] for row in rows})
     for group in groups:
         subset = [row for row in rows if row["group"] == group]
         print(
             f"  {group:<22} n={len(subset):<3}"
-            f" 块级 {_rate(rows, 'hit_chunk_k5', subset):<18}"
-            f" 节级 {_rate(rows, 'hit_section_k5', subset)}"
+            f" 块级/KPI {_rate(rows, 'hit_chunk_k5', subset):<18}"
+            f" 节级/参考 {_rate(rows, 'hit_section_k5', subset)}"
         )
     unresolved = [row for row in rows if row["note"] == "unresolved"]
     if unresolved:
@@ -341,21 +354,34 @@ def report(rows: list[dict[str, Any]], *, title: str) -> None:
             print(f"  [{row['index']}] {row['question']}")
 
     # 归因表：命中率只说"低不低"，这张表说"低在哪一层"，两者的下一步动作完全不同。
-    print("\n归因（以节级 k=5 为准；块级命中而节级未命中单列一类）：")
+    # 表头必须先说清 KPI 读法，否则 chunk-shape 那一类会被误读成失败（§12.11）。
+    print("\n归因（k=5；块级 = KPI，节级 = 参考指标）：")
     causes = (
-        (CAUSE_HIT, "命中", "无需动作"),
-        (CAUSE_CHUNK_SHAPE, "块级命中而节级未命中", "切块粒度：三级小节按 A 案不独立成块 → 这是\"C 案值不值得做\"的度量，与 embedding 无关"),
-        (CAUSE_SECTION_OTHER, "文档在场但节不对", "送到了没用：召回排序或题面与目标节措辞不符；先看 top_section"),
+        (CAUSE_HIT, "命中（节级也对）", "无需动作"),
+        (CAUSE_CHUNK_SHAPE, "块级命中·仅节级差", "**不算失败**：目标内容已在召回窗口内，差额只是问答对引用粒度与 A 案切块粒度错位；C 案已放弃（§12.11），只有触发条件出现时才回头看"),
+        (CAUSE_SECTION_OTHER, "块级未命中·节不对", "真失败·送到了没用：召回排序或题面与目标节措辞不符；先看 top_section"),
         (CAUSE_JUDGE_NARROW, "召回的文档也能答", "评测集问题：expected_source 写窄了，扩成多来源即可，不动检索"),
-        (CAUSE_DOC_MISS, "期望文档没进 top-5", "真·没送到：查 filters 是否过严、语料里是否真有该内容，最后才怀疑嵌入语义"),
+        (CAUSE_DOC_MISS, "块级未命中·没送到", "真失败·没送到：查 filters 是否过严、语料里是否真有该内容，最后才怀疑嵌入语义"),
     )
     for cause, label, action in causes:
         subset = [row for row in rows if row["cause"] == cause]
         first = sum(1 for row in subset if row["batch"] == "first29")
         new = len(subset) - first
-        print(f"  {label:<18} {len(subset):>3} 条（前 29 批 {first} / 后 30 批 {new}）→ {action}")
+        print(f"  {label:<20} {len(subset):>3} 条（前 29 批 {first} / 后 30 批 {new}）→ {action}")
         if cause != CAUSE_HIT and subset:
             print("      条目：" + ", ".join(f"[{row['index']}]{row['top_doc'][:6]}" for row in subset))
+
+    counts = {cause: sum(1 for row in rows if row["cause"] == cause) for cause, _, _ in causes}
+    kpi = counts[CAUSE_HIT] + counts[CAUSE_CHUNK_SHAPE]
+    total = kpi + counts[CAUSE_SECTION_OTHER] + counts[CAUSE_DOC_MISS] + counts[CAUSE_JUDGE_NARROW]
+    print(
+        f"\n  按 KPI（块级）读：命中 {kpi}/{total}"
+        f"（其中节级也对 {counts[CAUSE_HIT]} + 仅节级未命中 {counts[CAUSE_CHUNK_SHAPE]}）；"
+        f"真失败 {counts[CAUSE_SECTION_OTHER] + counts[CAUSE_DOC_MISS]} 条"
+        f"（节不对 {counts[CAUSE_SECTION_OTHER]} / 没送到 {counts[CAUSE_DOC_MISS]}）；"
+        f"评测集过窄 {counts[CAUSE_JUDGE_NARROW]} 条。"
+    )
+    print("  节级命中率只用于判断 §12.11 的触发条件，不在这里当失败率读。")
 
 
 def report_filters(rows: list[dict[str, Any]]) -> None:
