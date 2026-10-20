@@ -50,94 +50,14 @@ from app.rag.embedding import Embedder, StubEmbedder, ZhipuEmbedder
 from app.rag.retriever import InMemoryRetriever
 from app.rag.types import Chunk
 
+# 期望解析与答案 token 抽取的唯一口径在检查器里，两处不许各写一套。
+from evals.check_qa_expectations import answer_tokens, resolve_expected
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 QA_PATH = REPO_ROOT / "data" / "knowledge" / "qa-pairs.yaml"
 RESULTS_DIR = REPO_ROOT / "evals" / "results"
 
 TOP_KS = (1, 3, 5, 10)
-
-# 期望文档的别名 → 语料文件名。顺序有意义：先长后短，避免"电机"抢在"A 系列电机维修手册"之前。
-_DOC_ALIASES: list[tuple[str, str]] = [
-    ("A系列压缩机维修手册", "A系列压缩机维修手册.md"),
-    ("A系列电机维修手册", "A系列电机维修手册.md"),
-    ("A系列水泵维修手册", "A系列水泵维修手册.md"),
-    ("A系列阀门与传感器维护手册", "A系列阀门与传感器维护手册.md"),
-    ("压缩机", "A系列压缩机维修手册.md"),
-    ("电机", "A系列电机维修手册.md"),
-    ("水泵", "A系列水泵维修手册.md"),
-    ("阀门", "A系列阀门与传感器维护手册.md"),
-    ("传感器", "A系列阀门与传感器维护手册.md"),
-    ("告警码", "告警码手册.md"),
-    ("巡检", "日常巡检与保养SOP.md"),
-    ("决策树", "故障诊断决策树.md"),
-    ("高温应急", "高温应急处置SOP.md"),
-    ("应急", "高温应急处置SOP.md"),
-]
-# 一个短语指向多份文档的情况。
-_DOC_GROUPS: list[tuple[str, tuple[str, ...]]] = [
-    ("四份机型手册", ("A系列压缩机维修手册.md", "A系列电机维修手册.md", "A系列水泵维修手册.md", "A系列阀门与传感器维护手册.md")),
-    ("各机型手册", ("A系列压缩机维修手册.md", "A系列电机维修手册.md", "A系列水泵维修手册.md", "A系列阀门与传感器维护手册.md")),
-    ("机型手册", ("A系列压缩机维修手册.md", "A系列电机维修手册.md", "A系列水泵维修手册.md", "A系列阀门与传感器维护手册.md")),
-]
-# 反例：正确答案是"库里没有"，层 1 的"必须召回某文档"对它不适用 → 记 N/A，不进命中率分母。
-_NEGATIVE_MARKERS = ("没有对应文档", "无厂商内容", "无出厂日期字段", "知识库中没有")
-_SECTION = re.compile(r"§(\d+(?:\.\d+)*)")
-
-
-def _compact(text: str) -> str:
-    return re.sub(r"[\s《》\"“”']", "", text)
-
-
-def resolve_expected(expected_source: str) -> tuple[list[tuple[str, str | None]], str]:
-    """把自由文本的 `expected_source` 解析成 (期望文档与节号列表, 归类标签)。
-
-    **按 `+` 切段逐段解析，不整串扫描**。第一版整串扫描出过一个真 bug：第 35 条的期望是
-    `《A 系列告警码手册》§2.3 + 各机型手册《严重高温处置》`，整串解析时"各机型手册"这个
-    组短语先命中、把四个机型文档填进去，随后"只找到一个节号 §2.3 就挂给所有文档"——
-    于是 §2.3 被错挂到四份机型手册（它们根本没有 §2.3），真正的《告警码手册》期望反而被丢掉。
-    这条被判成 section-other，看起来像检索失败，实际上**是判据自己把期望写错了**。
-    判据错的时候命中率没有意义，所以先修判据再谈数字。
-
-    解析不出任何文档时返回空列表 + `unresolved` 标签：**绝不把"我解析不动"算成检索失败**，
-    也不算成命中。这类条目单独列出来给人看，是判据可信度的一部分。
-    """
-    text = expected_source
-    if any(marker in text for marker in _NEGATIVE_MARKERS):
-        return [], "negative"
-
-    wanted: list[tuple[str, str | None]] = []
-    context: list[str] = []
-    # 分隔符同时认 `+` 与 `/`：第 5、6、24 条的期望写成"§2 表 / §3.2"，只按 `+` 切的话，
-    # 这一段会同时含 1 个文档与 2 个节号，落到"数量对不上就退化成只要求文档"的分支——
-    # **节号要求被悄悄丢掉，判据变松而命中率虚高**。这类"指标看着更好"的退化必须堵掉。
-    for segment in re.split(r"\s+[+/]\s+", text):
-        compact = _compact(segment)
-        sections = _SECTION.findall(segment)
-        files: list[str] = []
-        for phrase, group_files in _DOC_GROUPS:
-            if _compact(phrase) in compact:
-                files.extend(group_files)
-        if not files:
-            for phrase, file in _DOC_ALIASES:
-                if _compact(phrase) in compact and file not in files:
-                    files.append(file)
-        if not files and sections and context:
-            # 形如" / §3.2"的续段：文档沿用上一段的，只补节号要求。
-            wanted.extend((file, sections[0]) for file in context)
-            continue
-        if not files:
-            continue  # 这一段讲的是库内数据或工具调用（"库内告警记录""get_device_profile"），不是检索期望
-        context = files
-        if len(sections) == 1:
-            wanted.extend((file, sections[0]) for file in files)
-        elif len(sections) == len(files):
-            wanted.extend(zip(files, sections, strict=True))
-        else:
-            wanted.extend((file, None) for file in files)
-    if not wanted:
-        return [], "unresolved"
-    return wanted, "positive"
-
 
 def _hit(ranked: list[Chunk], expected: list[tuple[str, str | None]], *, lenient: bool, k: int) -> bool:
     """top-k 前缀里是否存在满足某个 (文档, 节号) 期望的块。"""
@@ -153,6 +73,19 @@ def _hit(ranked: list[Chunk], expected: list[tuple[str, str | None]], *, lenient
             if lenient and f"### {section} " in chunk.text:
                 return True
     return False
+
+
+def _recalled_doc_can_answer(expected_answer: str, window: list[Chunk]) -> bool:
+    """召回窗口里是否有一份文档**也含该题的答案关键 token**。
+
+    与检查器共用同一个 `answer_tokens`。题面期望写窄时，检索把"另一份也能答"的文档排上来是
+    正常行为，判成 doc-miss 会把评测集的问题误算成检索失败。
+    """
+    # 强口径：只有码 / 型号 / 设备编号 / 带单位数值 / 独有专名才算"这份也能答"。
+    tokens = answer_tokens(expected_answer, strong_only=True)
+    if not tokens:
+        return False
+    return any(any(token in chunk.text for token in tokens) for chunk in window)
 
 
 def _group_of(expected: list[tuple[str, str | None]]) -> str:
@@ -201,7 +134,11 @@ CSV_COLUMNS = [
 CAUSE_HIT = "hit"  # 严格口径命中
 CAUSE_DOC_MISS = "doc-miss"  # 期望文档完全没进 top-5：查 filters / 语料是否真有该内容 / 嵌入语义
 CAUSE_SECTION_OTHER = "section-other"  # 文档进了但节不对：题面与目标节措辞不符，或排序问题
-CAUSE_CHUNK_SHAPE = "chunk-shape"  # 只有宽松口径命中：期望的小节按 A 案不独立成块，是**口径与切块不一致**
+CAUSE_CHUNK_SHAPE = "chunk-shape"
+# 第 5 类是 1B 之后补的：期望文档没进 top-5，**但召回上来的文档同样能回答这题**（含答案关键
+# token）。那不是检索失败，而是 `expected_source` 写窄了——1B 的 [5][6][9][16][18] 全是这一类。
+# 与真正的 doc-miss 分开，才能一眼看出"低命中里有多少是评测集自己的问题"。
+CAUSE_JUDGE_NARROW = "judge-narrow"  # 只有宽松口径命中：期望的小节按 A 案不独立成块，是**口径与切块不一致**
 
 
 async def evaluate(
@@ -232,6 +169,8 @@ async def evaluate(
             cause = CAUSE_CHUNK_SHAPE
         elif doc_present:
             cause = CAUSE_SECTION_OTHER
+        elif _recalled_doc_can_answer(pair["expected_answer"], window):
+            cause = CAUSE_JUDGE_NARROW
         else:
             cause = CAUSE_DOC_MISS
         row: dict[str, Any] = {
@@ -314,7 +253,8 @@ def report(rows: list[dict[str, Any]], *, title: str) -> None:
         (CAUSE_HIT, "命中", "无需动作"),
         (CAUSE_CHUNK_SHAPE, "仅宽松口径命中", "口径与切块不一致：期望的三级小节按 A 案不独立成块，改判定或改切块，不是改 embedding"),
         (CAUSE_SECTION_OTHER, "文档在场但节不对", "送到了没用：召回排序或题面与目标节措辞不符；先看 top_section"),
-        (CAUSE_DOC_MISS, "期望文档没进 top-5", "没送到：查 filters 是否过严、语料里是否真有该内容、再才怀疑嵌入语义"),
+        (CAUSE_JUDGE_NARROW, "召回的文档也能答", "评测集问题：expected_source 写窄了，扩成多来源即可，不动检索"),
+        (CAUSE_DOC_MISS, "期望文档没进 top-5", "真·没送到：查 filters 是否过严、语料里是否真有该内容，最后才怀疑嵌入语义"),
     )
     for cause, label, action in causes:
         subset = [row for row in rows if row["cause"] == cause]

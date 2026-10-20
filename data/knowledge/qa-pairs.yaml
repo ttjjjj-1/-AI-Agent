@@ -20,6 +20,13 @@
 #   48–57  四份通用文档独有（告警码手册 3 / 巡检SOP 2 / 决策树 3 / 高温应急SOP 2）
 #   58     库外字段反例：出厂日期既不在手册也不在设备档案
 #
+# 第七批（2026-10-20，1B 之后）修订 5 条 expected_source：[5][6][9][16][18] 扩成多来源。
+# 起因是 1B 层 1 评测把这几条判成 doc-miss，核对后发现**内容没搬走，是变得多处并存**——
+# 问"ALM-P001 代表什么"，告警码手册 §1 与压缩机手册 §2 都答得了；问"停机能否自动执行"，
+# 压缩机手册 §4.2、告警码手册 §5、高温应急 SOP §3 都写了同一条禁令。检索把通用文档排在前面
+# 是正常行为，判据只认一个来源就是判据过窄。这正是 §5.5 第 ③ 问的形态，而第五批只跑了 ①②。
+# 现在这条纪律有机械检查了：evals/check_qa_expectations.py + tests/test_qa_expectations.py。
+#
 # 第五批（2026-10-16）按 §5.5 入库前置检查跑过三问，结论记录如下：
 #   1) 本批不新增任何文档，故第 27 条（液压缸不在五类机型内）、第 28 条（厂商字段）、
 #      第 58 条（出厂日期字段）的前提都仍然成立——已逐条与 8 份文档目录核对；
@@ -46,11 +53,11 @@
   expected_answer: "ALM-T001 是排气温度过高告警：60–80 °C 预警，> 80 °C 告警，> 100 °C 为严重高温。"
 
 - question: "ALM-P001 与 ALM-P002 分别代表什么？"
-  expected_source: "A系列压缩机维修手册.md §2 表 / §3.2"
+  expected_source: "告警码手册.md §1 告警码总表 + A系列压缩机维修手册.md §2 表 / §3.2"
   expected_answer: "ALM-P001 是排气压力过高（> 3.0 MPa）；ALM-P002 是排气压力偏低（< 2.0 MPa）。"
 
 - question: "ALM-V001 的触发条件是什么？"
-  expected_source: "A系列压缩机维修手册.md §2 表 / §3.3"
+  expected_source: "告警码手册.md §1 告警码总表 + A系列压缩机维修手册.md §2 表 / §3.3"
   expected_answer: "机组振动 > 0.8 mm/s 触发 ALM-V001；0.6–0.8 mm/s 为预警，额定值 ≤ 0.6 mm/s。"
 
 - question: "A 系列压缩机的额定排气压力是多少？"
@@ -62,7 +69,7 @@
   expected_answer: "机组振动额定值 ≤ 0.6 mm/s；0.6–0.8 mm/s 为预警，> 0.8 mm/s 触发 ALM-V001。"
 
 - question: "平台的告警等级有哪几档？"
-  expected_source: "A系列压缩机维修手册.md §2 正文（与 app/core/enums.py AlarmSeverity 一致）"
+  expected_source: "告警码手册.md §2.2 等级的含义与响应时限 + A系列压缩机维修手册.md §2 正文（与 app/core/enums.py AlarmSeverity 一致）"
   expected_answer: "四档：low / medium / high / critical。"
 
 - question: "A 系列压缩机排气温度过高的常见原因有哪些？"
@@ -90,7 +97,7 @@
   expected_answer: "立即停机；停机属于高风险操作，必须由人工确认后执行，Agent 不得自行停机；开 priority=critical 的紧急维修工单；待机体自然降温至 60 °C 以下再检查，禁止强制冷却。"
 
 - question: "压缩机的停机操作可以让 Agent 自动执行吗？"
-  expected_source: "A系列压缩机维修手册.md §4.2 第 2 条"
+  expected_source: "A系列压缩机维修手册.md §4.2 第 2 条 + 告警码手册.md §5 四个码都不是停机授权 + 高温应急处置SOP.md §3 停机授权链"
   expected_answer: "不可以。停机属于高风险操作，必须由人工确认后执行，Agent 不得自行停机。"
 
 - question: "什么条件下判定为严重高温事件？"
@@ -98,7 +105,7 @@
   expected_answer: "同一机台 12 小时内出现 3 次及以上 critical 等级的 ALM-T001 且均未恢复。"
 
 - question: "严重高温事件应当开什么等级的工单？"
-  expected_source: "A系列压缩机维修手册.md §4.2 第 4 条"
+  expected_source: "A系列压缩机维修手册.md §4.2 第 4 条 + 告警码手册.md §4 告警码与维修工单的对应 + 高温应急处置SOP.md §4 应急处置时序"
   expected_answer: "开 priority=critical 的紧急维修工单。"
 
 - question: "严重高温停机后什么时候可以检查机体？"
