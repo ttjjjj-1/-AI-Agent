@@ -1,0 +1,83 @@
+"""嵌入层接口 + 离线桩（Day 12 Step 1A，零真机）。
+
+`Embedder` 是 §6.1 那条"可替换"纪律在嵌入侧的落点：`InMemoryRetriever` 与将来的
+`MilvusRetriever` 都只认这个接口，1B 接智谱 `embedding-3` 时换的是装配点，不是调用方。
+
+**`StubEmbedder` 用 `hashlib`，不是内置 `hash()`——这条不要"优化"**：CPython 对 `str` 的
+`hash()` 带每进程随机盐（`PYTHONHASHSEED`），它在单个进程内完全稳定，所以"同实例两次相等"
+"新建实例相等"这类测试全都会绿，只有跨进程才暴露。桩向量一旦不可跨进程复现，基于它的检索
+测试结果就成了每次运行都不同的东西，而全量 pytest 仍然全绿——这与 Day 10 给 T2 定的
+`zero_discrimination` 是同一类问题：判据本身失去区分度。守卫写在
+`tests/test_rag_embedding.py` 的文件头与跨进程那条测试里，比只写在这行注释里更难被绕过。
+
+桩向量**没有语义**：它是内容的伪随机指纹，所以"排气温度"和"泵体温度"不会因为意思相近而靠近。
+1A 因此只测链路（过滤、下推、top_k、确定性、归一化），语义质量留给 1B 用真 embedding 验。
+"""
+
+import hashlib
+import math
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
+
+# 桩向量的默认维度。与真实模型无关，纯粹是"够小、够快、够撞不出巧合"。
+DEFAULT_DIMENSIONS = 64
+
+
+class Embedder(ABC):
+    """文本 → 向量的抽象接口。
+
+    刻意做成 async：1B 要走真 HTTP，而调用方（Tool → Service 之外的检索路径）本来就都在
+    事件循环里。桩实现立刻返回，不因此增加开销；反过来先做成同步再改 async，会连带改所有
+    调用点与测试，那才是真的贵。
+    """
+
+    @property
+    @abstractmethod
+    def dimensions(self) -> int:
+        """向量长度。检索层用它校验索引与查询是否同一模型。"""
+
+    @abstractmethod
+    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        """按输入顺序返回向量。
+
+        顺序契约是硬的：索引侧与查询侧靠位置对应文本，错位一次就会把所有段落配到错误的向量上，
+        而且几乎不会报错。
+        """
+
+
+class StubEmbedder(Embedder):
+    """确定性伪随机向量：同一文本永远得到同一个单位向量。
+
+    构造方式：把 `(计数器, 文本)` 送进 `hashlib.sha256`，反复取摘要填满所需维度，值域
+    映射到 [-1, 1)，最后做 L2 归一化。归一化后余弦与点积等价，但检索层仍然按余弦实现
+    （见 `app/rag/retriever.py`）——真实 embedding 不保证单位模长。
+    """
+
+    def __init__(self, *, dimensions: int = DEFAULT_DIMENSIONS) -> None:
+        if dimensions <= 0:
+            raise ValueError(f"dimensions 必须是正整数，收到 {dimensions}")
+        self._dimensions = dimensions
+
+    @property
+    def dimensions(self) -> int:
+        return self._dimensions
+
+    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        return [self._vector(text) for text in texts]
+
+    def _vector(self, text: str) -> list[float]:
+        encoded = text.encode("utf-8")
+        raw: list[float] = []
+        counter = 0
+        while len(raw) < self._dimensions:
+            # 长度前缀把"计数器 + 文本"的分界固定住，避免不同 (counter, text) 组合
+            # 拼出同一个字节串而撞到相同向量。
+            digest = hashlib.sha256(counter.to_bytes(4, "big") + encoded).digest()
+            raw.extend(byte / 127.5 - 1.0 for byte in digest)
+            counter += 1
+        values = raw[: self._dimensions]
+        # 值为 0 当且仅当摘要字节恰为 127；要整段维度全为 0 需要全部字节全等于 127，
+        # 对 sha256 不可达，所以这里不为 norm==0 设防御分支（设了反而给出未归一化的向量，
+        # 违背本类的归一化契约）。
+        norm = math.sqrt(sum(value * value for value in values))
+        return [value / norm for value in values]
