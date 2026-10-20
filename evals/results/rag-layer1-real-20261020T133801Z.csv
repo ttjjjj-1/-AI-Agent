@@ -1,0 +1,4 @@
+index,question,batch,group,expected_docs,expected_sections,hit_strict_k1,hit_strict_k3,hit_strict_k5,hit_strict_k10,hit_lenient_k1,hit_lenient_k3,hit_lenient_k5,hit_lenient_k10,top_doc,top_section,note
+1,A 系列压缩机的额定排气温度范围是多少？,first29,压缩机手册,A系列压缩机维修手册.md,2,1,1,1,1,1,1,1,1,A系列压缩机维修手册.md,2. 运行参数规格,positive
+2,A 系列压缩机排气温度到多少算高温告警？,first29,压缩机手册,A系列压缩机维修手册.md,2|3.1,1,1,1,1,1,1,1,1,A系列压缩机维修手册.md,2. 运行参数规格,positive
+3,A 系列压缩机的严重高温阈值是多少？,first29,压缩机手册,A系列压缩机维修手册.md,2,1,1,1,1,1,1,1,1,A系列压缩机维修手册.md,2. 运行参数规格,positive

@@ -302,17 +302,8 @@ def test_chunk_是frozen但list字段仍可就地修改_所以不做hashable() -
         hash(chunk)
 
 
-def test_rag_包不得依赖业务层_网络层只允许_embedding_py_agents_md_47() -> None:
-    """RAG 独立于业务 Service（AGENTS.md §4.7），网络依赖按 §12.5 决定四收成白名单。
-
-    白名单只有一项：`embedding.py` 允许 `openai` / `httpx2`（1B 接智谱 embedding-3 用）。
-    其余模块、以及所有业务层依赖，一律禁止。
-
-    **这条守卫不许整条删**。1A 时它是"全禁网络"，1B 变成"只放一个文件"——放宽一处并写清
-    为什么，比拆掉整条更可审计：删掉它等于把分层边界从可执行断言降级成口头约定。
-    新增文件若需要网络依赖，要改的是这张表，不是把表删了。
-    """
-    banned_roots = {
+_BANNED_ROOTS = frozenset(
+    {
         "sqlalchemy",
         "app.services",
         "app.repositories",
@@ -322,11 +313,23 @@ def test_rag_包不得依赖业务层_网络层只允许_embedding_py_agents_md_
         "app.tools",
         "app.core",
     }
-    # 文件名 -> 该文件额外允许的网络依赖根。
-    network_allowlist = {"embedding.py": {"openai", "httpx", "httpx2"}}
+)
+_NETWORK_ROOTS = frozenset({"openai", "httpx", "httpx2"})
+# §12.5 决定四的白名单：只有这一个文件允许碰网络 SDK。
+NETWORK_ALLOWLIST = {"embedding.py": _NETWORK_ROOTS}
+
+
+def _scan_offenders(pkg_dir: Path) -> list[str]:
+    """扫一个目录里的 py 文件，返回"不该出现的导入"清单。
+
+    抽成函数而不是写在断言里，是为了能拿**合成文件**去验它有没有牙：直接改仓库里的源文件
+    做变异会污染工作区（1A 那轮我已经吃过一次"变异脚本被权限拦下"的教训），而用 tmp_path
+    造两个假模块既能证明放行分支生效，也能证明越权分支会红。
+    """
     offenders: list[str] = []
-    for path in sorted(RAG_PKG.glob("*.py")):
-        banned = (banned_roots | {"openai", "httpx", "httpx2"}) - network_allowlist.get(path.name, set())
+    for path in sorted(pkg_dir.glob("*.py")):
+        allowed = NETWORK_ALLOWLIST.get(path.name, frozenset())
+        banned = _BANNED_ROOTS | (_NETWORK_ROOTS - allowed)
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -339,4 +342,35 @@ def test_rag_包不得依赖业务层_网络层只允许_embedding_py_agents_md_
                 roots = {name, ".".join(name.split(".")[:2])}
                 if roots & banned:
                     offenders.append(f"{path.name}:{name}")
-    assert offenders == [], f"app/rag 引入了不该有的依赖：{offenders}"
+    return offenders
+
+
+def test_rag_包不得依赖业务层_网络层只允许_embedding_py_agents_md_47() -> None:
+    """RAG 独立于业务 Service（AGENTS.md §4.7），网络依赖按 §12.5 决定四收成白名单。
+
+    **这条守卫不许整条删**：1A 时它是"全禁网络"，1B 变成"只放 embedding.py 一个文件"。
+    放宽一处并写清为什么，比拆掉整条更可审计——删掉它等于把分层边界从可执行断言降级成
+    口头约定。新增文件若需要网络依赖，要改的是这张表。
+    """
+    assert _scan_offenders(RAG_PKG) == []
+
+
+def test_白名单只放行_embedding_py_别的文件引网络依赖必须被抓(tmp_path: Path) -> None:
+    """证明白名单不是"看着像有保护"：embedding.py 引 openai 通过，retriever.py 引就报错。"""
+    (tmp_path / "embedding.py").write_text("from openai import OpenAI\n", encoding="utf-8")
+    (tmp_path / "chunker.py").write_text("import yaml\n", encoding="utf-8")
+    assert _scan_offenders(tmp_path) == []
+
+    (tmp_path / "retriever.py").write_text("import httpx2\n", encoding="utf-8")
+    assert _scan_offenders(tmp_path) == ["retriever.py:httpx2"]
+
+
+def test_业务层依赖在任何模块都不许出现_含_embedding_py(tmp_path: Path) -> None:
+    """白名单只放宽网络 SDK，**不放宽业务层**：embedding.py 引 app.core 也必须被抓。
+
+    这条是把"配置由调用方注入"变成可执行约束的地方（§12.5 决定四的 app.core 禁令）。
+    """
+    (tmp_path / "embedding.py").write_text(
+        "import openai\nfrom app.core.config import get_settings\n", encoding="utf-8"
+    )
+    assert _scan_offenders(tmp_path) == ["embedding.py:app.core.config"]

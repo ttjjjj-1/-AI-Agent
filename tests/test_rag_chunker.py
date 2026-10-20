@@ -194,6 +194,37 @@ def test_默认阈值是八百_token() -> None:
     assert DEFAULT_TOKEN_LIMIT == 800
 
 
+def test_超限时日志里必须有记录_报警不许静默(caplog: pytest.LogCaptureFixture) -> None:
+    """§12.5 决定三：出口是 log warning 而不是 raise。
+
+    这条测试盯的不是"raise 没被误用"（那由上一条"不丢块"覆盖），而是**报警是否真的发出去**。
+    报警最常见的坏法是"写了返回结构、但没人报"——那时语料悄悄变胖，检索质量慢慢烂掉，
+    而所有测试仍然全绿。把 logger.warning 那一行删掉，这条就必须红。
+    """
+    body = "## 1. 超长节\n\n" + ("这是一段会不断重复的中文正文。" * 60) + "\n"
+    with caplog.at_level("WARNING", logger="app.rag.chunker"):
+        chunk_markdown(
+            _md(
+                "doc_id: T-1\ntitle: 测试手册\ndevice_type: compressor\nversion: \"1.0\"\nupdated: \"2026-10-16\"\nsynthetic: true\n",
+                body,
+            ),
+            source_file="超长手册.md",
+            token_limit=100,
+        )
+    records = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert records, "超限了却没有任何 WARNING 记录：报警被静默吞掉"
+    message = " ".join(r.getMessage() for r in records)
+    assert "1. 超长节" in message and "超长手册.md" in message, f"报警没写清是哪份文件哪一节：{message}"
+
+
+def test_不超限时不许产生警告日志(caplog: pytest.LogCaptureFixture) -> None:
+    """反向也钉住：如果实现改成"每块都报一句"，噪声会让人关掉这条 logger，
+    于是真正的超限也一起被忽略。"""
+    with caplog.at_level("WARNING", logger="app.rag.chunker"):
+        load_corpus()
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
 # ---------------------------------------------------------------- 真实语料回归锁（§13.7）
 
 def test_真实语料切成四十八块_与文档实测一致() -> None:

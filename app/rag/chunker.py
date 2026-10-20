@@ -21,6 +21,7 @@
 推迟到报警第一次真响起时——§13.7 实测 8 份文档 48 块、超限块 0，那套递归逻辑目前一次都不会触发。
 """
 
+import logging
 import math
 import re
 from collections.abc import Sequence
@@ -30,6 +31,8 @@ from pathlib import Path
 import yaml
 
 from app.rag.types import KNOWLEDGE_DIR, Chunk
+
+logger = logging.getLogger("app.rag.chunker")
 
 DEFAULT_TOKEN_LIMIT = 800
 
@@ -142,10 +145,20 @@ def chunk_markdown(
             )
         )
 
-    return ChunkResult(
-        chunks=chunks,
-        over_limit=[chunk for chunk in chunks if estimate_tokens(chunk.text) > token_limit],
-    )
+    over_limit = [chunk for chunk in chunks if estimate_tokens(chunk.text) > token_limit]
+    if over_limit:
+        # 报警走 log，不走 raise（§12.5 决定三）：超限不阻断功能，raise 会把"语料变长"这件
+        # 正常的事直接变成"服务不可用"。但这条必须有记录——报警的失败模式从来不是"报错了"，
+        # 而是"什么都没报"，所以有一条 caplog 测试专门盯着这一行是否真的执行。
+        logger.warning(
+            "%s：%d 块超过 %d token 估算阈值 %s；C 案（按 ### 再切并回填父标题）的实现时机见"
+            " docs/rag-design.md §12.4",
+            source_file,
+            len(over_limit),
+            token_limit,
+            [chunk.section for chunk in over_limit],
+        )
+    return ChunkResult(chunks=chunks, over_limit=over_limit)
 
 
 def load_corpus(

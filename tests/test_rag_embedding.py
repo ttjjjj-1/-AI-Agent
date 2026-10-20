@@ -31,7 +31,7 @@ from pathlib import Path
 
 import pytest
 
-from app.rag.embedding import Embedder, StubEmbedder
+from app.rag.embedding import Embedder, EmbeddingConfigError, StubEmbedder, ZhipuEmbedder
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -145,3 +145,100 @@ def test_embedder_是抽象接口不能被实例化() -> None:
 
     with pytest.raises(TypeError):
         HalfBaked()  # type: ignore[abstract]
+
+
+# ---------------------------------------------------------------- ZhipuEmbedder（离线部分）
+# 真调用的验收不在 pytest 里，在 evals/rag_retrieval.py（Day 8 起就是这条规矩：真机不进
+# pytest，否则"绿"会变成一种消费行为）。这里只测那些**不需要网络也必须对**的东西。
+
+
+class _FakeEmbeddings:
+    def __init__(self, *, dimensions: int, echo_index: bool = True) -> None:
+        self.calls: list[list[str]] = []
+        self._dimensions = dimensions
+        self._echo_index = echo_index
+
+    def create(self, *, model: str, input: list[str], dimensions: int) -> object:
+        self.calls.append(list(input))
+        items = []
+        for index, text in enumerate(input):
+            embedding = [float(len(text) % 7)] * dimensions
+            items.append(type("Item", (), {"index": index, "embedding": embedding})())
+        if not self._echo_index:  # 故意乱序返回，验证实现按 index 复位而不是靠返回顺序
+            items.reverse()
+        return type("Resp", (), {"data": items})()
+
+
+class _FakeClient:
+    def __init__(self, embeddings: _FakeEmbeddings) -> None:
+        self.embeddings = embeddings
+
+
+def _embedder_with_fake(dimensions: int = 8, *, echo_index: bool = True) -> tuple[ZhipuEmbedder, _FakeEmbeddings]:
+    embedder = ZhipuEmbedder(
+        api_key="fake-key",
+        base_url="https://example.invalid/api/v4",
+        model="embedding-3",
+        dimensions=dimensions,
+    )
+    fake = _FakeEmbeddings(dimensions=dimensions, echo_index=echo_index)
+    embedder._client = _FakeClient(fake)  # type: ignore[assigned]
+    return embedder, fake
+
+
+async def test_zhipu_按六十四条分批不一次全塞() -> None:
+    """单次请求数组上限是文档口径的 64。"48 块一次全塞"这种写法在语料过 64 块时当场失败，
+    所以分批必须在实现里，而不是等评测去撞。"""
+    embedder, fake = _embedder_with_fake()
+    vectors = await embedder.embed([f"文本{i}" for i in range(130)])
+    assert [len(batch) for batch in fake.calls] == [64, 64, 2]
+    assert len(vectors) == 130
+
+
+async def test_zhipu_返回乱序时按_index_复位() -> None:
+    embedder, _ = _embedder_with_fake(dimensions=4, echo_index=False)
+    vectors = await embedder.embed(["aaaa", "b"])
+    # 第一条输入长度 4 → 4 % 7 = 4；第二条 1 → 1。复位后必须还是这个顺序。
+    assert vectors[0] == [4.0, 4.0, 4.0, 4.0]
+    assert vectors[1] == [1.0, 1.0, 1.0, 1.0]
+
+
+async def test_zhipu_数量或维度不符必须硬失败() -> None:
+    """混进错误维度时余弦仍然可算、结果仍然可看，只有质量悄悄坏——这类静默错误不许放行。"""
+    embedder, fake = _embedder_with_fake(dimensions=4)
+
+    def wrong_count(*args: object, **kwargs: object) -> object:
+        return type("Resp", (), {"data": []})()
+
+    fake.create = wrong_count  # type: ignore[method-assign]
+    with pytest.raises(EmbeddingConfigError):
+        await embedder.embed(["甲"])
+
+    embedder2, fake2 = _embedder_with_fake(dimensions=4)
+
+    def wrong_dim(*args: object, **kwargs: object) -> object:
+        item = type("Item", (), {"index": 0, "embedding": [0.1, 0.2]})()
+        return type("Resp", (), {"data": [item]})()
+
+    fake2.create = wrong_dim  # type: ignore[method-assign]
+    with pytest.raises(EmbeddingConfigError, match="维度"):
+        await embedder2.embed(["甲"])
+
+
+def test_zhipu_配置缺失当场拒且不回显敏感值() -> None:
+    with pytest.raises(EmbeddingConfigError, match="API Key"):
+        ZhipuEmbedder(api_key="", base_url="https://x/v4", model="m", dimensions=1024)
+    # 空 base_url 必须拒：openai SDK 会回落到 api.openai.com，等于把智谱 key 静默发出去。
+    with pytest.raises(EmbeddingConfigError, match="base_url"):
+        ZhipuEmbedder(api_key="secret-value", base_url="   ", model="m", dimensions=1024)
+    with pytest.raises(EmbeddingConfigError, match="维度"):
+        ZhipuEmbedder(api_key="k", base_url="https://x/v4", model="m", dimensions=0)
+    with pytest.raises(EmbeddingConfigError) as caught:
+        ZhipuEmbedder(api_key="super-secret", base_url="", model="m", dimensions=1024)
+    assert "super-secret" not in str(caught.value), "异常消息不得带出密钥"
+
+
+async def test_zhipu_空输入不发请求() -> None:
+    embedder, fake = _embedder_with_fake()
+    assert await embedder.embed([]) == []
+    assert fake.calls == []

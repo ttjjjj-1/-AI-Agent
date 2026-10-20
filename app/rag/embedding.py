@@ -14,6 +14,7 @@
 1A 因此只测链路（过滤、下推、top_k、确定性、归一化），语义质量留给 1B 用真 embedding 验。
 """
 
+import asyncio
 import hashlib
 import math
 from abc import ABC, abstractmethod
@@ -81,3 +82,110 @@ class StubEmbedder(Embedder):
         # 违背本类的归一化契约）。
         norm = math.sqrt(sum(value * value for value in values))
         return [value / norm for value in values]
+
+
+# 智谱 OpenAI 兼容端点单次请求的数组上限（文档口径，未实测；超限会 400）。
+# 分批不是防御性冗余，而是"48 块一次全塞"这种写法在语料一过 64 块就会当场失败。
+_MAX_BATCH = 64
+
+
+class EmbeddingConfigError(RuntimeError):
+    """嵌入配置不可用。消息只说明缺了哪一项，不含密钥、base_url 或任何连接信息。"""
+
+
+class ZhipuEmbedder(Embedder):
+    """智谱 embedding-3（OpenAI 兼容端点）。1B 的真模型实现。
+
+    两条不是随手写的约束：
+
+    1. **配置全部由调用方注入**，本类不 import `app.core.config`。这是 §12.5 决定四那张
+       白名单表里 `app.core` 禁令的直接后果，也正是"组合根显式装配"那条纪律（
+       docs/http-endpoint-design.md §0/§4）在 RAG 侧的延续——好处是 `app/rag` 整体仍可
+       脱离环境变量与配置层单测，代价是装配代码要显式读一次 settings。
+    2. **fail-closed 与 `get_llm()` 同构**：空 key、空 base_url 一律当场拒。空 base_url
+       尤其危险——openai SDK 会回落到 `https://api.openai.com/v1`，等于把智谱的 key 静默
+       发给另一家厂商（[app/core/llm.py:37-41] 那段注释记过同一个坑）。
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        model: str,
+        dimensions: int,
+        connect_timeout_s: float = 5.0,
+        read_timeout_s: float = 60.0,
+        max_retries: int = 1,
+    ) -> None:
+        if not api_key:
+            raise EmbeddingConfigError("嵌入未配置：缺少 API Key")
+        if not base_url.strip():
+            raise EmbeddingConfigError("嵌入未配置：base_url 为空（否则会静默回落到 api.openai.com）")
+        if dimensions <= 0:
+            raise EmbeddingConfigError(f"嵌入维度必须是正整数，收到 {dimensions}")
+        self._model = model
+        self._dimensions = dimensions
+        # 客户端构造是纯本地动作，这里不联网；SDK 缺失也等到真正 embed 时才报。
+        self._client = _build_client(
+            api_key=api_key,
+            base_url=base_url,
+            connect_timeout_s=connect_timeout_s,
+            read_timeout_s=read_timeout_s,
+            max_retries=max_retries,
+        )
+
+    @property
+    def dimensions(self) -> int:
+        return self._dimensions
+
+    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        out: list[list[float]] = []
+        for start in range(0, len(texts), _MAX_BATCH):
+            batch = list(texts[start : start + _MAX_BATCH])
+            out.extend(await asyncio.to_thread(self._embed_batch, batch))
+        return out
+
+    def _embed_batch(self, batch: list[str]) -> list[list[float]]:
+        response = self._client.embeddings.create(model=self._model, input=batch, dimensions=self._dimensions)
+        items = sorted(response.data, key=lambda item: item.index)
+        # 顺序契约：SDK 的 data 带 index，正常应已按输入排好；显式按 index 复位是因为
+        # 索引侧与查询侧靠位置对应文本，错一位就会把所有段落配到错误的向量上且不报错。
+        if len(items) != len(batch):
+            raise EmbeddingConfigError(f"嵌入返回 {len(items)} 条，请求 {len(batch)} 条，数量不符")
+        vectors = [list(item.embedding) for item in items]
+        wrong = [len(vector) for vector in vectors if len(vector) != self._dimensions]
+        if wrong:
+            # 维度不符必须硬失败：混进不同维度的向量之后，余弦仍然可算、结果仍然可看，
+            # 只有质量悄悄坏掉，是最难归因的一类错误（§11.2 表末行同一条纪律）。
+            raise EmbeddingConfigError(f"嵌入维度不符：期望 {self._dimensions}，收到 {sorted(set(wrong))}")
+        return vectors
+
+
+def _build_client(
+    *,
+    api_key: str,
+    base_url: str,
+    connect_timeout_s: float,
+    read_timeout_s: float,
+    max_retries: int,
+) -> object:
+    """构造 OpenAI 兼容客户端。延迟导入，SDK 不在时本模块仍可被 import。"""
+    try:
+        from httpx2 import Timeout
+        from openai import OpenAI
+    except ImportError as exc:  # pragma: no cover - 取决于环境里装了哪些包
+        raise EmbeddingConfigError("嵌入 SDK 未安装：openai / httpx2") from exc
+    return OpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        timeout=Timeout(
+            connect=connect_timeout_s,
+            read=read_timeout_s,
+            write=read_timeout_s,
+            pool=read_timeout_s,
+        ),
+        max_retries=max_retries,
+    )

@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     zhipuai_api_key: SecretStr | None = None
     zhipuai_api_base: str = "https://open.bigmodel.cn/api/paas/v4"
 
+    # RAG 嵌入配置（§12.5 决定一）。走的是同一个 zhipuai_api_base 与同一把 key：
+    # embeddings 与 chat 是兼容端点下的两个路径，所以这里不新增凭据、不新增 base_url。
+    # dimensions 定 1024 而不是厂商默认 2048，理由是"换维度必须重建全库"，且当前 48 块
+    # 语料买不到高维的可分辨性；触发重估的条件写在 docs/rag-design.md §12.5。
+    # gt=0 与 llm_*_timeout 同理：0 不是"最小维度"而是"无维度"，宁可在启动时就拒。
+    embedding_model: str = "embedding-3"
+    embedding_dimensions: int = Field(default=1024, gt=0)
+
     # LLM 调用的时间上界。openai SDK 的默认值是 read=600s、max_retries=2，
     # 单次调用最坏 3×600s≈30 分钟；executor 最多 4 轮，整轮就没有可用上界了。
     # gt=0 是必要的：read=0 在 httpx 语义里不是"立刻超时"而是"不设超时"，
