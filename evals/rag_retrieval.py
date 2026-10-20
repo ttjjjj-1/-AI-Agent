@@ -459,7 +459,7 @@ async def main(argv: list[str]) -> int:
     report_filters(rows)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    path = Path(args.csv) if args.csv else RESULTS_DIR / f"rag-layer1-{'stub' if args.stub else 'real'}-{stamp}.csv"
+    path = Path(args.csv).resolve() if args.csv else RESULTS_DIR / f"rag-layer1-{'stub' if args.stub else 'real'}-{stamp}.csv"
     write_csv(rows, path)
     print(f"\nCSV: {path.relative_to(REPO_ROOT)}")
     return 0
