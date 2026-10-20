@@ -129,16 +129,40 @@ class InMemoryRetriever(Retriever):
     ) -> list[Chunk]:
         if top_k < 0:
             raise ValueError(f"top_k 不能为负，收到 {top_k}")
-        unknown = sorted(set(filters or {}) - FILTER_KEYS)
-        if unknown:
-            raise ValueError(
-                f"filters 含未知键 {unknown}；可用键是 {sorted(FILTER_KEYS)}。"
-                "静默忽略未知键会把拼错的过滤条件当成'没有过滤'，属于不可接受的假绿"
-            )
+        self._check_filters(filters)
         if top_k == 0 or not self._chunks:
             return []
-
         (query_vector,) = await self._embedder.embed([query])
+        return self.rank(query_vector, top_k=top_k, filters=filters)
+
+    async def embed_queries(self, queries: Sequence[str]) -> list[list[float]]:
+        """批量拿查询向量，供 `rank()` 复用。
+
+        存在的理由是**成本与可比性**：评测要跑"过滤前 / 过滤后"两个 arm，若每个 arm 都调
+        `search()`，同一个问题会被编码两次——API 请求翻倍，且两次编码若有任何抖动，对比
+        就不是"只有 filters 不同"的单变量实验。批量编码一次、两个 arm 共用同一组向量，
+        差值才只可能来自过滤本身。
+        """
+        return await self._embedder.embed(list(queries))
+
+    def rank(
+        self,
+        query_vector: Sequence[float],
+        *,
+        top_k: int = 5,
+        filters: Mapping[str, Any] | None = None,
+    ) -> list[Chunk]:
+        """向量版的排序；过滤与打分逻辑与 `search()` 完全共用，不另写一套。
+
+        **刻意不放进 `Retriever` 抽象接口**：它暴露向量，属于实现细节，只给需要精确控制
+        编码次数的评测器用。业务侧（Tool / Agent）一律走 `search()`——否则 §6.1 第 2 条
+        "类型不外泄"就从向量这里漏走了。
+        """
+        if top_k < 0:
+            raise ValueError(f"top_k 不能为负，收到 {top_k}")
+        self._check_filters(filters)
+        if top_k == 0 or not self._chunks:
+            return []
         query_norm = math.sqrt(sum(value * value for value in query_vector))
         ranked: list[tuple[float, int, Chunk]] = []
         for index, chunk in enumerate(self._chunks):
@@ -150,6 +174,15 @@ class InMemoryRetriever(Retriever):
         # 必须得到同样的召回顺序，否则两层判定的结果不可比。
         ranked.sort(key=lambda item: (-item[0], item[2].source_file, item[2].section, item[1]))
         return [chunk for _, _, chunk in ranked[:top_k]]
+
+    @staticmethod
+    def _check_filters(filters: Mapping[str, Any] | None) -> None:
+        unknown = sorted(set(filters or {}) - FILTER_KEYS)
+        if unknown:
+            raise ValueError(
+                f"filters 含未知键 {unknown}；可用键是 {sorted(FILTER_KEYS)}。"
+                "静默忽略未知键会把拼错的过滤条件当成'没有过滤'，属于不可接受的假绿"
+            )
 
     def _similarity(self, query_vector: Sequence[float], query_norm: float, index: int) -> float:
         """余弦相似度；任一侧模长为 0 时按"最不相干"记 0.0，不抛异常。

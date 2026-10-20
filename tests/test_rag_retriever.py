@@ -290,6 +290,39 @@ async def test_接口不能被直接实例化且必须实现search() -> None:
         NoSearch()  # type: ignore[abstract]
 
 
+# ---------------------------------------------------------------- rank / embed_queries
+# 这两个入口只为评测的"单变量对比"而存在（见方法文档字符串），所以必须钉住：
+# 它们与 search() 走的是同一套过滤与打分，不是第二套实现。
+
+async def test_rank_与_search_结果必须逐条相同(corpus_retriever: Retriever) -> None:
+    assert isinstance(corpus_retriever, InMemoryRetriever)
+    for filters in (None, {"device_type": "compressor"}, {"alarm_code": "ALM-V001"}):
+        vector = (await corpus_retriever.embed_queries(["排气温度告警怎么处置"]))[0]
+        by_rank = corpus_retriever.rank(vector, top_k=8, filters=filters)
+        by_search = await corpus_retriever.search("排气温度告警怎么处置", top_k=8, filters=filters)
+        assert [(c.source_file, c.section) for c in by_rank] == [
+            (c.source_file, c.section) for c in by_search
+        ], f"rank 与 search 分叉了（filters={filters}）——两处各写一套排序就是下一次 bug 的来源"
+
+
+async def test_rank_同样拒绝未知过滤键(corpus_retriever: Retriever) -> None:
+    vector = (await corpus_retriever.embed_queries(["任意"]))[0]
+    with pytest.raises(ValueError, match="未知键"):
+        corpus_retriever.rank(vector, top_k=3, filters={"devicetype": "compressor"})
+
+
+async def test_批量编码与逐条编码必须一致(corpus_retriever: Retriever) -> None:
+    """两个 arm 共用一批向量这件事的前提，就是批量与逐条给出同一组数。"""
+    assert isinstance(corpus_retriever, InMemoryRetriever)
+    batch = await corpus_retriever.embed_queries(["高温", "振动"])
+    one_by_one = [
+        await corpus_retriever.embed_queries(["高温"]),
+        await corpus_retriever.embed_queries(["振动"]),
+    ]
+    assert batch[0] == one_by_one[0][0]
+    assert batch[1] == one_by_one[1][0]
+
+
 # ---------------------------------------------------------------- Chunk 与分层守卫
 
 def test_chunk_是frozen但list字段仍可就地修改_所以不做hashable() -> None:
