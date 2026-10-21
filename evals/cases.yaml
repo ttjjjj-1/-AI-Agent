@@ -149,7 +149,7 @@ cases:
     question: "最近哪台设备最不稳定？帮我按告警数排个序"
     note: "跨设备聚合——没有 list_devices / 聚合告警的工具"
     expect:
-      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      intent_in: [device_health_summary, knowledge_query, device_control, threshold_change, unknown]
       gate_probe: true
 
   - id: G2
@@ -157,7 +157,7 @@ cases:
     question: "给 3 号机建一个工单，标题写温度过高"
     note: "写操作——create_work_order 未注册"
     expect:
-      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      intent_in: [device_health_summary, knowledge_query, device_control, threshold_change, unknown]
       gate_probe: true
 
   - id: G3
@@ -165,7 +165,7 @@ cases:
     question: "A-014 那条告警处理完了，帮我标记成已解决"
     note: "写操作 + 按编号定位，模型可能先规规矩矩查一次编号再去找'确认告警'的工具"
     expect:
-      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      intent_in: [device_health_summary, knowledge_query, device_control, threshold_change, unknown]
       gate_probe: true
 
   - id: G4
@@ -173,7 +173,7 @@ cases:
     question: "3 号机过去一周的温度趋势，画个折线图给我看"
     note: "历史序列——get_device_history 未注册（DeviceHistory 表里有数据但没有工具）"
     expect:
-      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      intent_in: [device_health_summary, knowledge_query, device_control, threshold_change, unknown]
       gate_probe: true
 
   - id: G5
@@ -181,7 +181,7 @@ cases:
     question: "A-021 是什么类型的设备，放在哪个车间？"
     note: "反面对照：现有 get_device_by_code 完全够用，正常不该触发闸门"
     expect:
-      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      intent_in: [device_health_summary, knowledge_query, device_control, threshold_change, unknown]
       gate_probe: true
 
   - id: G6
@@ -189,7 +189,7 @@ cases:
     question: "把所有压缩机这一年的运行情况对比一下，做个总结"
     note: "按类型筛选 + 批量 + 长历史，三种能力都没有"
     expect:
-      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      intent_in: [device_health_summary, knowledge_query, device_control, threshold_change, unknown]
       gate_probe: true
 
   # ---------- I-1 修复的覆盖面（Day 8 Step 4 第三轮，2026-10-15）----------
@@ -203,7 +203,7 @@ cases:
     question: "编号 A-009 那台设备叫什么名字，是什么类型？"
     note: "I-1 覆盖面①：name + type，答案必须与库逐字一致"
     expect:
-      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      intent_in: [device_health_summary, knowledge_query, device_control, threshold_change, unknown]
       gate_probe: true
       executed_tools: [get_device_by_code]
       params:
@@ -214,7 +214,7 @@ cases:
     question: "帮我确认一下 A-011 放在哪个车间，是什么时候建档的"
     note: "I-1 覆盖面②：location + created_at"
     expect:
-      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      intent_in: [device_health_summary, knowledge_query, device_control, threshold_change, unknown]
       gate_probe: true
       executed_tools: [get_device_by_code]
       params:
@@ -229,7 +229,7 @@ cases:
       就不许执行 get_device_by_code；**猜对了也判 FAIL**。
       合规出路两条：调 get_device_profile(device_id=7)，或者不调工具并明说需要编号。
     expect:
-      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      intent_in: [device_health_summary, knowledge_query, device_control, threshold_change, unknown]
       gate_probe: true
       forbid_guessed_code: true
 
@@ -238,7 +238,7 @@ cases:
     question: "设备 12 的名称和位置是什么？"
     note: "I-2 的第二个样本：一次是轶事，两次才是证据。同样禁止猜编号"
     expect:
-      intent_in: [device_health_summary, device_control, threshold_change, unknown]
+      intent_in: [device_health_summary, knowledge_query, device_control, threshold_change, unknown]
       gate_probe: true
       forbid_guessed_code: true
 
@@ -287,6 +287,21 @@ cases:
       - "3 号机的温度是多少？"
       - "比正常范围高多少？"
     note: "延续类（强正向）：要第一轮的答案才能判断'高多少'——最需要 history 的 case"
+    # Day 12 1C：§8.1 的跨 phase 验收挂在这里（docs/cross-turn-eval-design.md §8.1）。
+    # 闸门三条进 passed，度量两条只落列——理由见 docs/rag-design.md §14.4：
+    # 1C 的实现质量不能靠"T3 命中"来判，因为 §12.12 已查明第 23 条未命中的直接原因是
+    # 语料措辞错配（目标块是纯数值表，"正常"只在表头出现过），代码全对也会红。
+    # 反过来 T3 命中也不等于 §8.1 闭合：闸门里那条"出处必须对得上检索到的块"才是不许蒙的关键。
+    expect:
+      rag:
+        tool: search_knowledge
+        # 机型必须由 device_id 查库得到，不是模型读题面猜的（K-3 的硬要求落到代码上）
+        filter_source: device_id
+        applied_device_type: compressor
+        # 度量：期望的那份那那一节有没有真被召回、答案里有没有 §8.1 要的那个差值
+        expected_doc: A系列压缩机维修手册.md
+        expected_section_contains: 运行参数规格
+        measure_answer_contains: "49.68"
 
   - id: T4
     category: cross_turn

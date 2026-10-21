@@ -355,6 +355,10 @@ def test_high_risk_intents_have_no_registered_tool():
     工具名**故意逐个列举**而不是写成"数量==3"：加一个工具就该逼人回来看一眼这条用例，
     尤其要看下一行——`risk` 全是 low 意味着 executor 里"已注册但高风险→拦"那条分支
     今天没有任何条目能触发。哪天加了写操作工具，这一行必须跟着改，闸门才算真的有活干。
+
+    Day 12 1C 按上面那句话的要求回来看过并改了这一处：新增的 `search_knowledge` 是**只读**
+    工具（不是写操作），所以列举加一项，而下一行仍然全 low——高风险分支到今天还是没有
+    任何注册条目能触发，这一点没有因为 1C 而改变。
     """
     assert route_after_risk_check({"risk_level": "high"}) == "confirm_gate"
     assert "device_control" in nodes_module.HIGH_RISK_INTENTS
@@ -363,6 +367,7 @@ def test_high_risk_intents_have_no_registered_tool():
         "get_device_health_summary",
         "get_device_by_code",
         "get_device_profile",
+        "search_knowledge",
     }
     assert all(spec.risk == "low" for spec in TOOL_SPECS)
 

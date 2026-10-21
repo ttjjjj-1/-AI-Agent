@@ -17,6 +17,7 @@ Risk Check 刻意放在 executor **之前**。AGENTS.md §5 的示意图把它�
 本模块不 import `app.core.database`：会话工厂由调用方注入，图自己绑不上任何具体库。
 """
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
@@ -53,6 +54,7 @@ def build_agent_graph(
     session_factory: async_sessionmaker[AsyncSession],
     model: str | None = None,
     checkpointer: Any | None = None,
+    retriever_provider: Callable[[], Awaitable[Any]] | None = None,
 ) -> CompiledStateGraph:
     """装配并编译 Agent 图。
 
@@ -64,6 +66,11 @@ def build_agent_graph(
     直接报错，给默认值等于静默改变既有调用点的语义。脚本级多轮由调用方显式传入
     MemorySaver 并自持 thread_id（docs/memory-design.md §5）。
 
+    `retriever_provider` 与上面两个相反，**有默认值 `None`**，理由不是省事而是数量级：
+    `build_agent_graph` 的 48 个调用点里 46 个在 tests/，必填要把它们全改一遍。漏传的
+    风险没有消失，它换了个地方——由一条 AST 守卫（扫 `app/` 下所有调用点）与一条
+    FAILED 测试兜住，见 docs/rag-design.md §14.8 R3。
+
     `model` 不传时取 `settings.llm_model`，这是 `LLM_MODEL` 配置项的第一个消费方。
     """
     resolved_model = model or get_settings().llm_model
@@ -74,7 +81,9 @@ def build_agent_graph(
     graph.add_node("planner", make_planner_node())
     graph.add_node("risk_check", make_risk_check_node())
     graph.add_node("confirm_gate", make_confirm_gate_node())
-    graph.add_node("executor", make_executor_node(llm, resolved_model, session_factory))
+    graph.add_node("executor", make_executor_node(
+        llm, resolved_model, session_factory, retriever_provider
+    ))
     graph.add_node("analysis", make_analysis_node(llm, resolved_model))
     graph.add_node("turn_end", make_turn_end_node())
 

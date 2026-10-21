@@ -86,7 +86,10 @@ class StubEmbedder(Embedder):
 
 # 智谱 OpenAI 兼容端点单次请求的数组上限（文档口径，未实测；超限会 400）。
 # 分批不是防御性冗余，而是"48 块一次全塞"这种写法在语料一过 64 块就会当场失败。
-_MAX_BATCH = 64
+# 一次请求能带多少条文本。Day 12 1C 起做成公开常量：调用方要算"这次评测真打了多少个
+# API 请求"就必须知道分批大小（docs/rag-design.md §14.6 F-3），留着下划线等于让调用方猜，
+# 而猜错的口径会一路报到结果里去。
+MAX_BATCH = 64
 
 
 class EmbeddingConfigError(RuntimeError):
@@ -143,8 +146,8 @@ class ZhipuEmbedder(Embedder):
         if not texts:
             return []
         out: list[list[float]] = []
-        for start in range(0, len(texts), _MAX_BATCH):
-            batch = list(texts[start : start + _MAX_BATCH])
+        for start in range(0, len(texts), MAX_BATCH):
+            batch = list(texts[start : start + MAX_BATCH])
             out.extend(await asyncio.to_thread(self._embed_batch, batch))
         return out
 

@@ -1405,3 +1405,39 @@ payload = await spec.fn(**params.model_dump(), session_factory=session_factory)
 
 **仍被挡住的**：1C 的真机端到端跑（`--filter T3`）不在本轮授权内——本轮**零真机**，所有测试用桩 embedder 与桩 retriever。真机冒烟待实现完成后单独授权。
 
+### 14.9 1C 实现落地记录（2026-10-21，零真机）
+
+按 §14.5 的清单实现完毕。**基线：改前 366 passed → 改后 392 passed**，逐文件用例数只增不减（用 `git show HEAD:<file>` 对过）：`test_knowledge_tools.py` 新增 19 条、`test_api_agent.py` +4、`test_agent_foundation.py` +1、`test_rag_chunker.py` +2（后者属 §14.8 附项那个单独 commit）。无新增 skip/xfail。
+
+**四处与批准文本不一致或值得记下的地方，逐条列在这里**（不藏在 diff 里）：
+
+1. **§14.8 那句设计文本写错了，实现按正确的做**（裁定语："不是'偏离设计'，是'设计写错了'——抛异常比返回结构化失败正确，因为'装配漏了'伪装成'知识库没有'是静默错误"）。原文写的是 provider 缺失时"工具返回结构化失败（`note` 写'检索未装配'）"；那个形态的实际后果是 executor 记 `EXECUTED` + 空 results，于是分析节点能理直气壮说出"知识库中未找到"——一句听起来合理的假话，真实原因却是装配漏了一行。**§14.8 那句话待下批修正**，本轮先在实现与 §14.9 里记下正确形态：抛 `RetrieverNotConfigured`，走 executor 的 `FAILED` 分支（status + result + errors 三处同时留痕，`answer_status` 转 failed）。
+2. **改了一条既有测试的断言**——这与 §14.5 里"不改任何既有测试用例的断言"的承诺不符，所以单列。改的是 [tests/test_agent_graph.py](../tests/test_agent_graph.py) 的 `test_high_risk_intents_have_no_registered_tool`：它把注册表名单**逐个列举**，并写明"加一个工具就该逼人回来看一眼这条用例"。我回来看了，并确认它关心的那件事没有变化——新增的 `search_knowledge` 是只读工具，`all(spec.risk == "low")` 仍然成立，所以"executor 里'已注册但高风险→拦'那条分支今天没有任何条目能触发"这句话到今天仍然为真。改的是名单，不是判据。
+3. **"守卫有牙"测试当场抓出守卫自己的一处旧洞**：`_code_facts` 只收集属性调用，所以 `db.select(...)` 看得见、**`from sqlalchemy import select` 看不见**（导入名是 `ast.alias` 不是 `ast.Attribute`）。原守卫从 Day 4 起就带着这个洞，只是一直没有文件去踩它。已补 `_imported_names()`，并把两种形态各写成一条反例。
+4. **AST 装配守卫的第一版路径写错**（`parents[1] / "app"` 实为 `app/app`），扫到零个调用点。它没变成假绿，是因为按"断言要能失败"的纪律先加了一条"扫描器必须真的匹配到 `deps.py`"——**这条断言在第一次运行就红了**。
+
+   **裁定：这是本项目记下的"空集合假绿"第三个实例**，前两个是 `latency_ms`（列产出了却零消费者，见 [evals/runner.py](../evals/runner.py) 的列审计注释）与 T2 的 `zero_discrimination`（verdict 无论取何值都无法区分"用了/没用"记忆，见 docs/cross-turn-eval-design.md §8.2）。三次的共同形状是同一个：**一个恒真或恒空的东西看起来在保护什么，其实什么都没保护。** 所以结构守卫必须自带一条"我确实匹配到了非零个对象"的断言——这条要求不是修辞，它有一次实名救场记录（就是这一条）。
+
+**一处 app/rag 的小变更（为记账服务）**：`_MAX_BATCH` → 公开的 `MAX_BATCH`（[app/rag/embedding.py:89](../app/rag/embedding.py)）。`EmbeddingBudget` 要把"提交了 N 段文本"折算成"打了几个 API 请求"，就必须知道分批大小；留着下划线等于让调用方猜，而猜错的口径会一路报到结果里（§14.6 F-3 的正是这件事）。
+
+**评测侧新增**：6 列（`rag_tool_ran` / `rag_filter_source` / `rag_applied_device_type` / `rag_cited` 进闸门；`rag_expected_recalled` / `rag_measure_hit` 只作归因），CSV 从 26 列到 **32 列**，`--audit-columns` 与 `--self-check` 均通过。`--self-check` 里给 T3 加了 **6 条假轨迹**（含 R4 要求的正向对照那条）加 1 条 embedding 折算口径，共 7 项。
+
+一条实现期才看清的判定：**"引用"必须能在真检索回来的块里对上**，只查答案里有没有出现《某手册》§N 是不够的——提示词禁止编节号，但那只是劝。落成真条件后，凭空写出的节号过不了（`--self-check` 第 5 条反例钉住它），这与 Day 6"边界在注册表与参数校验、不在文案"是同一条纪律。
+
+**未做的**：真机端到端跑（等单独授权）、`app/rag` 仍无任何生产侧缓存、README 的 RAG 章节仍是蓝图口径。
+
+### 14.10 真机冒烟的验收标准（2026-10-21 裁定，跑之前先钉死）
+
+四条，逐条都是可判定的，不许事后改判据：
+
+| # | 标准 | 判据形态 | 已就绪于 |
+|---|---|---|---|
+| 一 | **反蒙对闸门两侧都实测** | 「没检索就答对 = FAIL」+「检索了且答案含 49.68 = PASS」 | `--self-check` 里 6 条假轨迹（含正向对照那条）；真机跑时两列直接从 CSV 读 |
+| 二 | **三处留痕** | `applied_filters.device_type == "compressor"` **且** `device_type_source == "device_id"` **且** 答案含引用 | `rag_applied_device_type` / `rag_filter_source` / `rag_cited` 三列 |
+| 三 | **T3 不命中时必须写清归因** | 报告里要能指出是"**检索没给对**"还是"**模型算错了**"，不许只报"未命中" | `rag_expected_recalled`（期望文档有没有真被召回）与 `rag_measure_hit`（答案里有没有那个差值）两列的组合——见 §14.8 R4 那张三行表 |
+| 四 | **预算先报后跑，chat 与 embedding 分开算** | `--max-calls 20` 只管 chat；embedding 单独报"几次调用 / 几段文本 / 约几个 API 请求" | `EmbeddingBudget.summary()`，末尾单独一行（§14.6 F-3） |
+
+标准三为什么必须写成两列而不是一个"命中/未命中"：T3 未命中这一个事实在**只有失败侧闸门**的时候同时支持两种相反的修法（改语料 vs 改组装），等于没有证据。两列的组合才分得开——召回里没 §2 而答案对 = 数字来自 history 或模型常识（检索侧）；召回里有 §2 而答案没算出 49.68 = 拿到判据却算错（组装侧，该看 `ANALYSIS_SYSTEM_PROMPT`）。**这两种失败的修法完全不同，混淆它们的代价是下一次改错地方。**
+
+
+

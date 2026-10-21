@@ -32,9 +32,17 @@ from tests.conftest import _truncate
 FAKE_KEY = "fake-zhipuai-key-for-tests-only"
 FAKE_BASE = "https://fake.example.invalid/v4"
 
-TOOL_SOURCE = Path(device_tools.__file__).read_text(encoding="utf-8")
 LLM_SOURCE = Path(llm_module.__file__).read_text(encoding="utf-8")
 STATE_SOURCE = Path(state_module.__file__).read_text(encoding="utf-8")
+
+# 守卫的扫描范围 = app/tools/ 下的全部模块，而不是某一个文件（1C 起）。
+TOOLS_DIR = Path(device_tools.__file__).resolve().parent
+_FORBIDDEN_PREFIXES = ("app.repositories", "app.models", "app.core.database")
+_SQL_KEYWORDS = ("INSERT ", "SELECT ", "UPDATE ", "DELETE FROM ")
+
+
+def _tool_sources() -> dict[str, str]:
+    return {path.name: path.read_text(encoding="utf-8") for path in sorted(TOOLS_DIR.glob("*.py"))}
 
 
 def _config_source() -> str:
@@ -130,16 +138,65 @@ def _code_facts(source: str) -> tuple[set[str], set[str]]:
     return modules, attributes
 
 
-def test_tool_source_does_not_reach_past_the_service_layer():
-    """结构守卫：Tool 只能经 Service 取数据，不许自己碰 Repository/ORM/SQL。"""
-    modules, attributes = _code_facts(TOOL_SOURCE)
-    forbidden_prefixes = ("app.repositories", "app.models", "app.core.database")
-    assert not [m for m in modules if m.startswith(forbidden_prefixes)]
-    assert "execute" not in attributes
-    assert "select" not in attributes
+def test_tool_source_does_not_reach_past_the_service_layer() -> None:
+    """结构守卫：Tool 只能经 Service 取数据，不许自己碰 Repository/ORM/SQL。
+
+    **扫 `app/tools/` 下全部模块**，不是只扫 device_tools.py。1C 加了 knowledge_tools.py，
+    只扫单文件的守卫对新文件天然失效——而"新文件不在守卫范围内"这件事本身不会有任何提示。
+    """
+    sources = _tool_sources()
+    # 先证明扫描范围不是空的、且确实覆盖了新增的文件，再证明范围内的都合规。
+    assert {"device_tools.py", "knowledge_tools.py", "registry.py"} <= set(sources), (
+        f"守卫扫到的工具文件与目录实际内容不符：{sorted(sources)}"
+    )
+    for name, source in sources.items():
+        assert _layer_violations(name, source) == []
+
+
+def test_层守卫认得出越界的工具文件() -> None:
+    """上一条的牙：把三类越界各喂一份源码进去，必须各报一条。
+
+    没有这条，上一条绿可能是因为检查函数本身写错了（比如前缀拼错、关键词漏了空格），
+    而那正是它最需要起作用的时候。
+    """
+    cases = {
+        "直接 import Repository": "from app.repositories import device_repo\n",
+        "自己开数据库会话": "from app.core.database import engine\n",
+        "调 execute": "async def t(db):\n    return await db.execute(stmt)\n",
+        "调 db.select(...)": "async def t(db):\n    return await db.select(stmt)\n",
+        "import select 本身": "from sqlalchemy import select\n",
+        "文本里写 SQL": 'await db.execute("SELECT * FROM devices")\n',
+    }
+    for label, source in cases.items():
+        violations = _layer_violations("bad_tools.py", source)
+        assert violations, f"{label} 应当被守卫抓出来，实际报了空"
+
+
+def _layer_violations(name: str, source: str) -> list[str]:
+    """返回这个工具模块的越界清单；空列表 = 合规。"""
+    modules, attributes = _code_facts(source)
+    problems = [f"{name}: 导入越界 {m}" for m in sorted(modules) if m.startswith(_FORBIDDEN_PREFIXES)]
+    # `select` / `execute` 有两种出现形态，原守卫只认前一种：
+    #   db.select(...)        → ast.Attribute，看得到
+    #   from sqlalchemy import select → ast.alias，**看不到**
+    # 1C 的"守卫有牙"测试正是因此抓出了这个洞（把 `from sqlalchemy import select` 喂进去
+    # 时报空）。自己 import 查询构造函数，正是"绕过 Service 自己拼查询"的第一步。
+    reached = attributes | _imported_names(source)
+    problems += [f"{name}: 用到了 {a}" for a in sorted(reached & {"execute", "select"})]
     # SQL 关键词只能出现在字符串里，所以这一条必须扫原始文本。
-    for keyword in ("INSERT ", "SELECT ", "UPDATE ", "DELETE FROM "):
-        assert keyword not in TOOL_SOURCE
+    problems += [f"{name}: 文本里出现 {keyword.strip()!r}" for keyword in _SQL_KEYWORDS if keyword in source]
+    return problems
+
+
+def _imported_names(source: str) -> set[str]:
+    """取 `from X import a, b` 里那些**具体名字**。与 `_code_facts` 分开写是因为后者只把
+    模块名和属性名两件事返回给多个用例共用，这里要的第三件事不该改动它们的契约。
+    """
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            names.update(alias.name for alias in node.names)
+    return names
 
 
 async def test_tool_requires_an_explicit_session_factory():

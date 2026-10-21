@@ -4,6 +4,7 @@ HTTP 侧用 page/page_size，在此转换为 Service/Repository 的 skip/limit�
 使 Service 保持可被 Agent Tool 直接复用的底层查询语义。
 """
 
+import asyncio
 from functools import lru_cache
 from typing import Annotated
 
@@ -14,8 +15,12 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.graph import build_agent_graph
+from app.core.config import get_settings
 from app.core.database import async_session, get_db
 from app.core.llm import get_llm
+from app.rag.chunker import load_corpus
+from app.rag.embedding import Embedder, ZhipuEmbedder
+from app.rag.retriever import InMemoryRetriever, Retriever
 
 DEFAULT_PAGE_SIZE = 20
 MAX_PAGE_SIZE = 100
@@ -59,12 +64,56 @@ HistoryLimit = Annotated[int, Query(ge=1, le=MAX_HISTORY_LIMIT)]
 _agent_saver = MemorySaver()
 
 
+# --- RAG 检索装配（Day 12 Step 1C；design §14.3） ----------------------------
+#
+# 建索引要 await（编码整份语料），所以不能像 get_agent_graph 那样做成 @lru_cache 的
+# 同步工厂。用 asyncio.Lock 而不是 lru_cache 的理由很具体：**同步 lru_cache 不阻止
+# 并发的首次调用**，两个请求同时进来会各建一次索引，等于把 48 块编码两遍、多花一次
+# API 请求——docs/http-endpoint-design.md §Q7 记的是同一个坑。
+#
+# 双重检查（拿锁后再看一遍）不是优化，是必要的：第一个请求建完释放锁之后，排队到
+# 的第二个请求必须直接用现成的索引，而不是再编码一次。
+#
+# 缺 API Key 时 ZhipuEmbedder 当场 raise（fail-closed，与 get_llm 同构），而这里刻意
+# 不缓存失败：配置补上之后下一次调用自愈，不需要重启进程。
+_retriever_lock = asyncio.Lock()
+_retriever: Retriever | None = None
+
+
+async def get_retriever() -> Retriever:
+    """进程级检索单例：首次调用时读语料、编码、建索引。"""
+    global _retriever
+    if _retriever is not None:
+        return _retriever
+    async with _retriever_lock:
+        if _retriever is not None:
+            return _retriever
+        settings = get_settings()
+        # 配置从这里注入：app/rag 不得 import app.core（§12.5 决定四），
+        # 所以组合根必须显式读一次 settings——这是那条纪律的代价，写在装配点上。
+        embedder: Embedder = ZhipuEmbedder(
+            api_key=(
+                settings.zhipuai_api_key.get_secret_value() if settings.zhipuai_api_key else ""
+            ),
+            base_url=settings.zhipuai_api_base,
+            model=settings.embedding_model,
+            dimensions=settings.embedding_dimensions,
+            connect_timeout_s=settings.llm_connect_timeout_s,
+            read_timeout_s=settings.llm_read_timeout_s,
+            max_retries=settings.llm_max_retries,
+        )
+        _retriever = await InMemoryRetriever.create(load_corpus().chunks, embedder)
+        return _retriever
+
+
 @lru_cache
 def get_agent_graph() -> CompiledStateGraph:
     return build_agent_graph(
         llm=get_llm(),
         session_factory=async_session,
         checkpointer=_agent_saver,
+        # 传的是**工厂函数本身**而不是索引实例：构图期不编码，第一轮真的用到检索才付钱。
+        retriever_provider=get_retriever,
     )
 
 

@@ -26,9 +26,13 @@ from app.agent.state import (
     turn_start_index,
 )
 from app.core.llm import ToolTurn, chat, chat_with_tools
-from app.tools.registry import TOOL_SCHEMAS, resolve
+from app.tools.registry import TOOL_SCHEMAS, ToolSpec, resolve
 
-READ_ONLY_INTENTS = frozenset({"device_health_summary"})
+# `knowledge_query` 必须进只读集合，只加进 KNOWN_INTENTS 没有用：planner 对不在
+# READ_ONLY_INTENTS / HIGH_RISK_INTENTS 里的意图一律走 `{"plan": []}` 那条出口
+# （"没有可执行的意图"），executor 根本不会被调用——那等于加了一个"能被识别、但识别完
+# 就死"的枚举值（docs/rag-design.md §14.2）。
+READ_ONLY_INTENTS = frozenset({"device_health_summary", "knowledge_query"})
 HIGH_RISK_INTENTS = frozenset({"device_control", "threshold_change"})
 KNOWN_INTENTS = READ_ONLY_INTENTS | HIGH_RISK_INTENTS | {"unknown"}
 
@@ -43,6 +47,19 @@ EXECUTED = "executed"
 REJECTED = "rejected_args"
 FAILED = "failed"
 BLOCKED = "blocked"
+
+
+class RetrieverNotConfigured(RuntimeError):
+    """组合根忘传 `retriever_provider` 时的专用异常。
+
+    类名就是给人看的原因：executor 的失败留痕只记异常类型名（脱敏规则见
+    `_failure_detail`），所以这个名字必须自己把话说完。
+
+    刻意**不返回** `{"results": [], "note": "检索未装配"}`：那会让分析节点拿着一个空
+    召回理直气壮地说出"知识库中未找到"——一句听起来合理的假话，而真实原因是装配漏了。
+    状态记 FAILED 才是可归因的形态（docs/rag-design.md §14.8 R3）。
+    """
+
 
 # history 条目的 history_status。"failed" = 本轮出现过失败记录（含恢复过的失败轮），
 # 判定只读本轮 errors 切片——见 docs/memory-design.md §2.1 的单列纪律。
@@ -298,12 +315,43 @@ def _stalled_at(entries: list[dict], round_no: int) -> bool:
     )
 
 
-def make_executor_node(llm: Any, model: str, session_factory: Callable[[], Any]) -> NodeFn:
+def make_executor_node(
+    llm: Any,
+    model: str,
+    session_factory: Callable[[], Any],
+    retriever_provider: Callable[[], Awaitable[Any]] | None = None,
+) -> NodeFn:
     """执行器：模型决定调哪个工具，这里负责授权判定、参数校验、执行与留痕。
 
     顺序不能换：先 resolve（注册表=唯一授权来源）→ 再 risk → 再解析参数 → 再
-    model_validate → 最后才真调用。任何一步不过就记 error 并跳过，绝不"顺手执行"。
+    model_validate → 最后才按 `spec.deps` 注入依赖并真调用。任何一步不过就记 error 并
+    跳过，绝不"顺手执行"。
+
+    `retriever_provider` 是**惰性**的检索装配入口：只有当某个工具的 `deps` 声明了
+    `retriever` 时才 await 它。建一次索引要编码整份语料，为一轮用不到检索的普通问答
+    预付这笔成本既慢又花钱。给默认值 `None` 而不必填：`build_agent_graph` 有 46 个测试
+    调用点，必填等于全改一遍；代价由一条 AST 守卫 + 一条 FAILED 测试兜住（§14.8 R3）。
     """
+
+    async def _injected_for(spec: ToolSpec) -> dict[str, Any]:
+        """按注册表的声明注入执行期依赖；没声明的不注，未知名字当场报错。
+
+        未知依赖名 raise 而不是忽略，和 `app/rag/retriever.py` 拒绝未知过滤键是同一条
+        理由：忽略的失败形状是"结果看起来正常"，属于最难归因的那一类。
+        """
+        out: dict[str, Any] = {}
+        for name in spec.deps:
+            if name == "session_factory":
+                out["session_factory"] = session_factory
+            elif name == "retriever":
+                if retriever_provider is None:
+                    raise RetrieverNotConfigured(
+                        "组合根未装配 retriever_provider"
+                    )
+                out["retriever"] = await retriever_provider()
+            else:
+                raise RuntimeError(f"工具 {spec.name} 声明了未知依赖 {name!r}")
+        return out
 
     async def executor_node(state: AgentState) -> dict[str, Any]:
         round_no = state.get("tool_round", 0) + 1
@@ -360,7 +408,8 @@ def make_executor_node(llm: Any, model: str, session_factory: Callable[[], Any])
                 continue
 
             try:
-                payload = await spec.fn(**params.model_dump(), session_factory=session_factory)
+                injected = await _injected_for(spec)
+                payload = await spec.fn(**params.model_dump(), **injected)
             except Exception as exc:
                 entry.update(status=FAILED, result=f"执行失败：{_failure_detail(exc)}")
                 tool_inputs = tool_inputs + [entry]

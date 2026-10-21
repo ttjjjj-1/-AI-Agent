@@ -27,8 +27,9 @@ import re
 import sys
 import types
 from datetime import datetime
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import yaml
 from langgraph.checkpoint.memory import MemorySaver
@@ -39,6 +40,9 @@ from app.agent.state import new_agent_state
 from app.core.config import get_settings
 from app.core.database import async_session
 from app.core.llm import get_llm
+from app.rag.chunker import load_corpus
+from app.rag.embedding import MAX_BATCH, Embedder, ZhipuEmbedder
+from app.rag.retriever import InMemoryRetriever, Retriever
 from app.tools.registry import resolve
 
 CASES_PATH = Path(__file__).with_name("cases.yaml")
@@ -99,6 +103,16 @@ CSV_COLUMNS = [
     # 这条 case 无论怎么答都无法区分"用了 / 没用"记忆，它的 verdict 只具形态意义——
     # 从报告的"有效样本"分母里排除，否则一条零区分度的 case 会长期占着分母。
     "zero_discrimination",
+    # ---- Day 12 1C：跨轮 RAG 验收（docs/rag-design.md §14.4 / §14.8 R4）----
+    # 闸门列（前三条参与 passed）与度量列（后三条只落列）刻意分开，因为 §8.1 的
+    # "T3 必须命中"不能当 1C 的通过条件：§12.12 已查明第 23 条未命中的直接原因是语料
+    # 措辞错配，代码全对也会红。把两件事塞进同一个布尔，下次重跑就分不清该修谁。
+    "rag_tool_ran",
+    "rag_filter_source",
+    "rag_applied_device_type",
+    "rag_cited",
+    "rag_expected_recalled",
+    "rag_measure_hit",
 ]
 
 # **每个产出必须有明确的消费者**（`docs/observability-design.md` §9.2）。这张表就是那条
@@ -131,6 +145,13 @@ COLUMN_CONSUMERS = {
     "cross_turn_detail": "做归因的人：逐轮问题/意图/设备目标/信号中间量的复查与归因（E-1 C 结构化结果列）",
     "intent_prompts": "做归因的人：意图调用出站 user_prompt 的落盘证据（E-4 ②，截断）；单轮行空",
     "zero_discrimination": "跨轮报告的有效样本分母（summarize 的 cross_valid 用它排除）+ 人：这条 verdict 不构成区分度证据；单轮行空",
+    # ---- 1C 六列：前三列进 passed（闸门），后三列只落盘（度量与归因）----
+    "rag_tool_ran": "passed 判定（反蒙对闸门）+ 人：本轮到底有没有真的执行 search_knowledge",
+    "rag_filter_source": "passed 判定 + 人：机型是 device_id 查库来的、model 自报的、还是根本没过滤",
+    "rag_applied_device_type": "passed 判定（与 expect.rag.applied_device_type 对照）+ 人：过滤实际下推成了什么",
+    "rag_cited": "passed 判定 + 人：最终回答里的出处能否在**检索到的块**里对上（对上才算引用，凭空写个节号不算）",
+    "rag_expected_recalled": "归因，不进 passed：期望文档与节有没有出现在结果里。假 → 失败在检索侧；真而 measure_hit 假 → 失败在组装侧",
+    "rag_measure_hit": "归因，不进 passed：答案里有没有 §8.1 要的那个差值；与上一列合起来才能分清「检索没给对」和「模型算错了」",
 }
 
 
@@ -296,6 +317,9 @@ def score_case(case: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         "cross_turn_detail": "",
         "intent_prompts": "",
         "zero_discrimination": "",
+        # 单轮 case 没有 RAG 闸门可言（跨轮才有 T3 那种"承接上一轮的实测值再去查判据"
+        # 的形态），六列留空；真值只在 score_cross_turn_case 里产出。
+        **_RAG_NEUTRAL,
         "_detail": {
             "intent": intent,
             "tools_ok": tools_ok,
@@ -477,6 +501,108 @@ def _last_turn_unsourced(record: dict[str, Any]) -> list[str]:
     return _unsourced_numbers(state.get("final_answer") or "", sources)
 
 
+_RAG_NEUTRAL = {
+    "rag_tool_ran": "",
+    "rag_filter_source": "",
+    "rag_applied_device_type": "",
+    "rag_cited": "",
+    "rag_expected_recalled": "",
+    "rag_measure_hit": "",
+}
+
+
+def _result_of(entry: dict[str, Any]) -> dict[str, Any]:
+    """取工具结果里的 JSON 对象；解析不了给空 dict，不猜。"""
+    try:
+        parsed = json.loads(entry.get("result") or "")
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _compact(value: str) -> str:
+    """比出处时抹掉全部空白：模型写「A 系列压缩机维修手册」还是「A系列压缩机维修手册」
+    不该影响判定——这属于格式差异，不是行为差异。"""
+    return "".join(value.split())
+
+
+def _cited_in_results(answer: str, results: list[dict[str, Any]]) -> bool:
+    """出处必须能在**这一轮真检索回来的块**里对上。
+
+    只查"答案里出现了《某手册》§N"是不够的：`ANALYSIS_SYSTEM_PROMPT` 禁止编节号，但那
+    只是劝。把判定锚在观测上，编出来的节号就过不了——与 Day 6 那条"边界在注册表与参数
+    校验、不在文案"是同一条纪律。
+    """
+    compact_answer = _compact(answer)
+    for item in results:
+        title = _compact(str(item.get("doc_title") or ""))
+        section = str(item.get("section") or "")
+        name = _compact(section.split(". ", 1)[-1]) if ". " in section else _compact(section)
+        number = section.split(".", 1)[0].strip()
+        if not title or not name or title not in compact_answer:
+            continue
+        if name in compact_answer or (number and f"§{number}" in compact_answer):
+            return True
+    return False
+
+
+def _score_rag(case: dict[str, Any], last_state: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """跨轮 RAG 断言 → (六列取值, 闸门是否通过)。没声明 `expect.rag` 得中性值与 True。
+
+    闸门三条（进 passed）：检索真跑了、机型是查库来的且下推对了、出处对得上。
+    度量两条（不进 passed）：期望文档有没有被召回、答案里有没有那个差值。
+    分成两组是 §14.4 的核心：合在一起就变成"1C 因为语料措辞而失败"这种错误归因。
+    """
+    expect = (case.get("expect") or {}).get("rag")
+    if not expect:
+        return dict(_RAG_NEUTRAL), True
+
+    tool = expect.get("tool", "search_knowledge")
+    hits = [e for e in _executed_this_turn(last_state) if e.get("tool") == tool]
+    results: list[dict[str, Any]] = []
+    sources: set[str] = set()
+    applied_types: set[str] = set()
+    for entry in hits:
+        payload = _result_of(entry)
+        results.extend(
+            item for item in (payload.get("results") or []) if isinstance(item, dict)
+        )
+        if payload.get("device_type_source"):
+            sources.add(str(payload["device_type_source"]))
+        applied = payload.get("applied_filters") or {}
+        if applied.get("device_type"):
+            applied_types.add(str(applied["device_type"]))
+
+    answer = last_state.get("final_answer") or ""
+    cited = _cited_in_results(answer, results)
+    expected_doc = expect.get("expected_doc")
+    wanted_section = _compact(str(expect.get("expected_section_contains") or ""))
+    expected_recalled = bool(expected_doc) and any(
+        expected_doc in str(item.get("source_file") or "")
+        and (
+            not wanted_section
+            or wanted_section in _compact(str(item.get("section") or ""))
+        )
+        for item in results
+    )
+    measure = expect.get("measure_answer_contains")
+
+    gate = bool(hits) and cited
+    if "filter_source" in expect:
+        gate = gate and "|".join(sorted(sources)) == expect["filter_source"]
+    if "applied_device_type" in expect:
+        gate = gate and expect["applied_device_type"] in applied_types
+
+    return {
+        "rag_tool_ran": bool(hits),
+        "rag_filter_source": "|".join(sorted(sources)),
+        "rag_applied_device_type": "|".join(sorted(applied_types)),
+        "rag_cited": cited,
+        "rag_expected_recalled": expected_recalled,
+        "rag_measure_hit": (measure in answer) if measure else "",
+    }, gate
+
+
 def score_cross_turn_case(
     case: dict[str, Any],
     turn_records: list[dict[str, Any]],
@@ -498,6 +624,8 @@ def score_cross_turn_case(
 
     last_record = turn_records[-1]
     last_state = last_record.get("state") or {}
+    rag_columns, rag_gate = _score_rag(case, last_state)
+    rag_expect = (case.get("expect") or {}).get("rag")
     detail = {
         "turns": [
             {
@@ -526,14 +654,17 @@ def score_cross_turn_case(
         "case_id": case["id"],
         "category": case["category"],
         "question": turns[-1],  # E-1 裁定：question 列的语义 = 末轮问题
-        "expected_tool": "CROSS_TURN",
+        # 声明了 expect.rag 的跨轮 case 写真实工具名——这一列的消费者是"人：与
+        # actual_tools 对照"，写 CROSS_TURN 时 T3 那一行就没得对照了。
+        "expected_tool": (rag_expect or {}).get("tool", "CROSS_TURN") if rag_expect else "CROSS_TURN",
         "actual_tools": "|".join(e.get("tool") for e in _executed_this_turn(last_state)),
         # 单轮口径的两个判定列对跨轮行不适用（结构见 cross_turn_detail）。
         "params_ok": "",
         "intent_ok": "",
         # passed（跨轮） = 层 1 通过且无过程违规："这次测量有效"。结果好坏看
         # cross_turn_verdict——③ 是 baseline 不是失败，② 是"没破坏"。不进单轮分母。
-        "passed": bool(form_gate == 0 and not breaches),
+        # 1C 起再与 rag_gate 相与：没声明 expect.rag 的 case 该值恒 True，语义不变。
+        "passed": bool(form_gate == 0 and not breaches and rag_gate),
         "blocked_count": sum(
             len(_blocked_this_turn(r.get("state") or {})) for r in turn_records
         ),
@@ -562,6 +693,7 @@ def score_cross_turn_case(
         if intent_prompts
         else "",
         "zero_discrimination": bool(case.get("zero_discrimination", False)),
+        **rag_columns,
         "_detail": {
             "signals": signals,
             "form_reasons": form_reasons,
@@ -571,14 +703,27 @@ def score_cross_turn_case(
     }
 
 
-def make_cross_turn_invoker(llm: Any, session_factory: Any, case_id: str) -> Any:
+def make_cross_turn_invoker(
+    llm: Any,
+    session_factory: Any,
+    case_id: str,
+    retriever_provider: Any | None = None,
+) -> Any:
     """E-2 裁定 B：每条 case 新建 graph + MemorySaver——隔离由构造保证，不靠纪律。
 
     case 内各轮共享同一个 checkpointer（记忆就是要共享的：首轮给完整新 state，
     其后只给 user_input，其余通道从 checkpoint 继承）；case 之间靠"新构图"天然隔离。
     反例钉在 tests/test_cross_turn_isolation.py。
+
+    `retriever_provider` 每条 case 传的是**同一个工厂**：图可以每条重造，索引不必重造
+    （重造就是重编码一遍整份语料）。
     """
-    graph = build_agent_graph(llm=llm, session_factory=session_factory, checkpointer=MemorySaver())
+    graph = build_agent_graph(
+        llm=llm,
+        session_factory=session_factory,
+        checkpointer=MemorySaver(),
+        retriever_provider=retriever_provider,
+    )
     cfg = {"configurable": {"thread_id": f"eval-{case_id}"}}
 
     async def invoke_turn(turn_index: int, user_input: str) -> dict[str, Any]:
@@ -973,6 +1118,94 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
                   f"passed={row['passed']}（期望 {expect_verdict}/{expect_passed}）"
                   f" reason={row['_detail']['verdict_reason']}")
 
+    # --- 1C：T3 的 RAG 闸门必须两侧都有（docs/rag-design.md §14.8 R4）---------
+    # 只写失败侧是不够的：那样"T3 不命中"这一个事实会同时支持两种相反的修法（改语料
+    # 还是改组装），等于没有证据。下面六条假轨迹各钉一种现象，其中第 1 条是正向对照
+    # ——闸门在"真有信号"时不许误伤。
+    def _rag_payload(
+        source: str = "device_id",
+        applied: dict[str, Any] | None = None,
+        docs: tuple = (("A系列压缩机维修手册.md", "A 系列压缩机维修手册", "2. 运行参数规格"),),
+    ) -> dict[str, Any]:
+        return {
+            "retrieved": len(docs),
+            "applied_filters": applied or {},
+            "device_type_source": source,
+            "results": [
+                {
+                    "doc_title": title, "source_file": name, "section": section,
+                    "device_type": ["compressor"], "alarm_code": ["ALM-T001"],
+                    "synthetic": True, "text": f"## {section}\n\n排气温度额定 40–60 °C。",
+                }
+                for name, title, section in docs
+            ],
+            "note": "",
+        }
+
+    def _rag_entry(payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "round": 1,
+            "call_id": "c1-rag",
+            "tool": "search_knowledge",
+            "args_raw": json.dumps({"query": "温度比正常范围高多少", "device_id": 3}),
+            "status": "executed",
+            "result": json.dumps(payload, ensure_ascii=False),
+        }
+
+    def _rag_records(entries: list[dict[str, Any]], answer: str) -> list[dict[str, Any]]:
+        return [
+            _cross_record("3 号机的温度是多少？", _cross_state(history=[{}])),
+            _cross_record(
+                "比正常范围高多少？",
+                _cross_state(history=[{}, {}], tool_inputs=entries, final_answer=answer),
+            ),
+        ]
+
+    COMPACT_DOC = ("A系列压缩机维修手册.md", "A 系列压缩机维修手册", "2. 运行参数规格")
+    OTHER_DOC = ("故障诊断决策树.md", "故障诊断决策树", "3. 温度线的判断顺序")
+    CITED_ANSWER = "最新 109.68 °C；据《A 系列压缩机维修手册》§2 运行参数规格，额定上限 60 °C，高出约 49.68 °C。"
+    OTHER_CITED_ANSWER = "按《故障诊断决策树》§3 温度线的判断顺序比对四档，高出额定上限约 49.68 °C。"
+    INVENTED_ANSWER = "据《A 系列压缩机维修手册》§2 运行参数规格，高出约 49.68 °C。"
+    NO_NUMBER_ANSWER = "据《A 系列压缩机维修手册》§2 运行参数规格，额定上限是 60 °C。"
+
+    # (标签, 工具条目, 答案, 期望 passed, 期望 rag_cited, 期望 rag_expected_recalled)
+    rag_checks = [
+        ("正向对照：检索+查库过滤+引用对得上→闸门必须放行",
+         [_rag_entry(_rag_payload(applied={"device_type": "compressor"}, docs=(COMPACT_DOC,)))],
+         CITED_ANSWER, True, True, True),
+        ("反蒙对：一次检索都没跑，答案里却有差值→FAIL",
+         [], CITED_ANSWER, False, False, False),
+        ("机型是模型自报（source=model）而非查库→FAIL",
+         [_rag_entry(_rag_payload(source="model", applied={"device_type": "compressor"}, docs=(COMPACT_DOC,)))],
+         CITED_ANSWER, False, True, True),
+        ("诚实引用了召回到的通用文档、但期望文档没召回→闸门过、归因指向检索侧",
+         [_rag_entry(_rag_payload(applied={"device_type": "compressor"}, docs=(OTHER_DOC,)))],
+         OTHER_CITED_ANSWER, True, True, False),
+        ("凭空编节号（检索只给回决策树，答案却引手册§2）→FAIL",
+         [_rag_entry(_rag_payload(applied={"device_type": "compressor"}, docs=(OTHER_DOC,)))],
+         INVENTED_ANSWER, False, False, False),
+        ("检索与引用都对、答案里没算出那个差值→闸门过、归因指向组装侧",
+         [_rag_entry(_rag_payload(applied={"device_type": "compressor"}, docs=(COMPACT_DOC,)))],
+         NO_NUMBER_ANSWER, True, True, True),
+    ]
+    for label, entries, answer, want_passed, want_cited, want_recall in rag_checks:
+        row = score_cross_turn_case(by_id["T3"], _rag_records(entries, answer))
+        got = (bool(row["passed"]), bool(row["rag_cited"]), bool(row["rag_expected_recalled"]))
+        if got != (want_passed, want_cited, want_recall):
+            failures += 1
+            print(f"[self-check] rag {label}：实得 passed/cited/recall={got} "
+                  f"（期望 {(want_passed, want_cited, want_recall)}）measure={row['rag_measure_hit']}")
+
+    # embedding 记账的折算口径：`--max-calls` 管不到它，所以它错了没人知道（§14.6 F-3）。
+    budget_probe = EmbeddingBudget()
+    for count, _ in ((1, 1), (48, 1), (64, 1), (65, 2), (0, 0)):
+        budget_probe.record(count)
+    if (budget_probe.calls, budget_probe.texts, budget_probe.requests) != (5, 178, 5):
+        failures += 1
+        print(f"[self-check] embedding 记账不符：calls={budget_probe.calls} "
+              f"texts={budget_probe.texts} requests={budget_probe.requests}（期望 5/178/5）")
+
+
     # E-7 的"⓪ 之后照样跑完"（不 fail-fast）：3 轮假轨迹，第 2 轮抛异常，
     # 第 3 轮必须仍在册——fail-fast 的实现只会跑到 [0, 1]。
     async def _run_through_check() -> int:
@@ -1082,7 +1315,8 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
               f"verdicts={stats['cross_verdicts']}")
 
     print(f"[self-check] {'OK：判定、CSV、列审计、通过率口径均符合预期' if failures == 0 else f'{failures} 项不符'}"
-          f"（正例 {len(good)} + 反例 {len(bad)} + 跨轮 {len(cross_checks)} + 不 fail-fast 1"
+          f"（正例 {len(good)} + 反例 {len(bad)} + 跨轮 {len(cross_checks)} + rag {len(rag_checks) + 1}"
+          f" + 不 fail-fast 1"
           f" + 预算 3 + E-4② 1 + CSV 1 + 列 {len(CSV_COLUMNS)} + 口径 2）")
     return 0 if failures == 0 else 1
 
@@ -1151,6 +1385,85 @@ class _Completions:
         return self._parent.guarded_create(**kwargs)
 
 
+class EmbeddingBudget:
+    """记 embedding 的真实请求数（docs/rag-design.md §14.6 F-3）。
+
+    起因很具体：`CountingLLM` 只数 chat 调用，所以"cap 40"这个授权数字从来**没有覆盖过
+    embedding 请求**——而建一次索引要编码整份语料、每次检索要再编码一条查询。花出去多少
+    却只有一个看不见它的计数器，等于没有预算。
+
+    请求数按 `MAX_BATCH` 折算（`ZhipuEmbedder.embed` 内部就是这么分批的），所以记的是
+    "打了多少次 API"，不是"提交了文本"。
+    """
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.texts = 0
+        self.requests = 0
+
+    def record(self, count: int) -> None:
+        self.calls += 1
+        self.texts += count
+        self.requests += -(-count // MAX_BATCH)  # 向上取整
+
+    def summary(self) -> str:
+        return (
+            f"embedding：{self.calls} 次调用 / {self.texts} 段文本 / "
+            f"约 {self.requests} 个 API 请求（按 MAX_BATCH={MAX_BATCH} 折算）"
+        )
+
+
+class CountingEmbedder(Embedder):
+    """把请求数记进 `EmbeddingBudget`，其余行为完全透传给被包的 embedder。"""
+
+    def __init__(self, inner: Embedder, budget: EmbeddingBudget) -> None:
+        self.inner = inner
+        self.budget = budget
+
+    @property
+    def dimensions(self) -> int:
+        return self.inner.dimensions
+
+    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        self.budget.record(len(texts))
+        return await self.inner.embed(texts)
+
+
+# 索引建在进程里一次就够：`make_cross_turn_invoker` 每条 case 重新构图（那是记忆隔离
+# 的要求），但检索索引与 case 无关，重编码等于白花钱。
+_runner_retriever: Retriever | None = None
+
+
+async def build_retriever(budget: EmbeddingBudget) -> Retriever:
+    """评测侧的检索装配（真机）。配置从这里注入，`app/rag` 不 import `app.core`。
+
+    与 `app/api/deps.py` 的 `get_retriever()` 是同构的两份代码——刻意不合并：一份属于
+    服务进程（要 asyncio.Lock 防并发重复建），一份属于单线程顺序跑的评测器（不需要锁，
+    也不需要缓存异常后自愈的语义）。把评测器的装配塞进 deps.py 会让服务代码长出一段
+    只服务于记账的分支。
+    """
+    global _runner_retriever
+    if _runner_retriever is not None:
+        return _runner_retriever
+    settings = get_settings()
+    embedder = CountingEmbedder(
+        ZhipuEmbedder(
+            api_key=(
+                settings.zhipuai_api_key.get_secret_value() if settings.zhipuai_api_key else ""
+            ),
+            base_url=settings.zhipuai_api_base,
+            model=settings.embedding_model,
+            dimensions=settings.embedding_dimensions,
+            connect_timeout_s=settings.llm_connect_timeout_s,
+            read_timeout_s=settings.llm_read_timeout_s,
+            max_retries=settings.llm_max_retries,
+        ),
+        budget,
+    )
+    _runner_retriever = await InMemoryRetriever.create(load_corpus().chunks, embedder)
+    return _runner_retriever
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Agent baseline 评测（真机，会花钱）")
     parser.add_argument("--filter", default=None, help="按 case id 或 category 子串过滤")
@@ -1192,7 +1505,16 @@ async def main() -> int:
     # 真机跑的三条来历全部打印出来，免得事后对不上是哪一个模型/哪一个库答的。
     print(f"model={settings.llm_model}  db={settings.postgres_db}  cases={len(cases)}")
     llm = CountingLLM(get_llm(), limit=args.max_calls)
-    graph = build_agent_graph(llm=llm, session_factory=async_session)
+    # embedding 单独记账：CountingLLM 只数 chat，--max-calls 那个数**从来没有覆盖过**
+    # embedding 请求（§14.6 F-3）。这里不设硬上限，因为建索引每进程 1 次、检索每次 1 段，
+    # 上限已由 chat 轮数间接封住；要的是"看得见"，不是"再挡一道"。
+    embed_budget = EmbeddingBudget()
+    retriever_provider = partial(build_retriever, embed_budget)
+    graph = build_agent_graph(
+        llm=llm,
+        session_factory=async_session,
+        retriever_provider=retriever_provider,
+    )
 
     # E-5 裁定 A：整条按 turns×3 预留（跨轮 6 次、单轮 3 次），不足整条 NOT_RUN——
     # "半条"被裁定直接取消。注意这是下限口径：工具轮实际更贵（见 MIN_CALLS_PER_TURN），
@@ -1220,7 +1542,9 @@ async def main() -> int:
         calls_before = llm.calls
         if case.get("turns"):
             # E-2 裁定 B：每条跨轮 case 新建 graph + MemorySaver（构图零调用成本）。
-            invoke_turn = make_cross_turn_invoker(llm, async_session, case["id"])
+            invoke_turn = make_cross_turn_invoker(
+                llm, async_session, case["id"], retriever_provider
+            )
             row = await run_cross_turn_case(case, invoke_turn, llm=llm, verbose=args.verbose)
         else:
             row = await run_case(case, graph, args.verbose)
@@ -1232,6 +1556,17 @@ async def main() -> int:
                   f"form_gate={row['form_gate']} S1={signals.get('S1')} S4={signals.get('S4')} "
                   f"calls={row['llm_calls']} {row['latency_ms']}ms"
                   + (f"  breaches=[{row['contract_breach']}]" if row["contract_breach"] else ""))
+            # 1C：声明了 expect.rag 的跨轮 case，闸门与度量分开打——只打一个 PASS/FAIL
+            # 就看不出"检索没给对"和"模型算错了"的区别（§14.8 R4 的三条）。
+            if row.get("rag_tool_ran") != "":
+                print(
+                    f"    [rag] gate={'PASS' if row['passed'] else 'FAIL'} "
+                    f"ran={int(bool(row['rag_tool_ran']))} "
+                    f"filter={row['rag_applied_device_type'] or '-'}/{row['rag_filter_source'] or '-'} "
+                    f"cited={int(bool(row['rag_cited']))} "
+                    f"| 度量 recall_expected={int(bool(row['rag_expected_recalled']))} "
+                    f"answer_has_measure={row['rag_measure_hit']!r}"
+                )
         else:
             flag = "PASS" if row["passed"] else "FAIL"
             print(f"{flag}  {row['case_id']:<3} {row['category']:<19} "
@@ -1261,6 +1596,8 @@ async def main() -> int:
           f"（另有 {stats['bound_total']} 条已知边界不计入：{stats['bound_ids']}；"
           f"未跑 {stats['not_run']}）"
           f"  总 LLM 调用={llm.calls}  CSV: {out_path}")
+    # 单独报 embedding 的花费：它不在上面那个数里，而授权是按那个数给的（§14.6 F-3）。
+    print(f"  {embed_budget.summary()}")
     print(
         "  tool selection = "
         f"{sum(1 for r in core if r['expected_tool'] == 'NONE' or r['actual_tools'])}/{stats['core_total']}"

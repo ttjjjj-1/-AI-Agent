@@ -16,6 +16,7 @@ from app.tools.device_tools import (
     get_device_health_summary_tool,
     get_device_profile_tool,
 )
+from app.tools.knowledge_tools import KnowledgeSearchParams, search_knowledge_tool
 
 Risk = Literal["low", "high"]
 
@@ -28,6 +29,11 @@ class ToolSpec(BaseModel):
     params_model: type[BaseModel]
     fn: Callable[..., Awaitable[dict[str, Any]]]
     risk: Risk = "low"
+    # 执行期由 executor 注入的依赖名清单（不是模型可见的参数）。
+    # 做成声明而不是让 executor 写死 `session_factory=`：检索工具还需要 retriever，而
+    # retriever 必须**惰性**拿——建一次索引要编码整份语料，为一轮用不到检索的普通问答
+    # 预付这笔成本既慢又花钱（docs/rag-design.md §14.3）。
+    deps: tuple[str, ...] = ("session_factory",)
 
     def as_openai_tool(self) -> dict[str, Any]:
         """生成 OpenAI-compatible 的 tools 元素。
@@ -81,6 +87,22 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         ),
         params_model=DeviceIdParams,
         fn=get_device_profile_tool,
+    ),
+    ToolSpec(
+        name="search_knowledge",
+        description=(
+            "检索企业设备知识库（机型维修手册 / 告警码手册 / 故障诊断决策树 / 巡检与应急 SOP），"
+            "返回按相关度排序的段落原文，每段自带来源文档、节号与合成标记。只读操作。"
+            "问「手册怎么规定」「这个告警码是什么意思」「按流程该怎么处理」这类问题时调用它。"
+            "问的是某台设备的实时情况时先调 get_device_health_summary；"
+            "既要实时值又要判据（如「比正常范围高多少」）时，本工具也要调一次。"
+            "问到具体设备而需要手册判据时，把该设备的数字 device_id 传进来，"
+            "机型由系统查库确定——**不要自己猜 device_type**；"
+            "只有问题里直接写了机型（如「电机的额定温度」）才传 device_type。"
+        ),
+        params_model=KnowledgeSearchParams,
+        fn=search_knowledge_tool,
+        deps=("session_factory", "retriever"),
     ),
 )
 
