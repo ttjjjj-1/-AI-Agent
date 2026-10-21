@@ -1260,7 +1260,7 @@ payload = await spec.fn(**params.model_dump(), session_factory=session_factory)
 
 | 对策 | 形态 |
 |---|---|
-| **结构守卫** | 用 AST 断言 [deps.py](../app/api/deps.py) 的 `get_agent_graph` 里存在 `retriever_provider=` 关键字参数（沿用"守卫解析代码结构而不是扫文本"的既有做法）。provider 缺失时工具返回结构化失败（`note` 写"检索未装配"），**不抛裸异常、不返回空结果冒充"没查到"** |
+| **结构守卫** | 用 AST 断言 [deps.py](../app/api/deps.py) 的 `get_agent_graph` 里存在 `retriever_provider=` 关键字参数（沿用"守卫解析代码结构而不是扫文本"的既有做法）。**provider 缺失时必须抛 `RetrieverNotConfigured` 走 executor 的 `FAILED` 分支——不能返回 `{"results": []}` 冒充"没查到"**（本节初稿写的是"返回结构化失败 + note 写检索未装配"，那句是**错的**，错在哪与裁定记录见 §14.9 第 1 条） |
 | **冒烟** | HTTP 冒烟里加一条知识类问题，眼睛看过它真的引用了手册 |
 
 **装配与并发**：`app/api/deps.py` 里放 `async def get_retriever()`，内部 `asyncio.Lock` + 模块级单例。**不能只靠 `lru_cache`**：它不缓存异常（[deps.py](../app/api/deps.py) 的注释已写明），而且**同步的 `lru_cache` 拦不住并发的首次调用**——两个请求同时进来会各建一次索引，也就是**把 48 块编码两遍、多花一次 API 请求**（§Q7 记的是同一个坑）。Embedder 的构造照抄 [evals/rag_retrieval.py:443-455](../evals/rag_retrieval.py)：配置由装配点从 `get_settings()` 读出后注入（`app/rag` 不 import `app.core`，§12.5 决定四），`zhipuai_api_key / zhipuai_api_base / embedding_model / embedding_dimensions / llm_*_timeout / llm_max_retries`。
@@ -1349,7 +1349,10 @@ payload = await spec.fn(**params.model_dump(), session_factory=session_factory)
 | **`parse_front_matter` 的"六字段必带"其实没落实** | ~~任何人改语料 front matter 时~~ **已升级为 1C 内的授权修正**（见 §14.8 附项） | [chunker.py:68-81](../app/rag/chunker.py) 的 docstring 写"宁可对不合规的文件硬失败"，但代码只校验"有 front matter 且是映射"：`synthetic` 缺失会静默变成 `False`（**把合成数据标成真实来源**），`title` 缺失静默回落文件名。§13.7 那次核对是**用一次性脚本**验的 8/8 齐全，不是这条代码路径验的。裁定：这是 fail-open 缺陷、与 K-1 / K-3 同类，**1C 里顺手修**，配一条能失败的测试，**单独 commit 且 message 单列**（范围外修正） |
 | **Query Rewrite / Reranker** | §12.12 的三条路都不够时 | AGENTS.md §8 列了 Query Rewrite，当前一行未实现 |
 | **Milvus** | §11.7.5 那张表的触发条件 | `Retriever` 抽象就是为它留的；1C 只改组合根装配点 |
-| **README 的 RAG 章节** | Day 12 闭合时 | 现在 README 里 RAG 仍是蓝图口径（既有陈旧债，§12 之外的三处之一） |
+| **README 的 RAG 章节** | ~~Day 12 闭合时~~ **本批已做**（Day 12 闭合 commit） | 蓝图/实现分界已更新为"截至 Day 12"，工具数 3→4，CSV 列数 26→32，测试数 292→392（含此前从未入库的 Day 12 那 95 条），目录树补 `app/rag/`、`knowledge_tools.py`、`data/knowledge/`、`rag-design.md`、`rag_retrieval.py` |
+| **`rag_expected_recalled` 的口径只在 `###` 期望上才有区分度** | 有人拿它去判"非 ## 级期望"的条目时 | 判据是「`source_file` 命中 **且** 该块 `section` 含期望节名」，匹配单位是 A 案切块下的一整个 `##` 块，**不是节级精确相等**。对 T3 对应的第 23 条来说两者等价（期望节 `2` 本身就是 `##` 级），所以它不会因口径翻转；会分化的是期望 `###` 的条目（如第 25 条期望 `4.2`，父块是 `## 4. 处置步骤`）——那一类才是"块级真、节级假"的地盘。**别把这条指标当成节级命中率来读**，节级已按 §12.11 降为参考指标 |
+| **跨轮 CSV 的两处落盘缺口（已知缺口，本轮不补）** | **当需要证明"`device_type` 过滤对端到端有效"时** | 跨轮行的 `cross_turn_detail.turns[].executed` 只投影 `{工具名, device 目标}`，于是 ① 模型自己写的 `query` 文本没落盘、② `search_knowledge` 返回的 result JSON 没落盘。后果很具体：2026-10-21 那次端到端里 `## 2` 进了结果，但它与层 1 用的**不是同一个查询串**，所以"是过滤抬进来的"与"是模型换了问法才抬进来的"分不开——**不许记成过滤有效的证据**（§14.10 末段）。跑完再补列等于改判据口径，所以本轮只登记不补 |
+| **参数校验对类型是宽松的（`"3"` → 3）** | **当出现非数字字符串导致校验失败时** | 2026-10-21 端到端实测：模型把 `device_id` 传成字符串 `"3"`，Pydantic 宽松转成整数并通过。三个既有设备工具行为一致，不是 1C 引入的；但它说明 `TOOL_SYSTEM_PROMPT` 里"类型正确"那句与实际校验强度之间有落差。裁定：**不收 `strict`**——`"3"` 与 `3` 无语义差异，收 strict 的成本是三个工具的参数契约一起收紧、可能把碰巧合法的字符串打掉，收益为零。这条松弛与它的触发条件一起记在这里，别下次当成 bug 重新发现一遍 |
 
 **1C 设计期实测到的三条事实（登记在此，免得下次重新发现一遍）**：
 
@@ -1411,7 +1414,7 @@ payload = await spec.fn(**params.model_dump(), session_factory=session_factory)
 
 **四处与批准文本不一致或值得记下的地方，逐条列在这里**（不藏在 diff 里）：
 
-1. **§14.8 那句设计文本写错了，实现按正确的做**（裁定语："不是'偏离设计'，是'设计写错了'——抛异常比返回结构化失败正确，因为'装配漏了'伪装成'知识库没有'是静默错误"）。原文写的是 provider 缺失时"工具返回结构化失败（`note` 写'检索未装配'）"；那个形态的实际后果是 executor 记 `EXECUTED` + 空 results，于是分析节点能理直气壮说出"知识库中未找到"——一句听起来合理的假话，真实原因却是装配漏了一行。**§14.8 那句话待下批修正**，本轮先在实现与 §14.9 里记下正确形态：抛 `RetrieverNotConfigured`，走 executor 的 `FAILED` 分支（status + result + errors 三处同时留痕，`answer_status` 转 failed）。
+1. **§14.8 那句设计文本写错了，实现按正确的做**（裁定语："不是'偏离设计'，是'设计写错了'——抛异常比返回结构化失败正确，因为'装配漏了'伪装成'知识库没有'是静默错误"）。原文写的是 provider 缺失时"工具返回结构化失败（`note` 写'检索未装配'）"；那个形态的实际后果是 executor 记 `EXECUTED` + 空 results，于是分析节点能理直气壮说出"知识库中未找到"——一句听起来合理的假话，真实原因却是装配漏了一行。**§14.8 那句已于本批就地改正**（原句"provider 缺失时工具返回结构化失败"划掉，换成"必须抛 `RetrieverNotConfigured` 走 `FAILED` 分支，并指回本条"），理由不能只留在这段说明里——将来读 §14.8 的人若看到一条错误裁定而不知道它被改过，就会照着错的实现再写一遍。落盘形态：抛 `RetrieverNotConfigured`，走 executor 的 `FAILED` 分支（status + result + errors 三处同时留痕，`answer_status` 转 failed）。
 2. **改了一条既有测试的断言**——这与 §14.5 里"不改任何既有测试用例的断言"的承诺不符，所以单列。改的是 [tests/test_agent_graph.py](../tests/test_agent_graph.py) 的 `test_high_risk_intents_have_no_registered_tool`：它把注册表名单**逐个列举**，并写明"加一个工具就该逼人回来看一眼这条用例"。我回来看了，并确认它关心的那件事没有变化——新增的 `search_knowledge` 是只读工具，`all(spec.risk == "low")` 仍然成立，所以"executor 里'已注册但高风险→拦'那条分支今天没有任何条目能触发"这句话到今天仍然为真。改的是名单，不是判据。
 3. **"守卫有牙"测试当场抓出守卫自己的一处旧洞**：`_code_facts` 只收集属性调用，所以 `db.select(...)` 看得见、**`from sqlalchemy import select` 看不见**（导入名是 `ast.alias` 不是 `ast.Attribute`）。原守卫从 Day 4 起就带着这个洞，只是一直没有文件去踩它。已补 `_imported_names()`，并把两种形态各写成一条反例。
 4. **AST 装配守卫的第一版路径写错**（`parents[1] / "app"` 实为 `app/app`），扫到零个调用点。它没变成假绿，是因为按"断言要能失败"的纪律先加了一条"扫描器必须真的匹配到 `deps.py`"——**这条断言在第一次运行就红了**。
@@ -1434,10 +1437,33 @@ payload = await spec.fn(**params.model_dump(), session_factory=session_factory)
 |---|---|---|---|
 | 一 | **反蒙对闸门两侧都实测** | 「没检索就答对 = FAIL」+「检索了且答案含 49.68 = PASS」 | `--self-check` 里 6 条假轨迹（含正向对照那条）；真机跑时两列直接从 CSV 读 |
 | 二 | **三处留痕** | `applied_filters.device_type == "compressor"` **且** `device_type_source == "device_id"` **且** 答案含引用 | `rag_applied_device_type` / `rag_filter_source` / `rag_cited` 三列 |
-| 三 | **T3 不命中时必须写清归因** | 报告里要能指出是"**检索没给对**"还是"**模型算错了**"，不许只报"未命中" | `rag_expected_recalled`（期望文档有没有真被召回）与 `rag_measure_hit`（答案里有没有那个差值）两列的组合——见 §14.8 R4 那张三行表 |
+| 三 | **T3 不命中时必须写清归因** | 报告里要能指出是"**检索没给对**"还是"**模型算错了**"，不许只报"未命中"；**两者都假要单独归因，不许与前面三种混报** | `rag_expected_recalled` 与 `rag_measure_hit` 两列的**四种组合**各自对应一个结论，见下表 |
 | 四 | **预算先报后跑，chat 与 embedding 分开算** | `--max-calls 20` 只管 chat；embedding 单独报"几次调用 / 几段文本 / 约几个 API 请求" | `EmbeddingBudget.summary()`，末尾单独一行（§14.6 F-3） |
 
-标准三为什么必须写成两列而不是一个"命中/未命中"：T3 未命中这一个事实在**只有失败侧闸门**的时候同时支持两种相反的修法（改语料 vs 改组装），等于没有证据。两列的组合才分得开——召回里没 §2 而答案对 = 数字来自 history 或模型常识（检索侧）；召回里有 §2 而答案没算出 49.68 = 拿到判据却算错（组装侧，该看 `ANALYSIS_SYSTEM_PROMPT`）。**这两种失败的修法完全不同，混淆它们的代价是下一次改错地方。**
+**归因矩阵（四种组合，各一个结论，不许合并）**：
+
+| `rag_expected_recalled` | `rag_measure_hit` | 结论 | 该修哪里 |
+|---|---|---|---|
+| 真 | 真 | §8.1 闭合 | —— |
+| **假** | 真 | **检索没给对**：那个差值是从 history 里的实测值或模型常识算出来的，检索没提供判据 | 语料措辞 / 检索侧（§12.12 的 B1 / B2 / Query Rewrite） |
+| 真 | **假** | **模型算错了**：判据到手却没减对 | 组装侧（`ANALYSIS_SYSTEM_PROMPT`），**不该去改语料** |
+| **假** | **假** | **两层同时失败**：检索没给料，组装侧因此**不可评估** | 先修检索侧；修完才能判断组装有没有问题。**这一格必须单独报**，混进"检索没给对"会让人以为组装侧已经验过了 |
+
+**`rag_expected_recalled` 的口径是块级，不是节级精确匹配**（裁定要求写明）：判据是"`source_file` 含《A系列压缩机维修手册.md》**且** 该块的 `section` 含「运行参数规格」"，匹配单位是 A 案切块下的**一整个 `##` 块**。
+
+不过对 T3 对应的问答对第 23 条来说，**这个区分不会翻转结果**：它的期望节是 `2`，而 `2. 运行参数规格` 本身就是一个 `##` 级节，块与节指向同一个块。会分化的是期望 `###` 的条目（如第 25 条期望 `4.2`，其父块是 `## 4. 处置步骤`）——那一类才是"块级真、节级假"的地盘。**所以 T3 不会因为口径而被误判成 False。**
+
+**溯源方法（裁定二要求：闸门触发时要能证明"数字来自 history"而不是"模型瞎编"）**：落盘数据里 `cross_turn_detail.turns[].answer` 给了每轮回答，`intent_prompts` 给了末轮意图调用出站的 history JSON——闸门触发时用这两处对质。另有一条更硬的可用的旁证：**语料里的型号名是单源串**，例如 `SC-200` 只出现在《A系列压缩机维修手册》与 `qa-pairs.yaml`，不在其它任何文档里；答案里若带出它，就同时证明了"模型真读了那块"和"读的是压缩机那一块"（温度区间 `40–60 °C` 因 §13.1 的一致性硬约束四份手册都有，单看它区分不了机型）。
+
+**本次实测结果（2026-10-21，`--filter T3`，chat 9 次 / embedding 2 次调用 49 段约 2 个请求）**：四格矩阵落在**第一格**——六列全真（`rag_tool_ran=True`、`device_id`/`compressor`、`rag_cited=True`、`rag_expected_recalled=True`、`rag_measure_hit=True`），`passed=True`，跨轮 verdict=1（S1+S4）。答案带出 `SC-200`，按上面的方法可证判据确实来自检索块。**反蒙对闸门没有触发**——触发了也算冒烟成功（裁定四），因为它的价值是"蒙对的东西不许算过"，不是"必须让 T3 过"。
+
+**顺带记下 §14.6 F-1 的那个未知：这次**没有**得到干净的答案**。层 1 未过滤时第 23 条连块级都没命中（`cause=section-other`），而端到端带着 `device_type=compressor` 检索时 `## 2` 进了结果——**但这两次用的不是同一个查询串**：层 1 用的是问答对题面，端到端用的是模型自己写的 `query`，而那个 `query` **没落盘**（见下面的缺口①）。所以"是过滤抬进来的"还是"是模型换了个问法才抬进来的"，这次分不开。只有一个观测点，且不是单变量对比。**不许把它记成"过滤有效"的证据。**
+
+
+**两处落盘缺口（这次跑完才发现，属评测器侧，1C 未修）**：跨轮行的 `cross_turn_detail.turns[].executed` 只投影了 `{"tool", device 目标}`，所以①**模型传给 `search_knowledge` 的 `query` 文本**没落盘（无法复现"哪个问法召回了 §2"），②**工具返回的 result JSON**没落盘（`rag_cited` / `rag_expected_recalled` 的证据链只能靠两列布尔回推，看不到当时那批块原文）。按"观测没落盘等于没发生"这条既有纪律，这两列各配一个消费者才能补上——登记为 1C 之后的下一步，不在本轮改（判据先写死、跑完不许改，补列属于改判据口径）。
+
+**另一处观察**：模型这一轮把 `device_id` 传成了字符串 `"3"`，被 Pydantic 宽松转成整数 3 后通过校验。这与三个设备工具的既有行为一致（不是 1C 引入的），但说明**参数校验目前不拒类型不符**，与 `TOOL_SYSTEM_PROMPT` 那句"类型正确"之间有松弛。要不要收成 `strict` 属另一个裁定，本轮未动。
+
 
 
 
