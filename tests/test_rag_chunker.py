@@ -225,6 +225,31 @@ def test_不超限时不许产生警告日志(caplog: pytest.LogCaptureFixture) 
     assert [r for r in caplog.records if r.levelname == "WARNING"] == []
 
 
+# ---------------------------------------------------------------- front matter 契约（fail-closed）
+
+def test_缺_synthetic_必须硬失败而不是静默当真实来源() -> None:
+    """docstring 承诺"对不合规的文件硬失败"，而 `bool(front.get(...))` 会把缺失变成 False。
+
+    False 的含义是"这是真实数据来源"——一份没标注的合成手册会以真实手册的身份进召回，
+    而且下游没有任何地方会报这件事。属 fail-open，与 K-1 / K-3 同类（docs/rag-design.md
+    §14.6 附项）。
+    """
+    front = "doc_id: T-1\ntitle: 测试手册\ndevice_type: compressor\nversion: \"1.0\"\nupdated: \"2026-10-16\"\n"
+    with pytest.raises(ValueError, match="synthetic"):
+        chunk_markdown(_md(front, "## 一节\n\n内容。"), source_file="T.md")
+
+
+def test_显式_synthetic_false_仍然合法() -> None:
+    """守卫查的是**键在不在**，不是值真不真——否则将来接真实文档那一天直接跑不了。
+
+    这条存在的意义是让上一条不能靠"缺省也 raise、假值也 raise"这种更懒的写法蒙过去。
+    """
+    front = "doc_id: R-1\ntitle: 真实手册\ndevice_type: compressor\nversion: \"1.0\"\nupdated: \"2026-10-16\"\nsynthetic: false\n"
+    result = chunk_markdown(_md(front, "## 一节\n\n内容。"), source_file="R.md")
+    assert len(result.chunks) == 1
+    assert result.chunks[0].synthetic is False
+
+
 # ---------------------------------------------------------------- 真实语料回归锁（§13.7）
 
 def test_真实语料切成四十八块_与文档实测一致() -> None:

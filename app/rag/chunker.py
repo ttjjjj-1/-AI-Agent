@@ -78,6 +78,14 @@ def parse_front_matter(markdown: str, *, source_file: str) -> dict[str, object]:
     data = yaml.safe_load(match.group(1))
     if not isinstance(data, dict):
         raise ValueError(f"{source_file}：front matter 不是映射")
+    # 只查"键在不在"，不查值真不真：`synthetic: false` 是合法声明（真实来源），缺键却不是。
+    # 缺键往下会变成 bool(None) == False，等于一份没标注的文档自认为"真实数据来源"，
+    # 而下游没有任何一处会报这件事——AGENTS.md §13 要的显式标注就是这样丢掉的。
+    if "synthetic" not in data:
+        raise ValueError(
+            f"{source_file}：front matter 缺 synthetic 字段。"
+            "缺省会被当作 synthetic=False（真实数据来源），属 fail-open，必须显式声明 true 或 false"
+        )
     return data
 
 
