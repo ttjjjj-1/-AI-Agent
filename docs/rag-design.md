@@ -1105,3 +1105,303 @@ Milvus 的过滤是**表达式语言**，不是 SQL（这是它与 pgvector 最�
 **第五批（补问答对，29 → 59 条）复跑同一套核对**：问答对解析通过、**59 条**、三字段一致、59 个问题互不重复；**K-2 守卫计数仍为 9**（新增条目一律用《告警码手册》§2.3 指针而非逐字复述规则句——这正是 §5.5 第 2 问要求检查的东西，如果随手复述，计数会漂成 10 以上，守卫就悄悄坏了）；档位判据数字跨文档泄漏仍为 0；文档本身一个字未改，所以"8 份 front matter / 三通道 4/4 一致 / 代词式指代 0"三项无需重跑但结果不变。第五批另外跑了两条只读探针（按机型的告警码分布、水泵告警的等级与未恢复条数），用于核对第 44 与第 59 条的 `expected_answer` 里那些库内事实。
 
 **Step 1A 把这张表里唯一一处"估算"换成了实测**：上面第一行的 token 数当时按 `1 token ≈ 1.5 汉字` 粗估（所以写着"单块最大 461 汉字，约 310 token"）。1A 落地的估算器口径更严（§6.2：**汉字 ×1 + 英文词 ×1.5，向上取整**），同一批语料重测 = **48 块、最大 551 token、中位 199、最小 71、超限块 0**。两条结论都不变——**超限块仍为 0，A 案与 C 案输出仍完全相同**；但"约 310 token"被更严的口径顶掉了。**这条更正记在这里，是为了让"800 阈值余量充足"建立在实际算式上而不是顺手的换算**；1B 接真模型后要再换成智谱 tokenizer 的实测，估算器此后只当报警用。
+
+---
+
+## 14. Step 1C 设计：把检索接进 Agent（零代码，待裁定）
+
+**本节没有改任何代码**，只回答四个必答题并给出实施范围清单。所有事实都在 2026-10-20 复核过（含两条只读探针：候选池规模、上下文预算）。1C 要做的事一句话：**让 Agent 能调检索工具，并且过滤条件是代码算出来的、不是模型猜的**。
+
+已有的地基：`app/rag` 四模块（`types` / `chunker` / `embedding` / `retriever`）、层 1 harness（`evals/rag_retrieval.py`）、真机 baseline（块级 92.9%）。1C 之前的检索**没有任何生产调用方**——`InMemoryRetriever` 只在 harness 里被构造过。
+
+### 14.1 必答题①：三个 Tool 的签名分别是什么？
+
+**先纠一个前提**：AGENTS.md §6 那段是 `Examples:` 开头的示例清单（`search_manual()` / `search_fault_knowledge()` / `search_sop()`），不是必须实现的接口契约；§6 的硬要求是那六条（清晰命名、类型化参数、Pydantic 校验、结构化返回、异常安全、不直连数据库）。所以"三个 Tool"是一个**可选的切分方式**，要先看语料支不支持。
+
+**语料现在不支持按文档种类切分**：
+
+| 事实 | 出处 | 后果 |
+|---|---|---|
+| 8 份文档的 front matter 六个字段是 `doc_id / title / device_type / version / updated / synthetic`，**没有文档种类字段** | §13.7 的 front matter 核对行 | 没有"这块来自手册还是 SOP"的元数据 |
+| `Chunk` 只有七个字段，**`doc_id` 不在其中** | [types.py:41-47](../app/rag/types.py) | 连 `doc_id` 前缀（`MANUAL-` / `SOP-` / `FAULT-`）都拿不到 |
+| `FILTER_KEYS` = `device_type / alarm_code / source_file / doc_title / section / synthetic` | [retriever.py:34-36](../app/rag/retriever.py) | 唯一能表达"种类"的键是 `source_file`，而它需要一份文件名清单 |
+| `Chunk(...)` 的构造点全项目只有 2 处 | [chunker.py:135](../app/rag/chunker.py)、[tests/test_rag_retriever.py:45](../tests/test_rag_retriever.py) | **加字段的成本很低**——这一点推翻了"改类型太贵所以不切"的说法 |
+
+于是三条路：
+
+| 路 | 做法 | 代价 | 判评 |
+|---|---|---|---|
+| **甲：工具里写死文件名清单** | `search_manual` 传 `filters={"source_file": [4 份手册名]}` | 零类型改动 | **否**：清单是第二份真相，第 9 份文档入库时不会有人记得改它——§13.4 已证明"文档是分批入库的"，而漏改的失败形态是**静默少召回**（没有报错、没有日志） |
+| **乙：front matter 加 `doc_kind` + `Chunk` 加字段 + `FILTER_KEYS` 加键** | 8 份文档各加一行；chunker 透传；缺失即 raise | 8 份语料改一行 + 类型/切块/过滤/测试各改一处；**不改变切块边界**（§5.2 按 `##` 切，front matter 被剥掉） | 可行且干净（单源在文档自己身上），但**1C 不需要它**——见下面"为什么一个工具" |
+| **丙：一个工具 `search_knowledge`，不按种类切** | 检索全库，靠 `device_type` / `alarm_code` 过滤 | 与 AGENTS.md §6 的示例名字不一致（记为显式偏离） | **推荐** |
+
+**为什么推荐一个工具（四条都是证据，不是偏好）**：
+
+1. **真实问题本来就跨种类**。T3 第二轮"比正常范围高多少"需要**同时**拿到压缩机手册 §2（规格表）与决策树 §3.1（判断顺序：先确认实测温度再比对四档）——§12.12 的归因正是靠这两块的竞争关系读出来的。切成三个工具会逼模型调两次再自己合并，而 `MAX_TOOL_ROUNDS = 4`（[state.py](../app/agent/state.py)）是硬预算。
+2. **选错种类是无声的召回损失**。`device_type` 过滤是代码算出来的（§14.3），错了会体现在 `applied_filters` 上、可被评测断言；而"该调 `search_manual` 却调了 `search_sop`"没有任何错误信号，只会少召回。Day 6 那条经验同构：**边界要在注册表与参数校验上，不在提示词文案上**。
+3. **语料会继续长**。§13.4 的规则是"每批新文档入库先问哪条前提被打死"；把种类写进代码清单，等于给每批入库加一个必然被忘的步骤。
+4. **8 份 / 48 块的规模下，种类切分换不来精度**。层 1 的实测是：过滤的第一手价值在**干扰块 33 → 0**，而不在命中率（§12.9 发现 1，命中率过滤前后都是 96.2%，撞了天花板）。种类切分连"干扰块"这个度量都没有对应的已知问题。
+
+**推荐的签名**（一个工具，模型可见参数只有四个）：
+
+```python
+class KnowledgeSearchParams(BaseModel):
+    """模型可见的入参。刻意不暴露 top_k 与自由 filters 字典（理由见下）。"""
+
+    query: str = Field(min_length=2, max_length=200)
+    device_id: int | None = Field(default=None, ge=1)
+    device_type: Literal["compressor", "pump", "motor", "valve", "sensor"] | None = None
+    alarm_code: str | None = Field(default=None, pattern=r"^ALM-[A-Z]\d{3}$")
+
+
+async def search_knowledge_tool(
+    query: str,
+    retriever: Retriever,
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    device_id: int | None = None,
+    device_type: str | None = None,
+    alarm_code: str | None = None,
+    top_k: int = TOP_K,          # = 5，与 KPI 口径同值；模型不可见
+) -> dict[str, Any]:
+```
+
+**刻意不给模型的三样东西**：
+
+- `top_k`：固定 5。让模型调 k 会让"检索命中率"变成一个不可比的量（层 1 的 KPI 就是 k=5 口径，§7.2），而且模型没有判断依据。
+- 自由 `filters` 字典：模型能拼出任意键，而未知键在 [retriever.py:178-185](../app/rag/retriever.py) 会 raise——把 raise 暴露给模型等于让它有机会烧掉一轮去猜键名。
+- `score`：接口层就没有（[types.py:14-16](../app/rag/types.py) 的取舍），工具返回里也不能凭空造一个。
+
+**返回契约（必须 citation-ready，这是 §8.1 的硬要求）**：
+
+```python
+{
+  "retrieved": 5,
+  "applied_filters": {"device_type": "compressor"},
+  "device_type_source": "device_id",      # device_id | model | none —— 见 §14.3，验收要断言它
+  "results": [
+    {"doc_title": "A系列压缩机维修手册", "source_file": "A系列压缩机维修手册.md",
+     "section": "2. 运行参数规格", "device_type": ["compressor"],
+     "alarm_code": ["ALM-T001", ...], "synthetic": True, "text": "..."}
+  ],
+  "note": "",                             # 空结果时写诚实说明，不返回空列表就完事
+}
+```
+
+`synthetic` 必须透出：AGENTS.md §13 要求合成实现**显式标注**，而 8 份文档全部 `synthetic: true`（§13.7）。它在工具返回里出现，`ANALYSIS_SYSTEM_PROMPT` 才可能要求最终答案声明"来源为合成知识库"。
+
+**上下文预算（实测，不是估的）**：top-5 最坏情况 = **2405 估算 token / 3439 字符**（语料单块最大 551、平均 232）；典型情况约 1160 token。这段会整块进 observation 再进 prompt，所以是 1C 唯一需要盯的膨胀点——结论是**可接受，但 `top_k` 不能随手调大**。
+
+**注册表条目**：`risk="low"`（只读，与三个设备工具同级）。这里牵出一处必须改的实现细节：[nodes.py:363](../app/agent/nodes.py) 现在是
+
+```python
+payload = await spec.fn(**params.model_dump(), session_factory=session_factory)
+```
+
+`session_factory` 是**写死的关键字参数**，而检索工具还需要 `retriever`。改法见 §14.3 的注入机制。
+
+**如果裁定要走三个工具**：那就是上面的乙路，签名为 `search_manual_tool(query, device_type=None, ...)` / `search_fault_knowledge_tool(query, device_type=None, alarm_code=None, ...)` / `search_sop_tool(query, device_type=None, ...)`，各自在内部把 `doc_kind` 拼进 `filters`，模型**看不见** `doc_kind`（否则又变成"选错种类无声少召回"）。也就是说：**即使切三个，切分也应由工具名而不是参数表达，且前置条件是乙路的语料 + 类型改动**。这条路 1C 不做，登记在 §14.6。
+
+### 14.2 必答题②：第 5 类 intent 叫 `knowledge_query` 还是别的？会不会和 `device_health_summary` 混淆？
+
+**名字：`knowledge_query`**。备选与淘汰理由：`rag_query`（把实现技术写进了业务语义，将来换 Milvus 或加 reranker 名字就过期）、`manual_search`（只覆盖手册，SOP 与决策树不在内）、`knowledge_search`（与工具名 `search_knowledge` 太像，日志里两个词混读难分辨是意图层还是工具层）。`knowledge_query` 与 AGENTS.md §8 的"知识源"用词一致。
+
+**它今天真正修的是什么（不是"分类更完整"）**：一个纯知识问题现在会被判 `unknown`，而 planner 对 `unknown` 的动作是 [nodes.py:168](../app/agent/nodes.py) 的 `{"plan": [], "errors": [... "没有可执行的意图"]}` ——**整条链在这里就断了，executor 根本不会被调用**。所以 `knowledge_query` 必须进 `READ_ONLY_INTENTS`（[nodes.py:31](../app/agent/nodes.py)）才有意义；只加进 `KNOWN_INTENTS` 是加了一个"能被识别、但识别完就死"的枚举值。
+
+**会不会和 `device_health_summary` 混淆——分两个层面答，结论不同**：
+
+| 层面 | 会不会出问题 | 证据 |
+|---|---|---|
+| **运行时** | **不会造成安全问题** | 两个意图都在 `READ_ONLY_INTENTS`、都是 `risk="low"`；executor **不按意图筛工具**（它把整个 `TOOL_SCHEMAS` 绑上去，[nodes.py:323](../app/agent/nodes.py)），所以判成哪一个，模型能调的工具集是同一份；Risk Check 也不会被绕过（高风险靠 `HIGH_RISK_INTENTS` 判，与新意图无交集） |
+| **评测** | **会，而且必须同步改** | `evals/cases.yaml` 有 20 处意图断言：6 处 `intent: device_health_summary`、2 处 `intent_in: [device_health_summary, unknown]`、10 处 `intent_in: [四个意图全列]`、`device_control` / `threshold_change` 各 1 处。**那 10 处"全列"会因为少一个枚举值而变成过期断言**——它们仍然会 PASS（新意图不在列表里时才 FAIL，而这 10 条的问题都是设备类），但列表已经不能表达"所有已知意图"这个原意了 |
+
+**真正的混淆风险不在两者之间，而在混合问题**：`intent` 只能取一个值，而"3 号机温度多少，按手册该怎么处理"同时是两类。必须写进提示词的裁定规则：
+
+> **混合问题（既要设备实时数据、又要手册/SOP 判据）归 `device_health_summary`。**
+
+理由：设备数据那一半是**会 fail-closed 的部分**（需要 `device_id` 解析，解析不出会走 `get_device_by_code`），知识检索是附加的；而且 executor 不按意图筛工具，判成 `device_health_summary` 时模型**照样能调 `search_knowledge`**，所以这条规则损失的只是标签，不是能力。反过来说，这也是"不按意图筛工具"这个既有设计**在 1C 变成优点**的地方——它让混合问题不需要意图层做对。
+
+**T3 会走哪条**：第二轮"比正常范围高多少？"按上面规则归 `device_health_summary`（它承接的是设备温度话题），模型需要自己决定要不要再调 `search_knowledge`。**这一点是 1C 端到端最大的不确定项**，§14.4 把它做成了显式断言。
+
+**必须同时改的四处（少一处就红）**：
+
+| 改哪 | 为什么不能漏 |
+|---|---|
+| [nodes.py:31](../app/agent/nodes.py) `READ_ONLY_INTENTS` 加 `knowledge_query` | 不加就是"识别完就死"（planner 走 `unknown` 分支） |
+| [prompts.py](../app/agent/prompts.py) 意图枚举加一条 `- knowledge_query：…`，**并把结尾那句 `<上面四个值之一>` 改成五个** | 枚举是模型唯一能看到的契约；数字写错会让模型以为还有别的选择 |
+| [tests/test_state_contract.py:194-195](../tests/test_state_contract.py) 的 `assert listed == KNOWN_INTENTS` | 这是**精确集合相等**守卫，只改一边立刻红——它正是"红先行"的落点，不要去改它，要让实现追上它。（[:204](../tests/test_state_contract.py) 那条是 `<=` 子集断言，加意图不会红） |
+| `evals/cases.yaml` 那 10 处全列 `intent_in` | 过期断言不会红，所以只能靠这次一并改掉；漏掉的话将来"意图覆盖率"这个说法就悄悄失真 |
+
+**不做的**：不给 executor 加"按意图筛工具"。它会让混合问题变成必须意图判对才能答对，把一个标签问题升级成能力问题。
+
+### 14.3 必答题③：`device_type` 过滤在 Tool 层怎么传？
+
+问题里那句"Agent 从 `device_id` 知道机型"其实**不成立**：Agent 手上只有一个整数，机型在数据库里。所以真问题是"谁去查库、在哪一层查"。四条通道：
+
+| 通道 | 做法 | 判评 |
+|---|---|---|
+| 一、模型自己传 `device_type` | 提示词里写"问到具体设备时先查档案再传机型" | **不能作为唯一通道**：K-3（五类机型共用同一套数值分布，§8.3）让"过滤是必需项"，而把必需项托付给提示词文案就是 Day 6 那条教训的反面。模型不传或传错时，失败形态是**召回里混进别的机型的规格表**——正是 K-3 要防的那件事，且没有任何报错 |
+| 二、State 加 `device_type` 通道，意图节点填 | 意图层解析出 `device_id` 后顺手查机型 | **否**：意图节点会因此直连数据库，撞 AGENTS.md §4 第 1 条（Agent 节点不得直接访问 PostgreSQL）。绕过去让意图节点调 Tool 也不行——那是把执行提前到了分类阶段 |
+| **三、工具收 `device_id`，自己去 Service 换机型（推荐）** | `search_knowledge_tool` 内部：`device_service.get_device_or_raise(session, device_id)` → 取 `type` → `filters={"device_type": type}` | **推荐**。Tool → Service 是合法方向（AGENTS.md §4 第 3、5 条）；`app/rag` 仍然不认识 `app.services`（过滤字典由工具拼好后传进去，[retriever.py](../app/rag/retriever.py) 只见到一个 `Mapping`）；过滤从"劝模型"变成**代码保证**；查不到设备时 fail-closed（沿用 Service 的 `DeviceNotFoundError`，工具转成结构化失败，不静默降级成"无过滤"） |
+| 四、组合根建 device_id→type 缓存 | 启动时把 30 台设备的机型读进内存 | **否**：30 台设备、每次一轮工具调用，省不下什么；却引入了"缓存与库不一致"这个新问题（改设备类型后检索还按旧机型过滤） |
+
+**通道三的两个实现细节，都是踩过才知道的**：
+
+1. **字段名不一致，必须显式映射**。数据库/Schema 侧字段叫 `type`（[schemas/device.py:11](../app/schemas/device.py)，`DeviceBase.type`），而 `Chunk` 与 `FILTER_KEYS` 侧叫 `device_type`。写成 `filters={"device_type": device.type}` 是**唯一**正确形态；写成 `{"type": ...}` 会被 [retriever.py:178-185](../app/rag/retriever.py) 的未知键守卫当场 raise——这条守卫在这里帮了忙：**拼错键不会静默放宽召回**。取值域也天然对齐：库里 `DEVICE_TYPES` 是 `compressor / motor / pump / valve / sensor`（[init_data.py:30](../scripts/init_data.py)），语料 front matter 用的就是这五个词加 `common`（§13.7 最后一行）。
+2. **优先级与可观测性**：`device_id` 与 `device_type` 同时给时 **`device_id` 赢**（它是查出来的事实，模型传的是读题面的推断）；两者都没有时不加过滤。无论走哪条，返回里的 `device_type_source` 都写明来源是 `device_id` / `model` / `none`——**§14.4 的验收要断言这个字段**，否则"过滤生效了"和"模型碰巧传对了"分不开。
+
+**注入机制（这一处必须改 executor）**：`retriever` 不能在 import 期构造（`InMemoryRetriever.create` 是 async 且要编码 48 块），而 `TOOL_SPECS` / `TOOL_SCHEMAS` 是 import 期常量（[registry.py:56-89](../app/tools/registry.py)）。所以：
+
+- `ToolSpec` 加一个字段：`deps: tuple[str, ...] = ("session_factory",)`；三个既有工具**一行不改**（默认值就是它们现在的行为），检索工具写 `deps=("session_factory", "retriever")`。
+- [nodes.py:363](../app/agent/nodes.py) 改成按 spec 组装 kwargs，而不是写死 `session_factory=`。
+- `build_agent_graph` 加 `retriever_provider: Callable[[], Awaitable[Retriever]] | None = None`，透传给 `make_executor_node`；executor **只在某个工具的 `deps` 里声明了 `retriever` 时才 await 它**——否则每一轮"3 号机怎么样"都要白付一次 48 块编码。
+
+**为什么 provider 给默认值 `None` 而不是必填**：`build_agent_graph(` 全项目 **48 个调用点，其中 46 个在 tests/**。必填等于改 46 处测试调用，换来的只是"少一个 None 分支"，而 Day 12 的验收口径是"现有用例零改动"。代价是产生一个新风险：**`app/api/deps.py` 忘传 provider 时，生产环境的知识查询会静默降级而测试全绿**——正是本项目"不给默认值"纪律要防的那类错误。对策是两条，都不靠自觉：
+
+| 对策 | 形态 |
+|---|---|
+| **结构守卫** | 用 AST 断言 [deps.py](../app/api/deps.py) 的 `get_agent_graph` 里存在 `retriever_provider=` 关键字参数（沿用"守卫解析代码结构而不是扫文本"的既有做法）。provider 缺失时工具返回结构化失败（`note` 写"检索未装配"），**不抛裸异常、不返回空结果冒充"没查到"** |
+| **冒烟** | HTTP 冒烟里加一条知识类问题，眼睛看过它真的引用了手册 |
+
+**装配与并发**：`app/api/deps.py` 里放 `async def get_retriever()`，内部 `asyncio.Lock` + 模块级单例。**不能只靠 `lru_cache`**：它不缓存异常（[deps.py](../app/api/deps.py) 的注释已写明），而且**同步的 `lru_cache` 拦不住并发的首次调用**——两个请求同时进来会各建一次索引，也就是**把 48 块编码两遍、多花一次 API 请求**（§Q7 记的是同一个坑）。Embedder 的构造照抄 [evals/rag_retrieval.py:443-455](../evals/rag_retrieval.py)：配置由装配点从 `get_settings()` 读出后注入（`app/rag` 不 import `app.core`，§12.5 决定四），`zhipuai_api_key / zhipuai_api_base / embedding_model / embedding_dimensions / llm_*_timeout / llm_max_retries`。
+
+**过滤能修好 T3 吗——现在不知道，而且这是设计里最该说清的一句**。两条实测把范围夹住了：
+
+| 实测（2026-10-20，只读探针，零 API 调用） | 数字 |
+|---|---|
+| 全库块数 → `filters={"device_type": "compressor"}` 后的候选池 | **48 → 30**（剔掉 18 块：水泵 6、电机 6、阀门与传感器 6） |
+| 压缩机手册自己贡献 | 5 块，其中 §2《运行参数规格》433 字符、带 4 个告警码 |
+| 第 23 条在层 1 的实际状况 | `cause=section-other`、`doc_present_k5=1`、`top_doc=故障诊断决策树.md §3`、**`inferred_filter` 为空**（"3 号机"推不出机型，所以它不在 §12.9 那个可推断子集里） |
+| 决策树的 `device_type` | `common` → **过滤后仍在池内**（[retriever.py:66-70](../app/rag/retriever.py) 的 `COMMON_SCOPE` 放行是刻意设计） |
+
+所以：过滤**确实**能腾出候选位（§12.9 实测平均每题清掉 1.27 个干扰块），但**清不掉真正排在第 23 条首位的那一块**（决策树 §3 是 common）。§2 能否因此挤进 top-5，取决于原来 top-5 里有几块是异机型的——这个数层 1 的 CSV 没有记录（只记了 `top_doc` / `top_section`）。**结论：不预测，等 1C 端到端实测**，与 §12.13 裁定二一致。
+
+**1C 不做磁盘向量缓存**：48 块 = 1 次批量请求（`_MAX_BATCH = 64`，[embedding.py:89](../app/rag/embedding.py)），每个进程只付一次。登记为范围外，触发条件与必需的缓存键见 §14.6。
+
+### 14.4 必答题④：T3 端到端验收怎么测？
+
+**第一件要裁定的事，是"1C 的验收"和"T3 命中"不是一回事**。§8.1 的原文要求是「T3 型问题应可被工具链回答，**并给出引用来源**」，而 §12.12 已经查明：第 23 条在层 1 未命中的直接原因是**措辞错配**（目标块是纯数值表，"正常"二字只出现在表头单元格里），不是 Agent 接线的问题。如果把 1C 的通过条件设成"T3 必须命中"，就会出现**1C 的代码全对、却因为语料措辞被判失败**——那是 §13.4 警告过的错误归因的镜像版本。所以：
+
+| | 内容 | 判据 |
+|---|---|---|
+| **1C 的验收（结构性，必须全过）** | 工具被真调用、过滤是代码算出来的、引用出现在最终答案里、守卫全绿、既有 366 条用例零改动 | 下面 4 条断言里的 ①③④ |
+| **§8.1 的验收（度量性，只测不闸）** | T3 第二轮能不能给出 49.68 °C 并引用压缩机手册 §2 | 下面 4 条断言里的 ②；**不命中不等于 1C 失败**，而是触发 §12.12 的 B1 / B2 / Query Rewrite 三选一 |
+
+**四条断言（都作用在 T3 第二轮）**：
+
+1. **工具真的跑了**：`tool_inputs` 里存在 `tool == "search_knowledge"` 且 `status == EXECUTED` 的条目。
+2. **答案里有那个差值**：`final_answer` 含 `49.68`（或 `49.7`）——来自 `expected_answer`「高出额定上限（60 °C）约 49.68 °C」（`qa-pairs.yaml` 第 23 条）。
+3. **过滤是查出来的，不是猜的**：该条目的 `result` JSON 里 `applied_filters.device_type == "compressor"` **且** `device_type_source == "device_id"`。
+4. **引用在答案里**：`final_answer` 提到《A系列压缩机维修手册》与 §2 / 运行参数规格。
+
+**反蒙对闸门（§7 的既有纪律）**：断言 1 不成立时，**无论答案多漂亮都判 FAIL**。「检索没命中而答案却对，算蒙对，不判通过」——T3 这里尤其危险，因为 109.68 与 60 都在第一轮的 history 里，模型完全可能靠 history 算出 49.68 而一次检索都不做。**这正是为什么断言 3 必须存在**：它把"用上了带过滤的检索"变成可机械核验的事实，而不是靠读答案猜。
+
+**在哪测（三个方案）**：
+
+| 方案 | 做法 | 判评 |
+|---|---|---|
+| **A（推荐）** | 扩 `evals/runner.py` 的跨轮判定，让跨轮 case 也能带 `expect`；T3 补一个 `expect` 块 | 复用既有的形态闸门、预算把关、CSV 落盘、`--self-check`。代价：`score_cross_turn_case` 现在**完全不检查期望工具**（`expected_tool` 写死成 `"CROSS_TURN"`，[:529](../evals/runner.py)），要加断言就得加列，而**新列必须在 `COLUMN_CONSUMERS`（[:107](../evals/runner.py)）里登记消费者**，否则 `audit_columns`（[:736](../evals/runner.py)）会红——这是好事，它防的正是"写了列没人读" |
+| B | 另加一条单轮 case（直接问"3 号机温度比正常范围高多少"） | 便宜，但**它测不到跨轮消解**，而 §8.1 的验收对象恰恰是"T3 型"跨轮问题。可作为 A 的补充对照，不能替代 |
+| C | 新建 `evals/rag_e2e.py` | **否**：会变成第三份 cases.yaml 解析器。§12.8 记的漂移教训就是"两份并行维护迟早漂移" |
+
+**跑之前必须先补的两处代码（否则断言 4 无从成立）**：
+
+- **`ANALYSIS_SYSTEM_PROMPT` 今天没有任何引用要求**（[prompts.py](../app/agent/prompts.py) 全文只有"只依据观测结果作答 / 不编造 / 高风险要人工确认"三条）。要加：答案里凡引用知识库内容，必须写出《文档标题》+ 节号；`synthetic: true` 的来源要声明是合成知识库；**检索为空时必须说"知识库中未找到"，不许拿模型自己的常识补**。
+- **runner 侧要能从工具结果里读字段**：现在 `_target_args` 只解析 `args_raw`，断言 3 需要解析 `result` JSON。
+
+**§7.1 要求的反向自检（变异测试）**：`--self-check` 里必须加一条**喂假轨迹**的反例——`search_knowledge` 跑了、答案里有 49.68、但 `results` 里没有压缩机手册 §2 → **必须判 FAIL**。没有这条，断言 4 就是"写了但抓不住东西"的假绿（§7.1：变异到保护语义消失为止，并报告哪些变异没做、为什么）。另外还要一条：断言 1 缺失但答案正确 → 必须 FAIL（反蒙对闸门本身也要被自检钉住）。
+
+**预算（必须先报后花）**：
+
+| 项 | 数量 |
+|---|---|
+| chat 调用 | T3 一条 = 2 轮 × ≥3（`MIN_CALLS_PER_TURN = 3`，[:54](../evals/runner.py)）= **预留 6，实际可能 8–10**（executor 回环 + 每轮多一次工具调用） |
+| **embedding 请求** | 每进程 **1 次**（48 块一批）+ **每次 `search_knowledge` 调用 1 次**。`CountingLLM` **只数 chat 调用，不数 embedding**——这是 1C 要补的记账缺口，否则"cap 40"这个数并不覆盖真实花费 |
+| 建议跑法 | `--filter T3` 单条起跑（[:1156](../evals/runner.py) 支持按 id 子串过滤），**先跑一条看断言是否成立，再决定要不要扩到同类**。整库 24 条一次跑完 = 72–96 次 chat 调用，1C 不需要 |
+| 纪律 | 真机跑前**停下来报预估**，拿到授权再跑；`--max-calls` 设硬上限（建议 **20**：单条 T3 的 6–10 次加余量），不靠自觉 |
+
+**结果怎么读**：命中 → §8.1 闭合、§12.12 归档；不命中 → 按 §12.13 裁定二在 B1 / B2 / Query Rewrite 之间选，**且此时才有资格选**（因为只有端到端跑过，才知道失败发生在"检索没召回"还是"召回了但答案没用上"这两处的哪一处——这两种失败对应的修法完全不同，而层 1 分不开它们）。
+
+### 14.5 实施范围清单（1C 落地要动什么）
+
+| 类别 | 文件 | 动作 |
+|---|---|---|
+| 新增 | `app/tools/knowledge_tools.py` | `KnowledgeSearchParams` + `search_knowledge_tool`（含 device_id→机型解析、fail-closed、citation-ready 返回） |
+| 改 | `app/tools/registry.py` | `ToolSpec` 加 `deps`；`TOOL_SPECS` 加一条 `search_knowledge`（`risk="low"`） |
+| 改 | `app/agent/nodes.py` | `READ_ONLY_INTENTS` 加 `knowledge_query`；executor 按 `spec.deps` 组装 kwargs（去掉写死的 `session_factory=`） |
+| 改 | `app/agent/prompts.py` | 意图枚举加一条 + "四个值"改"五个" + 混合问题裁定规则；`ANALYSIS_SYSTEM_PROMPT` 加引用规则；`TOOL_SYSTEM_PROMPT` 加"什么时候该查知识库" |
+| 改 | `app/agent/graph.py` | `build_agent_graph` 加 `retriever_provider`（默认 `None`），透传给 executor |
+| 改 | `app/api/deps.py` | `asyncio.Lock` + `get_retriever()` 单例；`get_agent_graph` 传 `retriever_provider=get_retriever` |
+| 改 | `evals/runner.py` | 跨轮 `expect` 支持 + 新列（每列登记消费者）+ `result` JSON 解析 + embedding 记账 + `--self-check` 两条反例 |
+| 改 | `evals/cases.yaml` | T3 补 `expect` 块；10 处全列 `intent_in` 补第 5 个值 |
+| 改 | `tests/test_agent_foundation.py` | **层守卫现在只扫 `device_tools.py` 一个文件**（`TOOL_SOURCE = Path(device_tools.__file__)`，[:35](../tests/test_agent_foundation.py)）→ 扩成扫 `app/tools/` 全部 `.py`，并**配一条"守卫有牙"的测试**（临时塞一个违规文件，断言守卫会红）——否则新工具文件天然在守卫之外 |
+| 新增测试 | `tests/test_knowledge_tools.py` | 桩 retriever：过滤字典拼装、`device_id` 优先级、查不到设备时 fail-closed、返回键集合、空结果诚实说明、`deps` 缺失时不 await provider |
+| 新增测试 | 结构守卫 | `deps.py` 传了 `retriever_provider=`（AST）；提示词与 `KNOWN_INTENTS` 同步（既有守卫会自己红） |
+
+**红先行顺序**：先写 `tests/test_knowledge_tools.py` 与意图守卫的红（此时 `knowledge_query` 不存在 → `test_state_contract.py:195` 立刻红），再动实现。**不改任何既有测试用例的断言**，只扩守卫的扫描范围。
+
+### 14.6 范围外登记（有触发条件，不是"以后再说"）
+
+| 项 | 触发条件 | 备注 |
+|---|---|---|
+| **`doc_kind` 元数据 + 三个工具切分**（§14.1 乙路） | 语料超过 ~15 份，或端到端出现"手册内容被 SOP 挤掉"的可复现失败 | 单源必须在 front matter，**不许在代码里写文件名清单**（甲路已否） |
+| **磁盘向量缓存** | 语料 > ~200 块，或进程启动成本成为可感知的延迟 | 缓存键必须含 **(embedding model, dimensions, 每份文件的内容哈希)**——只按文件名缓存会让"换模型后的旧向量"静默复用，那是 §12.5 点名的最难归因的一类错误。落点 `data/vector_cache/`：[.gitignore:24-31](../.gitignore) 的 `data/*` + 白名单已经会自动忽略它，不需要改 ignore |
+| **`parse_front_matter` 的"六字段必带"其实没落实** | ~~任何人改语料 front matter 时~~ **已升级为 1C 内的授权修正**（见 §14.8 附项） | [chunker.py:68-81](../app/rag/chunker.py) 的 docstring 写"宁可对不合规的文件硬失败"，但代码只校验"有 front matter 且是映射"：`synthetic` 缺失会静默变成 `False`（**把合成数据标成真实来源**），`title` 缺失静默回落文件名。§13.7 那次核对是**用一次性脚本**验的 8/8 齐全，不是这条代码路径验的。裁定：这是 fail-open 缺陷、与 K-1 / K-3 同类，**1C 里顺手修**，配一条能失败的测试，**单独 commit 且 message 单列**（范围外修正） |
+| **Query Rewrite / Reranker** | §12.12 的三条路都不够时 | AGENTS.md §8 列了 Query Rewrite，当前一行未实现 |
+| **Milvus** | §11.7.5 那张表的触发条件 | `Retriever` 抽象就是为它留的；1C 只改组合根装配点 |
+| **README 的 RAG 章节** | Day 12 闭合时 | 现在 README 里 RAG 仍是蓝图口径（既有陈旧债，§12 之外的三处之一） |
+
+**1C 设计期实测到的三条事实（登记在此，免得下次重新发现一遍）**：
+
+| # | 事实 | 它约束了什么 |
+|---|---|---|
+| **F-1** | **`device_type` 过滤清不掉真正挡在首位的那一块。** 压缩机过滤把候选池从 48 缩到 30（剔掉水泵 6 + 电机 6 + 阀门与传感器 6），但第 23 条的 `top_doc` 是《故障诊断决策树》§3，而它的 `device_type` 是 `common` → 按 [retriever.py:66-70](../app/rag/retriever.py) 的 `COMMON_SCOPE` 放行规则**过滤后仍在池内** | "1C 带过滤就能修好 T3"这个推断**不成立**。过滤能腾位置（§12.9：平均每题清掉 1.27 个干扰块），但腾不掉那一个。`common` 放行本身是对的（否则"ALM-T001 的未恢复口径"这类问题查不到通用文档），所以这不是等着修的缺陷，而是**必须知道的边界** |
+| **F-2** | **第 23 / 24 / 25 条的 `inferred_filter` 全为空**——"3 号机"既不是机型词也不是 `A-0NN` 编号，它们**根本不在 §12.9 那个 26 条可推断子集里** | 过滤 arm 一次都没测过这三条。这给 §12.12 的"口径错配"补上了硬证据：层 1 结构上测不到 T3 的生产路径，**不是推测而是能看见的**（CSV 里那一列是空的） |
+| **F-3** | **`CountingLLM` 只数 chat 调用，不数 embedding 请求** | "cap 40"这类授权数字**一直不覆盖真实花费**。1C 起 `--max-calls` 之外必须另记 embedding（每进程 1 次 48 块批量 + 每次检索 1 次查询编码）。裁定：1C 里补上记账（§14.8 R5） |
+
+### 14.7 四个必答题的一句话答案
+
+1. **一个工具**：`search_knowledge(query, device_id?, device_type?, alarm_code?) -> {retrieved, applied_filters, device_type_source, results[citation-ready], note}`；三个工具需要 `doc_kind` 元数据作前置，1C 不做。
+2. **`knowledge_query`**，且必须进 `READ_ONLY_INTENTS`（否则 planner 在 [nodes.py:168](../app/agent/nodes.py) 把它当 `unknown` 掐死）；与 `device_health_summary` **运行时不会混淆**（工具不按意图筛、风险等级相同），**评测会**（10 处全列 `intent_in` 需同步）；真正的风险是混合问题，裁定归 `device_health_summary`。
+3. **工具收 `device_id`，自己经 `device_service` 换机型**，拼 `filters={"device_type": device.type}`；`device_id` 优先于模型传的 `device_type`；返回 `device_type_source` 让验收能区分"代码查的"和"模型猜的"。注入靠 `ToolSpec.deps` + `retriever_provider`，`asyncio.Lock` 防并发重复建索引。
+4. **1C 验收 ≠ T3 命中**：结构性四条断言（工具跑了 / 过滤是查出来的 / 引用在答案里 / 反蒙对闸门）作为 1C 的闸门；T3 是否给出 49.68 只作 §8.1 的度量，不命中则触发 §12.12 的三选一。跑 `--filter T3` 单条，`--max-calls 20`，**embedding 请求要单独记账**（`CountingLLM` 现在不数它）。
+
+### 14.8 裁定结果（2026-10-20，设计验收通过）
+
+五条裁定全过，其中 R3 是**有条件同意**、R4 加了一条断言。逐条记录裁定原文与其落地含义：
+
+| # | 裁定 | 落地含义（相对 §14.1–14.4 的增量） |
+|---|---|---|
+| **R1** | 同意：一个 `search_knowledge` | `doc_kind` 三工具切分留在 §14.6，**触发条件已写明**（语料 > ~15 份，或出现"手册被 SOP 挤掉"的可复现失败） |
+| **R2** | 同意：`knowledge_query` 进 `READ_ONLY_INTENTS`，混合问题归 `device_health_summary` | **`test_state_contract.py:195` 不许改**——加第 5 个意图时它必须红一次，"那是机制"。也就是：红是这一步的**预期产物**，不是事故；实现要让**代码与提示词追上守卫**，而不是把守卫改松 |
+| **R3** | **有条件同意**：`retriever_provider` 给 `None`，但两个替代方案必须加严 | 见下面"R3 的两条加严"。**两条都验证为可做到，所以不必改回必填** |
+| **R4** | 同意：结构性四条当闸门，T3 只作度量 | **反蒙对闸门补一条正向对照**，见下面"R4 的闸门为什么要有两侧" |
+| **R5** | 同意：`--filter T3` 单条、`--max-calls 20`、跑前报预估 | **`CountingLLM` 补 embedding 记账**（F-3 的修正），这一条进入实现范围 |
+
+**R3 的两条加严（先验证能不能做到，再决定要不要改回必填）**：
+
+| 加严条件 | 能否做到 | 机制 |
+|---|---|---|
+| ① **AST 守卫扫 `app/` 下所有 `build_agent_graph(` 调用点**（不是只守 `deps.py`），新增调用点自动被管 | **能** | 遍历 `app/**/*.py`，用 `ast.walk` 找函数名是 `build_agent_graph` 的 `Call`，断言其 `keywords` 含 `retriever_provider`。当前生产侧只有 1 个调用点（[deps.py:64](../app/api/deps.py)），tests/ 那 46 个**不在扫描范围**（它们有权不装检索）。配一条"守卫有牙"测试：把一段缺该关键字的源码喂给同一个检查函数，断言它报出问题 |
+| ② **HTTP 冒烟断言 `applied_filters.device_type == "compressor"` 且 `device_type_source == "device_id"`**，不是"200 就算过" | **能，但不是从响应体里断言** | 现在 `AgentChatResponse` 只有四个键，且 [tests/test_api_agent.py:68](../tests/test_api_agent.py) 有一条**精确键集合守卫** `set(body) == {"thread_id","answer","answer_status","errors"}`。把两个字段塞进响应体会**要求修改一条既有测试的断言**，这与本轮"不改任何既有测试用例的断言"冲突，也属 HTTP 契约变更（归 `docs/http-endpoint-design.md` 管）。可行的等价形态：**请求照走 HTTP**（真过路由、真过图、真过 checkpointer），拿到 `thread_id` 后用 `graph.aget_state(_thread_cfg(tid))` 读回 `tool_inputs`，在那上面断言这两个字段——该文件里 `_install()` 已经返回 graph、`_thread_cfg()` 已经是现成的助手 |
+
+两处必须说清的边界，不要等到实现时才现场拍板：
+
+1. **形态是 pytest 内的 HTTP 测试，不是 curl 冒烟**。读 checkpoint 只能同进程做，一个 `curl` + 肉眼看 200 的冒烟**做不到**条件 ②。所以 ② 的落实物是一条测试，而不是一行 curl 输出。
+2. **这条测试会碰数据库**（`device_id` → 机型必须查库），而现有 `test_api_agent.py` 全用 `ForbiddenSessionFactory`（该文件 docstring 明写"Agent 图这条路径连库也不碰"）。新增的这一条用测试库工厂 + 桩 retriever，**它是有意的例外**：Agent 图在 1C 之后确实会经 Tool 碰库，那句 docstring 需要同步更新（改注释不是改断言，不违反上面的约束）。
+3. 如果将来真要把检索出处透出给 HTTP 调用方，那是**独立的契约变更**：要改 `AgentChatResponse` + `test_api_agent.py:68` 的键集合守卫 + `docs/http-endpoint-design.md`。已登记在 §14.6，1C 不做。
+
+**R4 的闸门为什么要有两侧**：原方案只写了失败侧（"没检索却答对 = FAIL"）。这不够——它分不清两种完全不同的失败：
+
+| 观察到的现象 | 只有失败侧闸门时 | 加上正向对照后 |
+|---|---|---|
+| 检索跑了、召回里有 §2、答案含 49.68 | PASS | PASS（**对照成立**：闸门在有真信号时不误伤） |
+| 检索跑了、召回里**没有** §2、答案却含 49.68 | FAIL | 归因为**数字来自 history 或模型常识**，即"检索没给对"→ 指向语料/检索侧（§12.12 的 B1/B2/QR） |
+| 检索跑了、召回里有 §2、答案**不**含 49.68 | FAIL | 归因为**模型算错了**（拿到规格表却减错）→ 指向 `ANALYSIS_SYSTEM_PROMPT` 与组装，**不该去改语料** |
+
+少了第二、三行的区分，"T3 不命中"这一个事实会同时支持两种相反修法，等于没有证据。所以闸门写成**三条**：失败侧（无检索而答案对 = FAIL）、正向对照（检索 + 召回含 §2 + 答案含 49.68 = PASS）、以及两者之间的**归因列**（召回里有没有 §2 必须单独落一列，不能只落一个 passed 布尔）。
+
+**附项：一处已授权的顺手修**（范围外修正，**单独 commit 且 message 单列**）：[chunker.py:68-81](../app/rag/chunker.py) 的 `parse_front_matter` 对 `synthetic` 缺失静默取 `False`，等于**把合成数据标成真实来源**，且与其自己的 docstring（"宁可对不合规的文件硬失败"）矛盾。裁定为 fail-open 缺陷、与 K-1 / K-3 同类，改缺失即 raise，配一条**能失败的**测试（去掉 `synthetic` 的一份最小语料 → 必须 raise）。`title` 缺失静默回落文件名这条**本次不动**：它的后果只是显示难看，不是把假数据当真。
+
+**仍被挡住的**：1C 的真机端到端跑（`--filter T3`）不在本轮授权内——本轮**零真机**，所有测试用桩 embedder 与桩 retriever。真机冒烟待实现完成后单独授权。
+
