@@ -1,7 +1,7 @@
 # Day 13：Phase 8 HITL 设计与 Step 2 实现
 
 > 状态：Step 1 设计已验收；Step 2 已按裁定 **N-7 B / D-1 H1 / D-2 / D-3 / D-4** 实现，
-> 全量 **432 passed / 0 failed**；按授权只 commit，不 push、不做冒烟。
+> 全量 **432 passed / 0 failed**；HTTP 冒烟已通过（2 请求、桩 LLM、0 真机），按授权 push。
 > 实现范围：`app/tools/control_tools.py`、`app/agent/{state,nodes,graph,prompts}.py`、
 > `app/schemas/agent.py`、`app/api/routes/agent.py`、`tests/test_hitl.py` 及既有守卫翻新。
 > **未动 `evals/`，未改 `route_after_risk_check`**（D-3 本批不改）。
@@ -805,6 +805,15 @@ Step 2 已按"先红后修"实现：先让 `tests/test_hitl.py` 在缺 `resume_a
    `/api/v1/devices/{device_id}/history`、`/api/v1/devices/{device_id}/health-summary`、
    `/api/v1/agent/chat`、`/api/v1/agent/confirm`、`/api/v1/agent/cancel`。
 
+**HTTP 冒烟（2026-10-23，2 次请求）**：真实 uvicorn + HTTP 端点，桩 LLM + 假 session，
+0 真机 API、0 DB。chat → `200 pending_confirmation / answer=null / errors=[] /
+pending 四键`；confirm → `200 ok / answer 含模拟说明 / pending=null /
+snapshot.history 长度 1`；analysis prompt 含 `simulated`、`dispatched_to_device`、
+`SIM-001`。第 3 次 confirm 未跑；409 由 `test_http_confirm_approve_completes_and_duplicate_returns_409`、
+`test_http_confirm_without_pending_returns_409`、
+`test_http_confirm_wrong_approval_id_returns_409` 与
+`test_http_chat_with_pending_returns_409_and_keeps_pending` 覆盖。
+
 ### 11.2.2 用户验收要求的四个补强守卫
 
 | # | 要求 | 实现 / 测试 |
@@ -854,7 +863,8 @@ Step 2 已按"先红后修"实现：先让 `tests/test_hitl.py` 在缺 `resume_a
 - G-1（鉴权）、G-2（审计载体）、G-3（并发锁）、G-4（MemorySaver 持久化）、
   G-5（exactly-once）、G-7（评测自动批准）、G-8（TTL）等见 §10。
 - **全量已绿**：PostgreSQL 恢复后 **432 passed, 0 failed, 0 skipped**；环境受限阶段的
-  295 passed / 133 errors 仅作过程记录。尚未 push，尚未做真机/HTTP 冒烟。
+  295 passed / 133 errors 仅作过程记录。HTTP 冒烟已通过（2 请求、桩 LLM、0 真机）；
+  尚未 push。
 
 ### 12.4 清单外差异（必须单列）
 
