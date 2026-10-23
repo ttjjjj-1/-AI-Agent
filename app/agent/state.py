@@ -38,6 +38,8 @@ class AgentState(TypedDict):
     """一次 Agent 运行的完整状态。只定义契约，不定义流转规则。
 
     user_input: 用户原始诉求，节点不得改写
+    user_id: 会话级用户标识（Day 14）：客户端自报，None = 匿名。turn_start 不重置；
+        None 时记忆 Tool no-op，不建 anonymous 共享桶。未鉴权（G-13）
     intent: 意图识别结果，未识别时为 None
     device_id: 从 user_input 解析出的目标设备数字 ID，未解析出时为 None
     plan: Planner 给出的**执行许可**（Day 6 起语义收窄）。executor 不再按它逐步执行，
@@ -71,6 +73,7 @@ class AgentState(TypedDict):
     """
 
     user_input: str
+    user_id: str | None
     intent: str | None
     device_id: int | None
     plan: list[str]
@@ -86,8 +89,11 @@ class AgentState(TypedDict):
     turn_boundaries: dict[str, int]
 
 
-def new_agent_state(user_input: str) -> AgentState:
+def new_agent_state(user_input: str, *, user_id: str | None = None) -> AgentState:
     """构造初始状态。
+
+    `user_id` 是会话级标识：由调用方在开新会话时传入，之后由 checkpoint 继承；
+    turn_start 不重置它。None = 匿名，记忆 Tool 会 no-op。
 
     五个 list 每次都必须新建：状态里的列表是可变的，若在模块级共享同一个对象，
     同进程内的多次运行会互相写入对方的 observations。turn_boundaries 同理每次
@@ -95,6 +101,7 @@ def new_agent_state(user_input: str) -> AgentState:
     """
     return AgentState(
         user_input=user_input,
+        user_id=user_id,
         intent=None,
         device_id=None,
         plan=[],

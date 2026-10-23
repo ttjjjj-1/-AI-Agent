@@ -89,7 +89,15 @@ def test_registry_generates_openai_tool_schemas():
         parameters = function["parameters"]
         assert parameters["type"] == "object"
         assert parameters["properties"]
-        assert parameters["required"]
+        # Day 14：`recall_preference(key=None)` 是合法的"全可选参数"工具，
+        # Pydantic 会省略 required；其余工具仍必须有必填参数，防止 schema
+        # 退化成"什么都能不填"。
+        required = parameters.get("required")
+        if function["name"] == "recall_preference":
+            assert required is None or required == []
+        else:
+            assert required, f"{function['name']} 必须有必填参数"
+        assert set(required or ()) <= set(parameters["properties"])
 
 
 def test_schema_does_not_leak_internal_docstrings():

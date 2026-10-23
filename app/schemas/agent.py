@@ -20,6 +20,11 @@ class AgentChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=MAX_MESSAGE_LENGTH)
     # 不带 = 开新会话；带 = 续用该会话。语义见 design Q2（ID 只能由服务端颁发）。
     thread_id: str | None = Field(default=None, pattern=THREAD_ID_PATTERN)
+    # Day 14：会话级用户标识，客户端自报、未鉴权（G-13）。长度 64 与 user_memory.user_id
+    # 列宽一致；字符集只防误用（日志/键空间噪声），不是安全边界。None = 匿名。
+    user_id: str | None = Field(
+        default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.@-]+$"
+    )
 
 
 class PendingConfirmation(BaseModel):

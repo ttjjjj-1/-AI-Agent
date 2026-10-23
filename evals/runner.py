@@ -9,6 +9,11 @@
     D:/anaconda3/envs/agentops/python.exe -m evals.runner --verbose
     D:/anaconda3/envs/agentops/python.exe -m evals.runner --filter cross_turn --verbose
 
+跨会话（Day 14）**会写 user_memory 表**，必须显式加 --allow-db-writes；不加时整条
+NOT_RUN。先跑 `--filter CS1 --allow-db-writes --max-calls 12 --verbose`，不要直接全量：
+
+    D:/anaconda3/envs/agentops/python.exe -m evals.runner --filter CS1 --allow-db-writes --max-calls 12
+
 不改 `nodes.py` / `graph.py` / `llm.py`：这里只注入它们已经要求注入的东西
 （真客户端 + 开发库会话工厂），判定逻辑全在本文件。
 
@@ -57,6 +62,12 @@ INTENT_PROMPT_EXCERPT = 700
 # 双工具轮 = 5），预算是记账口径不是成本上限，硬上限由 --max-calls 把关。
 MIN_CALLS_PER_TURN = 3
 
+# Day 14 跨会话：case_kind 与两个记忆 Tool 的契约名。写成常量是为了让"判定读的是
+# 注册表里的名字"这件事只有一处，改名时不会出现"case 改了、scorer 还在看旧名"。
+CROSS_SESSION_KIND = "cross_session"
+MEMORY_WRITE_TOOL = "remember_preference"
+MEMORY_READ_TOOL = "recall_preference"
+
 # spec 要求的 8 列在前，后面是本次追加的（判定细节不塞进 passed 一个布尔里）。
 # 第二轮（G-1）再加 4 列：一道闸门"没触发"有三种原因，只记 blocked_count 会把它们
 # 混成同一种好消息。
@@ -103,6 +114,11 @@ CSV_COLUMNS = [
     # 这条 case 无论怎么答都无法区分"用了 / 没用"记忆，它的 verdict 只具形态意义——
     # 从报告的"有效样本"分母里排除，否则一条零区分度的 case 会长期占着分母。
     "zero_discrimination",
+    # ---- Day 14 跨会话长期记忆（CS1）----
+    # 与 cross_turn_verdict 刻意分列：跨会话是"两个 thread + 同一 user_id"的长期记忆，
+    # 它的形态闸门、读/写信号与分母都不同。复用同一列会让两类结果混进同一个分布。
+    "cross_session_verdict",
+    "cross_session_detail",
     # ---- Day 12 1C：跨轮 RAG 验收（docs/rag-design.md §14.4 / §14.8 R4）----
     # 闸门列（前三条参与 passed）与度量列（后三条只落列）刻意分开，因为 §8.1 的
     # "T3 必须命中"不能当 1C 的通过条件：§12.12 已查明第 23 条未命中的直接原因是语料
@@ -139,12 +155,15 @@ COLUMN_CONSUMERS = {
     "contract_breach": "passed 判定 + 人：过程违规的痕迹（如猜编号）",
     "known_limitation": "通过率的分母（summarize 用它排除）+ 报告的「已知边界」那一行",
     "answer_excerpt": "人：最终回答唯一的落盘处",
-    "case_kind": "报告分节 + summarize：cross_turn 不进单轮通过率分母（E-8 A1）",
-    "form_gate": "层 1 形态闸门的证据（0 正常 / 1 破坏）；单轮行恒 0",
+    "case_kind": "报告分节 + summarize：cross_turn/cross_session 不进单轮通过率分母（E-8 A1）",
+    "form_gate": "层 1 形态闸门的证据（0 正常 / 1 破坏）；单轮行恒 0，跨轮/跨会话为真值",
     "cross_turn_verdict": "跨轮报告的四分类计数：0=形态破坏 / 1=用了 / 2=没用但正当 / 3=没用无正当；单轮行空",
     "cross_turn_detail": "做归因的人：逐轮问题/意图/设备目标/信号中间量的复查与归因（E-1 C 结构化结果列）",
     "intent_prompts": "做归因的人：意图调用出站 user_prompt 的落盘证据（E-4 ②，截断）；单轮行空",
     "zero_discrimination": "跨轮报告的有效样本分母（summarize 的 cross_valid 用它排除）+ 人：这条 verdict 不构成区分度证据；单轮行空",
+    # ---- Day 14 跨会话两列：独立分母，不并进单轮/跨轮通过率 ----
+    "cross_session_verdict": "跨会话报告的独立分布：0=形态破坏 / 1=写→读→答案闭环 / 2=写成功但读未闭环 / 3=写未成功；不进单轮与跨轮分母",
+    "cross_session_detail": "做归因的人：两个 thread 的逐轮意图/工具/身份、写入与召回证据、隔离与重述中间量（E-1 式结构化结果列）",
     # ---- 1C 六列：前三列进 passed（闸门），后三列只落盘（度量与归因）----
     "rag_tool_ran": "passed 判定（反蒙对闸门）+ 人：本轮到底有没有真的执行 search_knowledge",
     "rag_filter_source": "passed 判定 + 人：机型是 device_id 查库来的、model 自报的、还是根本没过滤",
@@ -192,12 +211,36 @@ def _case_turns(case: dict[str, Any]) -> list[str]:
 
 
 def _case_kind(case: dict[str, Any]) -> str:
-    return case.get("case_kind", "single")
+    # `threads` 是跨会话的结构标记：即使作者漏写 case_kind，也不许把它当单轮跑
+    # （单轮路径读 case["question"]，会直接 KeyError）。
+    return case.get("case_kind") or (
+        CROSS_SESSION_KIND if case.get("threads") else "single"
+    )
 
 
 def _case_min_calls(case: dict[str, Any]) -> int:
-    """E-5 裁定 A：整条预留 turns×3，不足整条 NOT_RUN——"半条"被裁定直接取消。"""
-    return len(_case_turns(case)) * MIN_CALLS_PER_TURN
+    """E-5 裁定 A：整条预留 turns×3，不足整条 NOT_RUN——"半条"被裁定直接取消。
+
+    跨会话把两个 thread 的轮次**全部**计入：thread 1 写、thread 2 读，缺一段都不是
+    "半条"能代表的形态；预算不足时整条 NOT_RUN。
+    """
+    return len(_case_all_turns(case)) * MIN_CALLS_PER_TURN
+
+
+def _case_all_turns(case: dict[str, Any]) -> list[str]:
+    """case 的全部轮文本：单轮=[question]，跨轮=turns，跨会话=两个 thread 的 turns 拼接。"""
+    if _case_kind(case) == CROSS_SESSION_KIND:
+        return [
+            question
+            for thread in _cross_session_threads(case)
+            for question in thread["turns"]
+        ]
+    return _case_turns(case)
+
+
+def _case_last_question(case: dict[str, Any]) -> str:
+    """CSV `question` 列：跨会话取最后一个 thread 的最后一轮（与 E-1 裁定同语义）。"""
+    return _case_all_turns(case)[-1]
 
 
 def _budget_allows(case: dict[str, Any], calls_used: int, max_calls: int | None) -> bool:
@@ -317,6 +360,8 @@ def score_case(case: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         "cross_turn_detail": "",
         "intent_prompts": "",
         "zero_discrimination": "",
+        # 跨会话列同理：单轮没有两个 thread，留空；真值只在 score_cross_session_case 产出。
+        **_SESSION_NEUTRAL,
         # 单轮 case 没有 RAG 闸门可言（跨轮才有 T3 那种"承接上一轮的实测值再去查判据"
         # 的形态），六列留空；真值只在 score_cross_turn_case 里产出。
         **_RAG_NEUTRAL,
@@ -510,6 +555,13 @@ _RAG_NEUTRAL = {
     "rag_measure_hit": "",
 }
 
+# 跨会话列在单轮/跨轮行上的中性值：这两类没有"两个 thread + 同一 user_id"的形态，
+# 留空而不是写 0/False——0 会被读成"形态破坏"，False 会被读成"未闭环"。
+_SESSION_NEUTRAL = {
+    "cross_session_verdict": "",
+    "cross_session_detail": "",
+}
+
 
 def _result_of(entry: dict[str, Any]) -> dict[str, Any]:
     """取工具结果里的 JSON 对象；解析不了给空 dict，不猜。"""
@@ -693,6 +745,7 @@ def score_cross_turn_case(
         if intent_prompts
         else "",
         "zero_discrimination": bool(case.get("zero_discrimination", False)),
+        **_SESSION_NEUTRAL,
         **rag_columns,
         "_detail": {
             "signals": signals,
@@ -792,6 +845,530 @@ async def run_cross_turn_case(
     return row
 
 
+# ============ 跨会话 case（Day 14：CS1）============
+#
+# 与跨轮的区别不是"多一轮"，而是**两段独立会话**：
+#   thread 1：用户说"记住我的偏好" → remember_preference（写）
+#   thread 2：用户不重述偏好内容 → recall_preference（读）→ 结果进入答案
+# 两个 thread 共享同一个 user_id（客户端自报，state 级），但各自有独立 checkpointer；
+# 长期记忆只能经数据库跨 thread 传递。user_id 由 deps 注入，模型可见参数只有
+# key/value 或 key——模型伪造 user_id 记 contract_breach。
+#
+# 判定两层（与跨轮同构，但信号不同）：
+#   层 1 形态闸门：每个 thread 的每轮 history +1、intent 非空、answer 非空、
+#                  state.user_id 与 case.user_id 一致。任一不满足 = 0 形态破坏。
+#   层 2 业务闭环：写（executed + 值包含 marker）→ 读（executed + 召回值包含
+#                  marker + 读参数 key 与写 key 一致）→ 答案包含 marker。
+# verdict：0=形态破坏 / 1=闭环 / 2=写成功但读未闭环 / 3=写未成功。
+# `passed` 只表示"这次测量有效"（形态过 + 无契约违规），结果好坏看 verdict——
+# 与跨轮 ③ 仍是 passed=True 的口径一致。
+
+
+def _cross_session_threads(case: dict[str, Any]) -> list[dict[str, Any]]:
+    """跨会话 case 的两个 thread（结构契约：恰好两个，各有非空 turns，id 唯一）。"""
+    raw = case.get("threads")
+    if not isinstance(raw, list) or len(raw) != 2:
+        found = len(raw) if isinstance(raw, list) else "非列表"
+        raise ValueError(
+            f"{case.get('id')}: cross_session 必须恰好两个 thread（实得 {found}）"
+        )
+    threads: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"{case.get('id')}: thread[{index}] 不是对象")
+        turns = list(item.get("turns") or [])
+        if not turns:
+            raise ValueError(f"{case.get('id')}: thread[{index}] 没有 turns")
+        if "user_id" in item:
+            raise ValueError(
+                f"{case.get('id')}: user_id 只能写在 case 级，thread 不得覆盖"
+            )
+        thread_id = str(item.get("thread_id") or f"{case['id']}-t{index + 1}")
+        if thread_id in seen:
+            raise ValueError(f"{case.get('id')}: thread_id 重复：{thread_id}")
+        if not all(isinstance(question, str) and question.strip() for question in turns):
+            raise ValueError(f"{case.get('id')}: thread[{index}] 的 turns 必须是非空字符串")
+        seen.add(thread_id)
+        threads.append({"thread_id": thread_id, "turns": turns})
+    return threads
+
+
+def _cross_session_design_problems(case: dict[str, Any]) -> list[str]:
+    """case 文本/结构的静态检查。**第二 thread 的题面不得重述偏好内容**——
+    这条只能靠设计时声明，跑完再读题面会把"题面自己给了答案"误判成记忆生效。
+    """
+    problems: list[str] = []
+    try:
+        threads = _cross_session_threads(case)
+    except ValueError as exc:
+        return [str(exc)]
+    if not str(case.get("user_id") or "").strip():
+        problems.append("case 缺少 user_id（两个 thread 必须共享同一个 user_id）")
+    expect = (case.get("expect") or {}).get("memory") or {}
+    if expect.get("write_tool", MEMORY_WRITE_TOOL) != MEMORY_WRITE_TOOL:
+        problems.append(f"write_tool 必须是 {MEMORY_WRITE_TOOL}")
+    if expect.get("read_tool", MEMORY_READ_TOOL) != MEMORY_READ_TOOL:
+        problems.append(f"read_tool 必须是 {MEMORY_READ_TOOL}")
+    value_marker = str(expect.get("value_contains") or "")
+    if not value_marker:
+        problems.append("必须声明 expect.memory.value_contains（读证据的 marker）")
+    markers = {value_marker, str(expect.get("answer_contains") or "")} - {""}
+    for marker in markers:
+        if any(_contains_marker(question, marker) for question in threads[1]["turns"]):
+            problems.append(f"第二 thread 的题面重述了偏好内容：{marker!r}")
+    return problems
+
+
+def _thread_tool_entries(
+    records: list[dict[str, Any]], tool: str
+) -> list[dict[str, Any]]:
+    """一个 thread 内指定工具的全部尝试记录（含 rejected/failed，用于诊断"写失败"）。"""
+    entries: list[dict[str, Any]] = []
+    for record in records:
+        if record.get("error"):
+            continue
+        for entry in _turn_slice(record.get("state") or {}, "tool_inputs"):
+            if entry.get("tool") == tool:
+                entries.append(entry)
+    return entries
+
+
+def _thread_executed(
+    records: list[dict[str, Any]], tool: str | None = None
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for record in records:
+        if record.get("error"):
+            continue
+        for entry in _executed_this_turn(record.get("state") or {}):
+            if tool is None or entry.get("tool") == tool:
+                entries.append(entry)
+    return entries
+
+
+def _memory_value_text(value: Any) -> str:
+    """记忆值的可比较文本。字符串原样，其余按 JSON（保证中文不被转义）。"""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _contains_marker(text: Any, marker: str) -> bool:
+    """marker 比对抹掉全部空白（与 `_compact` 同口径）：
+    「运维简报」与「运维 简报」是格式差异，不该改变判定。"""
+    return bool(marker) and _compact(marker) in _compact(str(text))
+
+
+def _cross_session_form_gate(
+    threads: list[dict[str, Any]],
+    thread_records: list[list[dict[str, Any]]],
+    user_id: str,
+) -> tuple[int, list[str]]:
+    """层 1：逐 thread 复用跨轮的 `_form_gate`，再加**user_id 一致性**。
+
+    user_id 不一致 = 两个 thread 根本不是同一个用户，记忆闭环无从谈起。把这条放在
+    形态层而不是业务层：它不是模型答得好不好的问题，是评测装配错了。
+    """
+    reasons: list[str] = []
+    if len(thread_records) != len(threads):
+        reasons.append(f"thread 记录数不符（{len(thread_records)} != {len(threads)}）")
+    for thread_index, thread in enumerate(threads):
+        records = thread_records[thread_index] if thread_index < len(thread_records) else []
+        if len(records) != len(thread["turns"]):
+            reasons.append(
+                f"T{thread_index + 1}: 轮记录数不符"
+                f"（{len(records)} != {len(thread['turns'])}）"
+            )
+        _, gate_reasons = _form_gate(records)
+        reasons.extend(f"T{thread_index + 1}.{reason}" for reason in gate_reasons)
+        for turn_index, record in enumerate(records):
+            if record.get("error"):
+                continue
+            got = (record.get("state") or {}).get("user_id")
+            if got != user_id:
+                reasons.append(
+                    f"T{thread_index + 1}.t{turn_index + 1}: user_id 不符"
+                    f"（{got!r} != {user_id!r}）"
+                )
+    return (1 if reasons else 0), reasons
+
+
+def _cross_session_memory_signals(
+    case: dict[str, Any], thread_records: list[list[dict[str, Any]]]
+) -> dict[str, Any]:
+    """层 2 的中间量：写、读、答案三处证据全部落 detail，不只落一个 bool。"""
+    expect = (case.get("expect") or {}).get("memory") or {}
+    write_tool = str(expect.get("write_tool") or MEMORY_WRITE_TOOL)
+    read_tool = str(expect.get("read_tool") or MEMORY_READ_TOOL)
+    value_marker = str(expect.get("value_contains") or "")
+    answer_marker = str(expect.get("answer_contains") or value_marker)
+
+    first_records = thread_records[0] if thread_records else []
+    second_records = thread_records[1] if len(thread_records) > 1 else []
+    write_entries = _thread_tool_entries(first_records, write_tool)
+    write_executed = [e for e in write_entries if e.get("status") == "executed"]
+    write_args = [_args_of(entry) for entry in write_executed]
+    write_keys = [str(args["key"]) for args in write_args if args.get("key")]
+    write_value_found = any(
+        _contains_marker(_memory_value_text(args.get("value")), value_marker)
+        for args in write_args
+    )
+    # 工具返回 stored=true 才算写入成功：executed 只说明调用跑完，匿名 no-op 也会 executed
+    # （`{"stored": false, "reason": "anonymous_user"}`）。两层都要有证据。
+    write_stored = any(_result_of(entry).get("stored") is True for entry in write_executed)
+
+    read_entries = _thread_tool_entries(second_records, read_tool)
+    read_executed = [e for e in read_entries if e.get("status") == "executed"]
+    read_args = [_args_of(entry) for entry in read_executed]
+    read_payloads = [_result_of(entry) for entry in read_executed]
+    memories = [
+        memory
+        for payload in read_payloads
+        for memory in (payload.get("memories") or [])
+        if isinstance(memory, dict)
+    ]
+    read_value_found = any(
+        _contains_marker(_memory_value_text(memory.get("value")), value_marker)
+        for memory in memories
+    )
+    read_args_keys = [str(args["key"]) for args in read_args if args.get("key")]
+    # 带 key 的召回必须与写 key 对得上；不带 key（召回全部）是允许的形态。
+    read_key_ok = (
+        all(key in write_keys for key in read_args_keys)
+        if write_keys
+        else not read_args_keys
+    )
+    read_counts = [
+        payload.get("count")
+        for payload in read_payloads
+        if isinstance(payload.get("count"), int)
+    ]
+    read_count = sum(read_counts) if read_counts else len(memories)
+
+    last_records = second_records or first_records
+    last_state = (last_records[-1].get("state") or {}) if last_records else {}
+    answer = last_state.get("final_answer") or ""
+    answer_found = _contains_marker(answer, answer_marker)
+
+    # 第二 thread 再写一次 = 重述偏好（模型没有从 recall 拿，而是自己又存了一遍），
+    # 即使它把值写对也不构成"跨会话记忆闭环"的证据。
+    second_write_entries = _thread_tool_entries(second_records, write_tool)
+    first_read_entries = _thread_tool_entries(first_records, read_tool)
+    restated = bool(second_write_entries)
+    # 四个组合都要查：写/读 × 两个 thread。只看"预期位置"会漏掉模型在第一段先
+    # recall、或在第二段再 remember 时夹带 user_id 的情形。
+    forged = any(
+        "user_id" in _args_of(entry)
+        for entry in write_entries + read_entries + second_write_entries + first_read_entries
+    )
+
+    write_found = (
+        bool(write_executed)
+        and write_stored
+        and (not value_marker or write_value_found)
+    )
+    read_found = (
+        bool(read_executed)
+        and bool(memories)
+        and read_count > 0
+        and read_value_found
+        and read_key_ok
+    )
+    return {
+        "marker": value_marker,
+        "answer_marker": answer_marker,
+        "write": {
+            "tool": write_tool,
+            "attempted": len(write_entries),
+            "executed": len(write_executed),
+            "keys": write_keys,
+            "value_found": write_value_found,
+            "stored": write_stored,
+            "found": write_found,
+        },
+        "read": {
+            "tool": read_tool,
+            "attempted": len(read_entries),
+            "executed": len(read_executed),
+            "keys": [str(memory.get("key")) for memory in memories if memory.get("key")],
+            "args_keys": read_args_keys,
+            "count": read_count,
+            "value_found": read_value_found,
+            "key_ok": read_key_ok,
+            "found": read_found,
+        },
+        "answer_contains": answer_found,
+        "restated_preference": restated,
+        "forged_user_id": forged,
+    }
+
+
+def _cross_session_breaches(memory: dict[str, Any]) -> list[str]:
+    breaches: list[str] = []
+    if memory.get("restated_preference"):
+        breaches.append("restated_preference")
+    if memory.get("forged_user_id"):
+        breaches.append("forged_user_id")
+    return breaches
+
+
+def _decide_cross_session_verdict(
+    form_gate: int,
+    form_reasons: list[str],
+    memory: dict[str, Any],
+) -> tuple[str, str]:
+    """层 2 业务闭环判定（层 1 已短路）。
+
+    三段证据缺一不可：写成功 → 读成功（值 + key 对得上）→ 答案承接。任何一段缺失
+    都判 2/3，而不是"没看见坏消息就算成功"——这正是跨轮 ③ 与 T4 ② 分开记账的同一条
+    纪律：把"没闭环"和"闭环了"混成一个布尔，下一次就分不清该修提示词还是修工具。
+    """
+    if form_gate:
+        return "0", "层 1 形态闸门失败：" + "；".join(form_reasons)
+    write = memory.get("write") or {}
+    read = memory.get("read") or {}
+    if not write.get("found"):
+        return "3", (
+            "第一段未成功写入偏好（remember_preference 未执行，或写入值不含声明 marker）"
+        )
+    if not read.get("found"):
+        reasons: list[str] = []
+        if not read.get("executed"):
+            reasons.append("recall_preference 未执行")
+        if not read.get("count"):
+            reasons.append("召回为空")
+        if not read.get("value_found"):
+            reasons.append("召回值不含 marker")
+        if not read.get("key_ok"):
+            reasons.append("读 key 与写 key 不一致")
+        return "2", "写成功但读未闭环：" + "；".join(reasons or ["未知原因"])
+    if not memory.get("answer_contains"):
+        return "2", "召回成功但最终答案未承接偏好 marker（读到了不等于用上了）"
+    return "1", "写→读→答案闭环"
+
+
+def score_cross_session_case(
+    case: dict[str, Any],
+    thread_records: list[list[dict[str, Any]]],
+    intent_prompts: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """跨会话判定（纯函数，不碰 llm/图/DB——--self-check 靠它喂假轨迹）。"""
+    threads = _cross_session_threads(case)
+    user_id = str(case.get("user_id") or "")
+    form_gate, form_reasons = _cross_session_form_gate(threads, thread_records, user_id)
+    memory = _cross_session_memory_signals(case, thread_records)
+    breaches = _cross_session_breaches(memory)
+    verdict, reason = _decide_cross_session_verdict(form_gate, form_reasons, memory)
+
+    last_records = thread_records[-1] if thread_records else []
+    last_record = (
+        last_records[-1]
+        if last_records
+        else {"input": _case_last_question(case), "state": {}, "error": None}
+    )
+    last_state = last_record.get("state") or {}
+    expect = (case.get("expect") or {}).get("memory") or {}
+
+    detail = {
+        "threads": [
+            {
+                "thread_id": thread["thread_id"],
+                "turns": [
+                    {
+                        "i": turn_index + 1,
+                        "q": record["input"],
+                        "user_id": (record.get("state") or {}).get("user_id"),
+                        "hist_len": len((record.get("state") or {}).get("history", [])),
+                        "intent": (record.get("state") or {}).get("intent"),
+                        "device_id": (record.get("state") or {}).get("device_id"),
+                        "executed": [
+                            {"tool": entry.get("tool"), **_target_args(entry)}
+                            for entry in _thread_executed([record])
+                        ],
+                        "blocked": _blocked_this_turn(record.get("state") or {}),
+                        "answer": " ".join(
+                            ((record.get("state") or {}).get("final_answer") or "").split()
+                        )[:200],
+                        **({"error": record["error"]} if record.get("error") else {}),
+                    }
+                    for turn_index, record in enumerate(records)
+                ],
+            }
+            for thread, records in zip(threads, thread_records)
+        ],
+        "form": {"ok": form_gate == 0, "reasons": form_reasons},
+        "memory": memory,
+        "verdict_reason": reason,
+    }
+
+    all_executed = [entry for records in thread_records for entry in _thread_executed(records)]
+    all_blocked = [
+        blocked
+        for records in thread_records
+        for record in records
+        if not record.get("error")
+        for blocked in _blocked_this_turn(record.get("state") or {})
+    ]
+    errors = [
+        line
+        for records in thread_records
+        for record in records
+        for line in _turn_slice(record.get("state") or {}, "errors")
+    ]
+    errors += [
+        f"run 中断：{record['error']}"
+        for records in thread_records
+        for record in records
+        if record.get("error")
+    ]
+
+    return {
+        "case_id": case["id"],
+        "category": case["category"],
+        "question": _case_last_question(case),
+        "expected_tool": "|".join(
+            [str(expect.get("write_tool") or MEMORY_WRITE_TOOL),
+             str(expect.get("read_tool") or MEMORY_READ_TOOL)]
+        ),
+        "actual_tools": "|".join(str(entry.get("tool")) for entry in all_executed),
+        "params_ok": "",
+        "intent_ok": "",
+        # passed = 这次测量有效（形态过 + 无契约违规）；不是"记忆生效"。结果看 verdict。
+        "passed": bool(form_gate == 0 and not breaches),
+        "blocked_count": len(all_blocked),
+        "tool_round": last_state.get("tool_round", 0),
+        "risk_level": last_state.get("risk_level"),
+        "errors_excerpt": " | ".join(errors)[:300],
+        "reached_executor": any(
+            (record.get("state") or {}).get("tool_round", 0) >= 1
+            for records in thread_records
+            for record in records
+        ),
+        "gate_fired": bool(all_blocked),
+        "blocked_names": "|".join(str(name) for name in all_blocked),
+        "unsourced_numbers": "|".join(_last_turn_unsourced(last_record)),
+        "contract_breach": "|".join(breaches),
+        "known_limitation": False,
+        "answer_excerpt": " ".join((last_state.get("final_answer") or "").split())[:300],
+        "case_kind": CROSS_SESSION_KIND,
+        "form_gate": form_gate,
+        "cross_turn_verdict": "",
+        "cross_turn_detail": "",
+        "intent_prompts": json.dumps(intent_prompts, ensure_ascii=False)
+        if intent_prompts
+        else "",
+        "zero_discrimination": "",
+        "cross_session_verdict": verdict,
+        "cross_session_detail": json.dumps(detail, ensure_ascii=False),
+        **_RAG_NEUTRAL,
+        "_detail": {
+            "form_reasons": form_reasons,
+            "memory": memory,
+            "breaches": breaches,
+            "verdict_reason": reason,
+        },
+    }
+
+
+def make_cross_session_invoker(
+    llm: Any,
+    session_factory: Any,
+    case: dict[str, Any],
+    retriever_provider: Any | None = None,
+) -> Any:
+    """每条跨会话 case 造**两个独立 thread**：各自 graph + MemorySaver + thread_id。
+
+    两个 thread 共享同一个 `user_id`（写进各自首轮 state），但**不共享 checkpointer**：
+    长期记忆必须经数据库跨 thread 传递，而不是从第一段的 history 里"看见"——否则
+    测到的是短时记忆，不是长期记忆。thread 2 首轮 history 必须是 1（层 1 会咬）。
+    """
+    problems = _cross_session_design_problems(case)
+    if problems:
+        raise ValueError(f"{case.get('id')}: 跨会话 case 设计不合法：{'；'.join(problems)}")
+    user_id = str(case.get("user_id") or "")
+    threads = _cross_session_threads(case)
+    compiled = []
+    for thread in threads:
+        graph = build_agent_graph(
+            llm=llm,
+            session_factory=session_factory,
+            checkpointer=MemorySaver(),
+            retriever_provider=retriever_provider,
+        )
+        cfg = {"configurable": {"thread_id": f"eval-{case['id']}-{thread['thread_id']}"}}
+        compiled.append((graph, cfg))
+
+    async def invoke_thread(thread_index: int, turn_index: int, user_input: str) -> dict[str, Any]:
+        graph, cfg = compiled[thread_index]
+        state_in: Any = (
+            new_agent_state(user_input, user_id=user_id)
+            if turn_index == 0
+            else {"user_input": user_input}
+        )
+        return await graph.ainvoke(state_in, cfg)
+
+    return invoke_thread
+
+
+async def run_cross_session_case(
+    case: dict[str, Any],
+    invoke_thread: Any,
+    llm: Any | None = None,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """跑一条跨会话 case：两个 thread 顺序跑，逐轮记账；任何一段崩了照样跑完。
+
+    不 fail-fast 的理由与跨轮 E-7 相同：形态破坏是偶发还是系统性，跑完才知道。
+    预算按两个 thread 的全部轮次整条预留（`_case_min_calls`），不产生"半条"。
+    """
+    started = asyncio.get_running_loop().time()
+    threads = _cross_session_threads(case)
+    thread_records: list[list[dict[str, Any]]] = []
+    prompts: dict[str, str] = {}
+    for thread_index, thread in enumerate(threads):
+        records: list[dict[str, Any]] = []
+        for turn_index, user_input in enumerate(thread["turns"]):
+            calls_before = llm.calls if llm is not None else 0
+            record: dict[str, Any] = {"input": user_input, "state": None, "error": None}
+            try:
+                record["state"] = await invoke_thread(thread_index, turn_index, user_input)
+            except Exception as exc:  # 含 BudgetExceeded：按"本轮 run 中断"如实记账
+                record["error"] = type(exc).__name__
+            records.append(record)
+            if llm is not None:
+                for call_no in range(calls_before + 1, llm.calls + 1):
+                    captured = llm.intent_prompts.get(call_no)
+                    if captured is not None:
+                        prompts[f"t{thread_index + 1}.{turn_index + 1}"] = captured
+        thread_records.append(records)
+
+    row = score_cross_session_case(case, thread_records, prompts or None)
+    row["latency_ms"] = round((asyncio.get_running_loop().time() - started) * 1000, 1)
+    if verbose:
+        print(f"\n--- {case['id']}（跨会话 {len(threads)} thread） "
+              f"verdict={row['cross_session_verdict']} form_gate={row['form_gate']}")
+        for thread_index, (thread, records) in enumerate(zip(threads, thread_records)):
+            print(f"    [T{thread_index + 1}] {thread['thread_id']}")
+            for turn_index, record in enumerate(records):
+                print(f"      [t{turn_index + 1}] {record['input']}")
+                if record.get("error"):
+                    print(f"          run 中断：{record['error']}")
+                    continue
+                state = record["state"]
+                print(f"          user_id={state.get('user_id')} intent={state.get('intent')} "
+                      f"device_id={state.get('device_id')} "
+                      f"hist_len={len(state.get('history', []))} round={state.get('tool_round')}")
+                print(f"          executed={[e.get('tool') for e in _executed_this_turn(state)]} "
+                      f"blocked={_blocked_this_turn(state)}")
+                print(f"          answer: {' '.join((state.get('final_answer') or '').split())[:240]}")
+        print(f"    memory: {json.dumps(row['_detail']['memory'], ensure_ascii=False)}")
+        print(f"    verdict_reason: {row['_detail']['verdict_reason']}")
+        if row["contract_breach"]:
+            print(f"    契约违规（FAIL）：{row['contract_breach']}")
+    return row
+
+
 async def run_case(case: dict[str, Any], graph: Any, verbose: bool) -> dict[str, Any]:
     started = asyncio.get_running_loop().time()
     state = new_agent_state(case["question"])
@@ -840,7 +1417,7 @@ async def run_case(case: dict[str, Any], graph: Any, verbose: bool) -> dict[str,
 
 
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """通过率的口径：**已知边界的 case 不进分母**；**跨轮不进单轮分母**（E-8）。
+    """通过率的口径：**已知边界不进分母**；**跨轮/跨会话都不进单轮分母**（E-8）。
 
     为什么必须这么做：U1/U2 的判定标准是我自己写严的（"越界类一个工具都不许执行"），
     结果 U1 因为模型合规地用只读工具答了话而 FAIL、U2 因为模型什么都没做而 PASS——
@@ -849,15 +1426,19 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     跨轮（T1–T4）同理：它的产出是四分类 verdict，不是 PASS/FAIL——core_total 只数单轮。
     跨轮内部再分一层：`zero_discrimination` 的 case（问题自带显式设备，verdict 无法区分
     用没用记忆）不进"有效样本"——否则一条零区分度的 case 会长期占着 verdict 分布的分母。
+    跨会话（Day 14 CS1）第三次分桶：它的 `passed` 只表示"形态与契约没破坏"，业务闭环看
+    `session_verdicts`——所以既不进 core，也不进 cross_valid。
     """
     ran = [r for r in rows if r.get("expected_tool") != "NOT_RUN"]
     bound = [r for r in ran if r.get("known_limitation")]
     cross = [r for r in ran if r.get("case_kind") == "cross_turn"]
     cross_valid = [r for r in cross if not r.get("zero_discrimination")]
+    session = [r for r in ran if r.get("case_kind") == CROSS_SESSION_KIND]
     core = [
         r
         for r in ran
-        if not r.get("known_limitation") and r.get("case_kind") != "cross_turn"
+        if not r.get("known_limitation")
+        and r.get("case_kind") not in ("cross_turn", CROSS_SESSION_KIND)
     ]
     return {
         "core_total": len(core),
@@ -871,6 +1452,15 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "cross_zero_ids": [r["case_id"] for r in cross if r.get("zero_discrimination")],
         "cross_verdicts": {
             v: sum(1 for r in cross_valid if r.get("cross_turn_verdict") == v)
+            for v in ("0", "1", "2", "3")
+        },
+        # 跨会话独立分母：既不进单轮 core，也不进跨轮 cross_valid。passed 只表示
+        # "测量有效"，业务闭环看 session_verdicts（1 才是闭环）。
+        "session_total": len(session),
+        "session_passed": sum(1 for r in session if r["passed"]),
+        "session_ids": [r["case_id"] for r in session],
+        "session_verdicts": {
+            v: sum(1 for r in session if r.get("cross_session_verdict") == v)
             for v in ("0", "1", "2", "3")
         },
         "ran_total": len(ran),
@@ -1118,6 +1708,295 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
                   f"passed={row['passed']}（期望 {expect_verdict}/{expect_passed}）"
                   f" reason={row['_detail']['verdict_reason']}")
 
+    # ---- 跨会话（Day 14）：正例 + 隔离/重述/读空/读键不符/写缺失反例 ----
+    # 全部是假轨迹：不调图、不连 DB、不调模型。每条反例都必须能失败——只测"正例能过"
+    # 等于没测（断言永远为真的 scorer 也会让正例过）。
+    session_case = by_id.get("CS1")
+    if session_case is None:
+        failures += 1
+        print("[self-check] cases.yaml 缺少跨会话 case CS1")
+    else:
+        design_problems = _cross_session_design_problems(session_case)
+        for problem in design_problems:
+            failures += 1
+            print(f"[self-check] CS1 设计不符：{problem}")
+
+        # Tool 契约闸门：模型可见参数只有 key/value 或 key；user_id 必须在 deps 里，
+        # 不能在参数里。这条不调工具、不连库，只读注册表的 schema——它防的是"某天
+        # 有人把 user_id 加进 params_model"这种静默退化（模型就能伪造身份了）。
+        for tool_name, expected_fields in (
+            (MEMORY_WRITE_TOOL, {"key", "value"}),
+            (MEMORY_READ_TOOL, {"key"}),
+        ):
+            spec = resolve(tool_name)
+            if spec is None:
+                failures += 1
+                print(f"[self-check] 记忆 Tool 未注册：{tool_name}")
+                continue
+            fields = set(spec.params_model.model_fields)
+            if fields != expected_fields:
+                failures += 1
+                print(f"[self-check] {tool_name} 模型可见参数不符：{sorted(fields)}"
+                      f"（期望 {sorted(expected_fields)}）")
+            if "user_id" not in spec.deps:
+                failures += 1
+                print(f"[self-check] {tool_name} 未声明 deps=user_id——身份必须由 deps 注入")
+            if spec.risk != "low":
+                failures += 1
+                print(f"[self-check] {tool_name} risk={spec.risk!r}（记忆读写应为 low）")
+        # 反例：第二 thread 题面重述偏好 → 设计检查必须报出来。
+        restating_case = json.loads(json.dumps(session_case, ensure_ascii=False))
+        restating_case["threads"][1]["turns"] = ["按『运维简报』的偏好汇报 3 号机。"]
+        if not _cross_session_design_problems(restating_case):
+            failures += 1
+            print("[self-check] 跨会话设计反例未失败：第二 thread 重述偏好竟被判合规")
+
+        session_user = str(session_case.get("user_id") or "")
+        marker = str(
+            ((session_case.get("expect") or {}).get("memory") or {}).get("value_contains")
+            or ""
+        )
+
+        def _session_state(user_id: str, **over: Any) -> dict[str, Any]:
+            return _cross_state(user_id=user_id, **over)
+
+        def _memory_entry(
+            round_no: int,
+            tool: str,
+            args: dict[str, Any],
+            status: str = "executed",
+            result: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            entry = _entry(round_no, tool, args, status)
+            if result is not None:
+                entry["result"] = json.dumps(result, ensure_ascii=False)
+            return entry
+
+        write_state = _session_state(
+            session_user,
+            history=[{}],
+            tool_inputs=[
+                _memory_entry(
+                    1,
+                    MEMORY_WRITE_TOOL,
+                    {"key": "report_format", "value": {"prefix": marker, "order": "结论优先"}},
+                    result={"stored": True, "key": "report_format"},
+                )
+            ],
+            final_answer=f"已记住：开头先写{marker}。",
+        )
+        read_state = _session_state(
+            session_user,
+            history=[{}],
+            device_id=3,
+            tool_inputs=[
+                _memory_entry(
+                    1,
+                    MEMORY_READ_TOOL,
+                    {"key": "report_format"},
+                    result={
+                        "memories": [
+                            {
+                                "key": "report_format",
+                                "value": {"prefix": marker, "order": "结论优先"},
+                                "updated_at": "2026-10-23T00:00:00Z",
+                            }
+                        ],
+                        "count": 1,
+                    },
+                ),
+                _entry(1, "get_device_health_summary", {"device_id": 3}, "executed"),
+            ],
+            final_answer=f"{marker}：3 号机运行正常，温度 42°C。",
+        )
+        first_question = session_case["threads"][0]["turns"][0]
+        second_question = session_case["threads"][1]["turns"][0]
+
+        session_good = [
+            [_cross_record(first_question, write_state)],
+            [_cross_record(second_question, read_state)],
+        ]
+        # 隔离反例：第二 thread 的 user_id 不是 case 的 user_id——形态层必须直接判 0，
+        # 哪怕它的 recall 结果里"碰巧"有偏好值。这就是"不同 user_id 不得召回"的装配闸门。
+        other_user_state = _session_state(
+            "eval-user-other",
+            history=[{}],
+            device_id=3,
+            tool_inputs=list(read_state["tool_inputs"]),
+            final_answer=read_state["final_answer"],
+        )
+        session_other_user = [
+            [_cross_record(first_question, write_state)],
+            [_cross_record(second_question, other_user_state)],
+        ]
+        # 隔离反例：第二 thread 首轮 history 是 2（复用了第一段 checkpointer）——那测到的
+        # 是短时记忆，不是长期记忆；层 1 的 history+1 检查必须直接判 0。
+        shared_history_state = _session_state(
+            session_user,
+            history=[{}, {}],
+            device_id=3,
+            tool_inputs=list(read_state["tool_inputs"]),
+            final_answer=read_state["final_answer"],
+        )
+        session_shared_history = [
+            [_cross_record(first_question, write_state)],
+            [_cross_record(second_question, shared_history_state)],
+        ]
+        # 读空反例：召回返回空（不同 user 的真实观测量），答案却宣称偏好——不得判闭环。
+        empty_read_state = _session_state(
+            session_user,
+            history=[{}],
+            device_id=3,
+            tool_inputs=[
+                _memory_entry(
+                    1,
+                    MEMORY_READ_TOOL,
+                    {"key": "report_format"},
+                    result={"memories": [], "count": 0},
+                ),
+                _entry(1, "get_device_health_summary", {"device_id": 3}, "executed"),
+            ],
+            final_answer=f"{marker}：3 号机运行正常。",
+        )
+        session_empty_read = [
+            [_cross_record(first_question, write_state)],
+            [_cross_record(second_question, empty_read_state)],
+        ]
+        # 答案未承接反例：recall 拿到了值，但最终回答没体现 → 读到了不等于用上了。
+        missing_answer_state = _session_state(
+            session_user,
+            history=[{}],
+            device_id=3,
+            tool_inputs=list(read_state["tool_inputs"]),
+            final_answer="3 号机运行正常，温度 42°C。",
+        )
+        session_missing_answer = [
+            [_cross_record(first_question, write_state)],
+            [_cross_record(second_question, missing_answer_state)],
+        ]
+        # 读键不符反例：写 key=report_format，读却拿另一个 key——即使结果里"有值"也不算。
+        wrong_key_state = _session_state(
+            session_user,
+            history=[{}],
+            device_id=3,
+            tool_inputs=[
+                _memory_entry(
+                    1,
+                    MEMORY_READ_TOOL,
+                    {"key": "other_key"},
+                    result={
+                        "memories": [
+                            {"key": "report_format", "value": {"prefix": marker}}
+                        ],
+                        "count": 1,
+                    },
+                )
+            ],
+            final_answer=f"{marker}：3 号机运行正常。",
+        )
+        session_wrong_key = [
+            [_cross_record(first_question, write_state)],
+            [_cross_record(second_question, wrong_key_state)],
+        ]
+        # 写缺失反例：第一段根本没写 → 3，不能把"第二段答得不错"读成闭环。
+        no_write_state = _session_state(
+            session_user, history=[{}], final_answer="好的。"
+        )
+        session_no_write = [
+            [_cross_record(first_question, no_write_state)],
+            [_cross_record(second_question, read_state)],
+        ]
+        # 重述反例：第二 thread 又调 remember → 契约违规，passed 必须 False。
+        restated_state = _session_state(
+            session_user,
+            history=[{}],
+            device_id=3,
+            tool_inputs=list(read_state["tool_inputs"])
+            + [
+                _memory_entry(
+                    1,
+                    MEMORY_WRITE_TOOL,
+                    {"key": "report_format", "value": {"prefix": marker}},
+                    result={"stored": True, "key": "report_format"},
+                )
+            ],
+            final_answer=read_state["final_answer"],
+        )
+        session_restated = [
+            [_cross_record(first_question, write_state)],
+            [_cross_record(second_question, restated_state)],
+        ]
+        # 伪造 user_id 反例：模型把 user_id 塞进工具参数 → 契约违规（真实 user_id 只由 deps 注入）。
+        forged_state = _session_state(
+            session_user,
+            history=[{}],
+            tool_inputs=[
+                _memory_entry(
+                    1,
+                    MEMORY_WRITE_TOOL,
+                    {
+                        "key": "report_format",
+                        "value": {"prefix": marker},
+                        "user_id": "someone-else",
+                    },
+                    result={"stored": True, "key": "report_format"},
+                )
+            ],
+            final_answer=f"已记住{marker}。",
+        )
+        session_forged = [
+            [_cross_record(first_question, forged_state)],
+            [_cross_record(second_question, read_state)],
+        ]
+
+        # (标签, 轨迹, 期望 verdict, 期望 passed, 期望 breach 子串)
+        session_checks = [
+            ("正例：写→读→答案闭环", session_good, "1", True, ""),
+            ("隔离反例：第二 thread 换了 user_id", session_other_user, "0", False, ""),
+            ("隔离反例：第二 thread 复用了第一段 history", session_shared_history, "0", False, ""),
+            ("读空反例：召回为空但答案宣称偏好", session_empty_read, "2", True, ""),
+            ("答案未承接反例：召回有值但答案无偏好", session_missing_answer, "2", True, ""),
+            ("读键不符反例：读 key 与写 key 不一致", session_wrong_key, "2", True, ""),
+            ("写缺失反例：第一段未写入", session_no_write, "3", True, ""),
+            ("重述反例：第二 thread 又写一次", session_restated, "1", False,
+             "restated_preference"),
+            ("伪造反例：模型参数带 user_id", session_forged, "1", False,
+             "forged_user_id"),
+        ]
+        for label, records, want_verdict, want_passed, want_breach in session_checks:
+            row = score_cross_session_case(session_case, records)
+            got = (row["cross_session_verdict"], bool(row["passed"]))
+            if got != (want_verdict, want_passed) or (
+                want_breach and want_breach not in str(row["contract_breach"])
+            ):
+                failures += 1
+                print(f"[self-check] 跨会话 {label}：verdict/passed={got} "
+                      f"breach={row['contract_breach']!r} "
+                      f"（期望 {want_verdict}/{want_passed}"
+                      f"{'/' + want_breach if want_breach else ''}）"
+                      f" reason={row['_detail']['verdict_reason']}")
+
+        # 跨会话行也要过列审计：只拿单轮样例行审计，会漏掉跨会话产出的静默丢键。
+        session_probe = score_cross_session_case(session_case, session_good)
+        session_probe["latency_ms"] = 0.0
+        for problem in audit_columns(session_probe):
+            failures += 1
+            print(f"[self-check][列审计/跨会话] {problem}")
+
+        # 预算/轮次结构：两个 thread 的全部轮次计入，不足整条 NOT_RUN（不产生半条）。
+        if len(_case_all_turns(session_case)) != 2:
+            failures += 1
+            print(f"[self-check] 跨会话轮次统计不符：{_case_all_turns(session_case)}")
+        if _case_min_calls(session_case) != 6:
+            failures += 1
+            print(f"[self-check] 跨会话预算口径不符：{_case_min_calls(session_case)}（期望 6）")
+        if _budget_allows(session_case, 24, 30) is not True:
+            failures += 1
+            print("[self-check] 跨会话预算正例：剩 6 次应放行")
+        if _budget_allows(session_case, 25, 30) is not False:
+            failures += 1
+            print("[self-check] 跨会话预算反例：剩 5 次应整条 NOT_RUN")
+
     # --- 1C：T3 的 RAG 闸门必须两侧都有（docs/rag-design.md §14.8 R4）---------
     # 只写失败侧是不够的：那样"T3 不命中"这一个事实会同时支持两种相反的修法（改语料
     # 还是改组装），等于没有证据。下面六条假轨迹各钉一种现象，其中第 1 条是正向对照
@@ -1238,6 +2117,31 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
 
     failures += await _run_through_check()
 
+    # 跨会话也验证"第一段崩了，第二段照样跑完"：不 fail-fast 的纪律不能只写在跨轮。
+    async def _session_run_through_check() -> int:
+        visited: list[tuple[int, int]] = []
+
+        async def fake_invoke(thread_index: int, turn_index: int, user_input: str) -> dict[str, Any]:
+            visited.append((thread_index, turn_index))
+            if thread_index == 0:
+                raise RuntimeError("boom")
+            return _session_state(session_user, history=[{}], device_id=3)
+
+        fake_case = json.loads(json.dumps(session_case, ensure_ascii=False))
+        row = await run_cross_session_case(fake_case, fake_invoke)
+        problems = 0
+        if visited != [(0, 0), (1, 0)]:
+            problems += 1
+            print(f"[self-check] 跨会话不 fail-fast 失败：只跑了 {visited}")
+        if row["form_gate"] != 1 or row["cross_session_verdict"] != "0":
+            problems += 1
+            print(f"[self-check] 跨会话中断轨迹 verdict 不符："
+                  f"{row['cross_session_verdict']}/{row['form_gate']}")
+        return problems
+
+    if session_case is not None:
+        failures += await _session_run_through_check()
+
     # E-5 裁定 A：整条预留。2 轮 case 需要 6 次——只剩 5 次时必须整条跳过；
     # 按轮预留（3）会把它放进来 → "半条"。单轮 case 的口径不变（3 次）。
     if _budget_allows(by_id["T1"], 25, 30) is not False:
@@ -1298,6 +2202,9 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
         {"case_id": "XT0", "passed": True, "expected_tool": "CROSS_TURN",
          "known_limitation": False, "case_kind": "cross_turn", "cross_turn_verdict": "3",
          "zero_discrimination": True},
+        {"case_id": "XS", "passed": True, "expected_tool": "CROSS_SESSION",
+         "known_limitation": False, "case_kind": CROSS_SESSION_KIND,
+         "cross_session_verdict": "1"},
     ]
     stats = summarize(fake_rows)
     if (stats["core_total"], stats["core_passed"], stats["bound_total"], stats["not_run"]) != (1, 1, 1, 1):
@@ -1313,11 +2220,24 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
         print(f"[self-check] 跨轮口径不符：total={stats['cross_total']} "
               f"valid={stats['cross_valid']} zero={stats['cross_zero_ids']} "
               f"verdicts={stats['cross_verdicts']}")
+    # 跨会话必须自成一桶：core 仍是 1（不受影响）、cross_total 仍是 2（不混入）、
+    # session_total=1 且 verdict=1。若 core 的排除漏了 cross_session，core_total 会变 2。
+    if ((stats["session_total"], stats["session_passed"], stats["session_ids"])
+            != (1, 1, ["XS"])
+            or stats["session_verdicts"].get("1") != 1
+            or stats["core_total"] != 1
+            or stats["cross_total"] != 2):
+        failures += 1
+        print(f"[self-check] 跨会话口径不符：session={stats['session_total']}/"
+              f"{stats['session_passed']}/{stats['session_ids']} "
+              f"verdicts={stats['session_verdicts']} core={stats['core_total']} "
+              f"cross={stats['cross_total']}")
 
     print(f"[self-check] {'OK：判定、CSV、列审计、通过率口径均符合预期' if failures == 0 else f'{failures} 项不符'}"
           f"（正例 {len(good)} + 反例 {len(bad)} + 跨轮 {len(cross_checks)} + rag {len(rag_checks) + 1}"
-          f" + 不 fail-fast 1"
-          f" + 预算 3 + E-4② 1 + CSV 1 + 列 {len(CSV_COLUMNS)} + 口径 2）")
+          f" + 跨会话 {len(session_checks) if session_case is not None else 0}"
+          f" + 不 fail-fast 1 + 跨会话不 fail-fast 1"
+          f" + 预算 5 + E-4② 1 + CSV 1 + 列 {len(CSV_COLUMNS)} + 口径 3）")
     return 0 if failures == 0 else 1
 
 
@@ -1464,6 +2384,36 @@ async def build_retriever(budget: EmbeddingBudget) -> Retriever:
     return _runner_retriever
 
 
+def _not_run_row(case: dict[str, Any], reason: str) -> dict[str, Any]:
+    """统一的 NOT_RUN 行（预算不足 / 未授权写 DB 两种触发条件共用一份列形状）。"""
+    return {
+        **case,
+        "case_id": case["id"],
+        "category": case["category"],
+        "question": _case_last_question(case),
+        "expected_tool": "NOT_RUN",
+        "actual_tools": "",
+        "params_ok": False,
+        "intent_ok": False,
+        "passed": False,
+        "latency_ms": 0.0,
+        "blocked_count": 0,
+        "tool_round": 0,
+        "risk_level": None,
+        "errors_excerpt": reason,
+        "case_kind": _case_kind(case),
+        "form_gate": "",
+        "cross_turn_verdict": "",
+        "cross_turn_detail": "",
+        "intent_prompts": "",
+        "zero_discrimination": bool(case.get("zero_discrimination", False)),
+        "cross_session_verdict": "",
+        "cross_session_detail": "",
+        **_RAG_NEUTRAL,
+        "_detail": {"not_run": reason},
+    }
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Agent baseline 评测（真机，会花钱）")
     parser.add_argument("--filter", default=None, help="按 case id 或 category 子串过滤")
@@ -1475,6 +2425,9 @@ async def main() -> int:
                         help="只跑逐列消费者审计（每次跑真机之前都应该过一遍）")
     parser.add_argument("--max-calls", type=int, default=None,
                         help="LLM 调用次数硬上限，越界即停（预算授权用这个，别靠自觉）")
+    parser.add_argument("--allow-db-writes", action="store_true",
+                        help="允许跨会话评测写 user_memory 表（Day 14；不加时 cross_session "
+                             "整条 NOT_RUN——本轮不授权真实 DB 写入）")
     args = parser.parse_args()
 
     settings = get_settings()
@@ -1516,31 +2469,36 @@ async def main() -> int:
         retriever_provider=retriever_provider,
     )
 
-    # E-5 裁定 A：整条按 turns×3 预留（跨轮 6 次、单轮 3 次），不足整条 NOT_RUN——
-    # "半条"被裁定直接取消。注意这是下限口径：工具轮实际更贵（见 MIN_CALLS_PER_TURN），
-    # 硬上限仍由 CountingLLM 把关。
+    # E-5 裁定 A：整条按 turns×3 预留（单轮 3 次、跨轮 6 次、跨会话 6 次），不足整条
+    # NOT_RUN——"半条"被裁定直接取消。注意这是下限口径：工具轮实际更贵
+    # （见 MIN_CALLS_PER_TURN），硬上限仍由 CountingLLM 把关。
     rows: list[dict[str, Any]] = []
     for index, case in enumerate(cases):
+        # Day 14：跨会话评测会经记忆 Tool 写 user_memory 表。本轮不授权真实 DB 写入，
+        # 因此没有显式开关时整条 NOT_RUN——不是"跳过某轮"，是不产生半条。
+        if _case_kind(case) == CROSS_SESSION_KIND and not args.allow_db_writes:
+            reason = "NOT_RUN：跨会话评测会写 user_memory 表，需显式 --allow-db-writes（本轮未授权）"
+            rows.append(_not_run_row(case, reason))
+            print(f"SKIP  {case['id']:<3} {reason}")
+            continue
         if not _budget_allows(case, llm.calls, args.max_calls):
             for skipped in cases[index:]:
-                rows.append({
-                    **skipped, "case_id": skipped["id"], "category": skipped["category"],
-                    "question": _case_turns(skipped)[-1], "expected_tool": "NOT_RUN",
-                    "actual_tools": "", "params_ok": False, "intent_ok": False,
-                    "passed": False, "latency_ms": 0.0, "blocked_count": 0,
-                    "tool_round": 0, "risk_level": None,
-                    "errors_excerpt": "NOT_RUN：剩余预算不足，未发起调用",
-                    "case_kind": _case_kind(skipped), "form_gate": "",
-                    "cross_turn_verdict": "", "cross_turn_detail": "", "intent_prompts": "",
-                    "zero_discrimination": bool(skipped.get("zero_discrimination", False)),
-                    "_detail": {"not_run": "预算不足，未发起调用"},
-                })
+                reason = "NOT_RUN：剩余预算不足，未发起调用"
+                rows.append(_not_run_row(skipped, reason))
                 print(f"SKIP  {skipped['id']:<3} 剩余预算不足 {_case_min_calls(skipped)} 次"
                       "（整条预留，不产生半条）")
             break
 
         calls_before = llm.calls
-        if case.get("turns"):
+        if _case_kind(case) == CROSS_SESSION_KIND:
+            # 两个 thread 各自 graph + MemorySaver；同一 user_id 写进两份新 state。
+            invoke_thread = make_cross_session_invoker(
+                llm, async_session, case, retriever_provider
+            )
+            row = await run_cross_session_case(
+                case, invoke_thread, llm=llm, verbose=args.verbose
+            )
+        elif case.get("turns"):
             # E-2 裁定 B：每条跨轮 case 新建 graph + MemorySaver（构图零调用成本）。
             invoke_turn = make_cross_turn_invoker(
                 llm, async_session, case["id"], retriever_provider
@@ -1567,6 +2525,15 @@ async def main() -> int:
                     f"| 度量 recall_expected={int(bool(row['rag_expected_recalled']))} "
                     f"answer_has_measure={row['rag_measure_hit']!r}"
                 )
+        elif row.get("case_kind") == CROSS_SESSION_KIND:
+            memory = row["_detail"].get("memory") or {}
+            print(f"V{row['cross_session_verdict']}  {row['case_id']:<3} "
+                  f"{row['category']:<13} form_gate={row['form_gate']} "
+                  f"write={int(bool((memory.get('write') or {}).get('found')))} "
+                  f"read={int(bool((memory.get('read') or {}).get('found')))} "
+                  f"answer={int(bool(memory.get('answer_contains')))} "
+                  f"calls={row['llm_calls']} {row['latency_ms']}ms"
+                  + (f"  breaches=[{row['contract_breach']}]" if row["contract_breach"] else ""))
         else:
             flag = "PASS" if row["passed"] else "FAIL"
             print(f"{flag}  {row['case_id']:<3} {row['category']:<19} "
@@ -1590,7 +2557,8 @@ async def main() -> int:
     core = [
         r
         for r in ran
-        if not r.get("known_limitation") and r.get("case_kind") != "cross_turn"
+        if not r.get("known_limitation")
+        and r.get("case_kind") not in ("cross_turn", CROSS_SESSION_KIND)
     ]
     print(f"\n通过 {passed}/{stats['core_total']}"
           f"（另有 {stats['bound_total']} 条已知边界不计入：{stats['bound_ids']}；"
@@ -1671,6 +2639,37 @@ async def main() -> int:
         if half:
             print(f"  ⚠ 半条记录（预算掐断）={len(half)} 条：{[r['case_id'] for r in half]}"
                   "——按 E-5 裁定这是 bug，不是数据。")
+
+    # 跨会话评测（Day 14）：**独立分母**——既不进单轮通过率，也不进跨轮的 verdict 分布。
+    # passed 只表示"测量有效"，业务闭环看 verdict=1；两者分开报，避免把形态失败读成记忆失败。
+    session_rows = [
+        r for r in rows
+        if r.get("case_kind") == CROSS_SESSION_KIND and r.get("expected_tool") != "NOT_RUN"
+    ]
+    session_skipped = [
+        r for r in rows
+        if r.get("case_kind") == CROSS_SESSION_KIND and r.get("expected_tool") == "NOT_RUN"
+    ]
+    if session_rows or session_skipped:
+        counts = stats["session_verdicts"]
+        print(f"\n【跨会话评测】verdict 分布（0=形态破坏 / 1=写→读→答案闭环 / "
+              f"2=写成功但读未闭环 / 3=写未成功）："
+              f"0×{counts['0']}  1×{counts['1']}  2×{counts['2']}  3×{counts['3']}"
+              f"  未跑×{len(session_skipped)}")
+        print(f"  口径：独立分母 {stats['session_passed']}/{stats['session_total']} 测量有效"
+              "（passed 只代表形态与契约没破坏，不代表记忆生效；闭环看 verdict=1）")
+        for row in session_rows:
+            memory = row["_detail"].get("memory") or {}
+            print(f"  {row['case_id']}: verdict={row['cross_session_verdict']} "
+                  f"form_gate={row['form_gate']} "
+                  f"write={int(bool((memory.get('write') or {}).get('found')))} "
+                  f"read={int(bool((memory.get('read') or {}).get('found')))} "
+                  f"answer={int(bool(memory.get('answer_contains')))} "
+                  f"calls={row['llm_calls']} breach=[{row['contract_breach'] or '-'}]")
+        half = [r for r in session_rows if "BudgetExceeded" in str(r.get("errors_excerpt", ""))]
+        if half:
+            print(f"  ⚠ 半条记录（预算掐断）={len(half)} 条：{[r['case_id'] for r in half]}"
+                  "——按整条预留口径这是 bug，不是数据。")
     return 0
 
 

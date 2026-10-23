@@ -1,7 +1,7 @@
 """Agent HTTP 端点：chat + confirm + cancel。
 
 薄路由（AGENTS.md §4 规则 6）：参数校验在 Pydantic，业务判定在图与 Service。
-本文件只做三件事——选首轮输入还是续轮输入、检查 pending / 组装响应。
+本文件只做四件事——选首轮输入还是续轮输入、检查会话归属、检查 pending、组装响应。
 
 HITL 的三条硬规则：
 - pending 只认 `snapshot.interrupts`，不认 `next`（N-9 证伪，docs/hitl-design.md §1）；
@@ -84,11 +84,22 @@ def _pending_conflict(pending: PendingConfirmation) -> HTTPException:
     )
 
 
+def _user_conflict() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": "user_id_mismatch",
+            "message": "user_id 与该会话已记录的归属不一致；省略 user_id 沿用原会话，或开新会话",
+        },
+    )
+
+
 @router.post("/chat", response_model=AgentChatResponse)
 async def chat(request: AgentChatRequest, graph: AgentGraph) -> AgentChatResponse:
     if request.thread_id is None:
         thread_id = uuid4().hex
-        graph_input: dict = new_agent_state(request.message)
+        # user_id 只在开新会话时写入；之后由 checkpoint 继承（turn_start 不重置）。
+        graph_input: dict = new_agent_state(request.message, user_id=request.user_id)
     else:
         thread_id = request.thread_id
         # 先检查再调用：provided-but-unknown 直接 404；有 pending 直接 409。
@@ -97,6 +108,12 @@ async def chat(request: AgentChatRequest, graph: AgentGraph) -> AgentChatRespons
         interrupts = _interrupts(snapshot)
         if interrupts:
             raise _pending_conflict(_to_pending(_pending_value(snapshot)))
+        stored_user_id = snapshot.values.get("user_id")
+        # 省略 = 继承；显式值必须与 checkpoint 一致（stored None 与显式值也算不同）。
+        # 显式不同时拒绝而不是覆盖：否则任何客户端都能靠换 user_id 认领别人的会话记忆。
+        if request.user_id is not None and request.user_id != stored_user_id:
+            raise _user_conflict()
+        # 续轮只传 user_input：不把 user_id 再写一遍，继承语义只有一处来源。
         graph_input = {"user_input": request.message}
 
     out = await graph.ainvoke(graph_input, _config(thread_id))

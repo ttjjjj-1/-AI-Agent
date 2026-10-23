@@ -22,7 +22,7 @@ class Settings(BaseSettings):
 
     # LLM 配置。api_key 用 SecretStr：repr/日志里只会看到 **********，不会露出明文。
     # 默认 None 表示"未配置"，由 app/core/llm.py 在使用点拒绝，而不是在导入期失败。
-    llm_model: str = "glm-4-plus"
+    llm_model: str = "glm-4.6v"
     zhipuai_api_key: SecretStr | None = None
     zhipuai_api_base: str = "https://open.bigmodel.cn/api/paas/v4"
 

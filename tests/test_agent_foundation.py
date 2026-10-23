@@ -272,7 +272,7 @@ def test_api_key_field_is_optional_secretstr():
     field = Settings.model_fields["zhipuai_api_key"]
     assert field.default is None
     assert SecretStr in typing.get_args(field.annotation)
-    assert Settings.model_fields["llm_model"].default == "glm-4-plus"
+    assert Settings.model_fields["llm_model"].default == "glm-4.6v"
     assert Settings.model_fields["zhipuai_api_base"].default.startswith("https://")
 
 

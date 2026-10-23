@@ -315,3 +315,41 @@ cases:
       若模型把 3 号机混进来（意图层 device_id 或工具目标打到首轮对象）= 过度引用 → FAIL。
       口径补记（2026-10-16 实测后）：verdict=② 的语义是"未观测到过度引用"，
       不构成"记忆反面正确"——未触发 ≠ 模型做对了（那轮它连 A-007 都没去查，是 unknown 挡下的）。
+
+# ---------- Day 14：跨会话长期记忆（CS1，本轮零真机、零 DB 写入）----------
+#
+# 结构：两个 thread + 同一个 user_id。thread 1 在只读设备问答里写偏好；thread 2
+# 不重述偏好内容，只以"还是按我的习惯"触发 recall。判定两层
+# （见 docs/longterm-memory-design.md §3）：
+# 层 1 每个 thread 的形态闸门（history +1 / intent 非空 / answer 非空 / user_id 一致）；
+# 层 2 业务闭环（remember executed + recall executed + 召回值进入答案）。
+# case_kind=cross_session 独立分母，不进单轮/跨轮通过率。真实运行会写 user_memory 表，
+# 必须显式 --allow-db-writes；本轮不跑。
+  - id: CS1
+    category: cross_session
+    case_kind: cross_session
+    user_id: eval-user-cs1
+    threads:
+      - thread_id: cs1-write
+        turns:
+          # 第一段刻意同时带一个现有只读意图（device_health_summary）与偏好声明：
+          # 记忆 Tool 不新增意图，纯"请记住……"可能被识别成 unknown 而进不了 executor。
+          # 这不是放水——它测的正是"在现有只读轮次里，模型会不会顺手写记忆"。
+          - "3 号机现在状态怎么样？另外请记住我的汇报偏好：以后设备状态汇报开头先写『运维简报』，再给结论和关键数据。"
+      - thread_id: cs1-read
+        turns:
+          - "3 号机现在状态怎么样？还是按我的习惯汇报。"
+    expect:
+      memory:
+        write_tool: remember_preference
+        read_tool: recall_preference
+        value_contains: "运维简报"
+        answer_contains: "运维简报"
+    note: |
+      正例：第一段在设备问答里写入偏好，第二段不重述"运维简报"四个字，只以"按我的习惯"触发召回。
+      第二段答案里出现"运维简报"才算 recall 结果进入答案；仅调用 recall 不算闭环。
+      "运维简报"同时出现在第一段问题里，所以第二段答案含它不可能是题面抄来的。
+      单独的隔离负例（不同 user_id 不得召回）、"第二段重述偏好"反例与"召回为空但答案
+      仍宣称偏好"反例在 evals/runner.py --self-check 里，由假轨迹驱动，不写 DB、不调模型。
+      口径提醒：第二段说"按我的习惯"仍然**提示了偏好存在**；它没有重述偏好内容，
+      但不是"完全不提示"的更硬形态——更硬形态需要新的预算与 case 文本，留作后续。

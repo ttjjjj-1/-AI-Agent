@@ -397,6 +397,7 @@ def _task_brief(state: AgentState) -> str:
     return json.dumps(
         {
             "user_input": state["user_input"],
+            "user_id": state.get("user_id"),
             "intent": state.get("intent"),
             "device_id": state.get("device_id"),
         },
@@ -490,11 +491,15 @@ async def _resolve_deps(
     spec: ToolSpec,
     session_factory: Callable[[], Any],
     retriever_provider: Callable[[], Awaitable[Any]] | None,
+    user_id: str | None,
 ) -> dict[str, Any]:
     """按注册表的声明注入执行期依赖；没声明的不注，未知名字当场报错。
 
     未知依赖名 raise 而不是忽略，和 `app/rag/retriever.py` 拒绝未知过滤键是同一条
     理由：忽略的失败形状是"结果看起来正常"，属于最难归因的那一类。
+
+    `user_id` 只来自 AgentState（会话级），不是模型参数；记忆 Tool 靠它把数据
+    限定在当前用户命名空间，模型无法通过工具参数指定别人的身份（G-13）。
     """
     out: dict[str, Any] = {}
     for name in spec.deps:
@@ -504,6 +509,8 @@ async def _resolve_deps(
             if retriever_provider is None:
                 raise RetrieverNotConfigured("组合根未装配 retriever_provider")
             out["retriever"] = await retriever_provider()
+        elif name == "user_id":
+            out["user_id"] = user_id
         else:
             raise RuntimeError(f"工具 {spec.name} 声明了未知依赖 {name!r}")
     return out
@@ -517,6 +524,7 @@ async def _execute_tool_call(
     round_no: int,
     session_factory: Callable[[], Any],
     retriever_provider: Callable[[], Awaitable[Any]] | None,
+    user_id: str | None,
 ) -> tuple[dict[str, Any], str, str | None]:
     """参数校验 + 依赖注入 + 执行 + 六键 entry；**不含授权判定**。
 
@@ -541,7 +549,9 @@ async def _execute_tool_call(
         )
 
     try:
-        injected = await _resolve_deps(spec, session_factory, retriever_provider)
+        injected = await _resolve_deps(
+            spec, session_factory, retriever_provider, user_id
+        )
         payload = await spec.fn(**params.model_dump(), **injected)
     except Exception as exc:
         entry.update(status=FAILED, result=f"执行失败：{_failure_detail(exc)}")
@@ -624,6 +634,7 @@ def make_executor_node(
                 round_no=round_no,
                 session_factory=session_factory,
                 retriever_provider=retriever_provider,
+                user_id=state.get("user_id"),
             )
             tool_inputs = tool_inputs + [result_entry]
             observations = observations + [observation]
@@ -720,6 +731,7 @@ def make_execute_approved_node(
             round_no=blocked_entry.get("round", 0),
             session_factory=session_factory,
             retriever_provider=retriever_provider,
+            user_id=state.get("user_id"),
         )
         observations = _restated(state, "observations") + [
             "人工确认已通过，执行下列调用。",

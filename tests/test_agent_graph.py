@@ -221,6 +221,7 @@ async def test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones(grap
     device_id = await _seeded_device(graph_db)
     llm = StubLLM(full_run_script(device_id))
     inherited = new_agent_state("看健康") | {
+        "user_id": "u-turn-start",
         "intent": "device_control",
         "device_id": 999999,
         "plan": ["device_control"],
@@ -238,6 +239,7 @@ async def test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones(grap
     assert out["plan"] == [TOOL_PERMISSION]
     assert out["risk_level"] == "low"
     assert out["approval"] is None, "上一轮的确认记录不能跨轮继承"
+    assert out["user_id"] == "u-turn-start", "user_id 是会话级字段，turn_start 不得重置"
     # 与 test_missing_device_id_no_longer_blocks_execution 同口径：executor 进两次
     assert out["tool_round"] == 2
     assert out["tool_inputs"][0]["round"] == 1
@@ -370,6 +372,8 @@ def test_high_risk_intents_have_no_real_control_tool_and_mock_is_the_only_high_r
         "get_device_profile",
         "search_knowledge",
         "simulated_device_control",
+        "remember_preference",
+        "recall_preference",
     }
     high_risk = {spec.name for spec in TOOL_SPECS if spec.risk == "high"}
     assert high_risk == {"simulated_device_control"}, (
