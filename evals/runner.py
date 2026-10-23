@@ -1745,8 +1745,15 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
                 failures += 1
                 print(f"[self-check] {tool_name} risk={spec.risk!r}（记忆读写应为 low）")
         # 反例：第二 thread 题面重述偏好 → 设计检查必须报出来。
+        # marker 从 case 读，不写死：改 case 文本时自检不需要跟着改。
+        restating_marker = str(
+            ((session_case.get("expect") or {}).get("memory") or {}).get("value_contains")
+            or "A 车间"
+        )
         restating_case = json.loads(json.dumps(session_case, ensure_ascii=False))
-        restating_case["threads"][1]["turns"] = ["按『运维简报』的偏好汇报 3 号机。"]
+        restating_case["threads"][1]["turns"] = [
+            f"按『{restating_marker}』的偏好汇报 3 号机。"
+        ]
         if not _cross_session_design_problems(restating_case):
             failures += 1
             print("[self-check] 跨会话设计反例未失败：第二 thread 重述偏好竟被判合规")

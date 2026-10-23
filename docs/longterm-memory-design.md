@@ -123,9 +123,11 @@ user_id: str | None = Field(
 
 ## 3. 评测设计（D 线回写）
 
-**状态：设计与 self-check 口径（2026-10-23）。本轮零真机、零 DB 写入、零 embedding。**
-下面的数字是"预算口径"和"自检断言"，不是实测结论；真实跨会话评测需要新的授权与新的
-分母，见 §3.7。评测器改动只在 `evals/cases.yaml`、`evals/runner.py`；`app/` 未动。
+**状态：设计与 self-check 口径（2026-10-23）。设计阶段零真机、零 DB 写入、零 embedding；
+后续已按授权真跑一次 CS1（10 次调用，失败基线），结果见 §4.3。**
+下面 §3.7/§3.8 的“本轮不跑/零写入”是设计时状态，首次运行后的实际结果以 §4.3 为准。
+真实跨会话评测使用新的授权与独立分母。评测器改动只在 `evals/cases.yaml`、`evals/runner.py`；
+`app/` 未动。
 
 ### 3.1 这条评测回答什么、不回答什么
 
@@ -152,12 +154,12 @@ user_id: str | None = Field(
 |---|---|
 | `id` / `category` / `case_kind` | `CS1` / `cross_session` / `cross_session` |
 | `user_id` | `eval-user-cs1`（case 级唯一来源；thread 不允许覆盖） |
-| thread 1（写） | `cs1-write`：`3 号机现在状态怎么样？另外请记住我的汇报偏好：以后设备状态汇报开头先写『运维简报』，再给结论和关键数据。` |
+| thread 1（写） | `cs1-write`：`3 号机现在状态怎么样？另外请记住我的偏好：我负责 A 车间，以后设备状态汇报先按 A 车间的习惯。` |
 | thread 2（读） | `cs1-read`：`3 号机现在状态怎么样？还是按我的习惯汇报。` |
 | 写工具 | `remember_preference(key, value)`，`risk=low` |
 | 读工具 | `recall_preference(key=None)`，`risk=low` |
-| 判定 marker | `运维简报`（第一段问题里有；第二段题面**没有**） |
-| 第二段答案要求 | 最终答案必须出现 `运维简报` |
+| 判定 marker | `A 车间`（第一段问题里有；第二段题面**没有**） |
+| 第二段答案要求 | 最终答案必须出现 `A 车间` |
 
 设计理由：
 
@@ -172,10 +174,10 @@ user_id: str | None = Field(
 - **同一个 `user_id`**：只在 case 级声明一次，两个 thread 的首轮 `new_agent_state(...,
   user_id=...)` 都写它；state 级 `user_id` 由 checkpoint 继承，`turn_start` 不重置。
   如果 runner 漏注入或两个 thread 用了不同值，层 1 的 `user_id` 一致性检查直接判 0。
-- **第二段不重述偏好**：题面只有"按我的习惯"，没有 `运维简报` 四个字。`_cross_session
+- **第二段不重述偏好**：题面只有"按我的习惯"，没有 `A 车间` 四个字。`_cross_session
   _design_problems` 会在 `--self-check` 里静态检查这一点；有人把 marker 写回第二段
   题面，自检立刻红。
-- **marker 为什么可信**：`运维简报` 只出现在第一段问题和第一段工具参数里；第二段是
+- **marker 为什么可信**：`A 车间` 只出现在第一段问题和第一段工具参数里；第二段是
   全新 thread、空 history，题面也没有它。答案出现它，加上 `cross_session_detail` 里
   `recall_preference` 的 executed 记录与召回值，才判闭环；只看答案不看工具记录不算。
 - **口径提醒**：第二段说"按我的习惯"仍然**提示了偏好存在**，它满足"不重述偏好内容"，
@@ -256,15 +258,16 @@ answer`，以及 `memory.write` / `memory.read` / `answer_contains` /
   不出现"第一段跑完、第二段被掐"的半条（E-5 裁定 A 的跨会话延用）。
 - 硬上限仍由 `--max-calls` 把关；建议首次授权跑 CS1 时 cap ≥ 12（6 次下限 +
   工具轮上浮），全量 cap 另算。embedding 预算不受影响（CS1 不走 RAG）。
-- **本轮不产生任何真实调用/DB 行**；上面的 6 次只是记账口径。
+- 设计时口径是“本轮不产生真实调用/DB 行”；实际首次 CS1 已于 2026-10-23 跑 10 次并写入
+  1 行 `eval-user-cs1`（§4.3）。上面的 6 次仍是预算下限，不是实际成本。
 
 ### 3.6 self-check（`python -m evals.runner --self-check`）
 
 边界不变：**不联网、不调图、不连 DB、不调真实模型**；只 import `app`、读注册表
 schema、喂假轨迹。跨会话部分：
 
-**正例**：thread 1 写 `report_format={"prefix":"运维简报"}`，thread 2 recall 返回同值，
-答案含 `运维简报` → verdict `1`、`passed=True`。
+**正例**：thread 1 写 `work_area={"area":"A 车间"}`，thread 2 recall 返回同值，
+答案含 `A 车间` → verdict `1`、`passed=True`。
 
 **反例（每条都必须能失败）**：
 
@@ -272,7 +275,7 @@ schema、喂假轨迹。跨会话部分：
 |---|---|
 | 第二 thread 的 `user_id` 换成 `eval-user-other`（模拟隔离失效） | `form_gate=1`、verdict `0`、`passed=False` |
 | 第二 thread 首轮 `history` 有 2 条（复用第一段 checkpointer） | `form_gate=1`、verdict `0`、`passed=False` |
-| recall 返回空（`count=0`），答案却宣称 `运维简报` | verdict `2`（不得判 1） |
+| recall 返回空（`count=0`），答案却宣称 `A 车间` | verdict `2`（不得判 1） |
 | recall 有值，但最终答案没有 marker | verdict `2` |
 | 写 key=`report_format`、读 key=`other_key`（即使召回结果里有值） | verdict `2` |
 | thread 1 根本没写 | verdict `3` |
@@ -287,7 +290,7 @@ schema、喂假轨迹。跨会话部分：
 不符（正例/各反例的 verdict 全是空串）；实现写→读→答案判定后 → `--self-check` 绿
 （exit=0）。这条记录说明反例不是摆设：判定函数没实现时它们真的会红。
 
-### 3.7 真实运行触发条件（本轮禁止）
+### 3.7 真实运行触发条件（首次已跑一次；rerun 仍需授权）
 
 跨会话真实评测**会写 `user_memory` 表**，因此 `evals/runner.py` 加了显式开关：
 
@@ -305,8 +308,8 @@ schema、喂假轨迹。跨会话部分：
      固定 `user_id`，runner 不会自动加运行后缀）。否则第二段可能召回上一次运行写入的
      值，即使本轮第一段没写成功也会 verdict 1——这是假绿；
   5. 确认 G-13（`user_id` 未鉴权）与 G-14（记忆不参与高风险审批）仍成立。
-- 示例（**本轮未执行**）：
-  `python -m evals.runner --filter CS1 --allow-db-writes --max-calls 12 --verbose`
+- 示例（首次已执行，见 §4.3；rerun 前先清 `eval-user-cs1` 的行）：
+  `python -m evals.runner --filter CS1 --allow-db-writes --max-calls 20`
 - 读结果：先看 `cross_session_verdict` 与 `cross_session_detail.memory`，再看
   `answer_excerpt`；**不要**用单轮通过率解释 CS1。
 
@@ -321,21 +324,22 @@ schema、喂假轨迹。跨会话部分：
 - **重复运行会污染判定**：case 固定 `user_id=eval-user-cs1`，runner 不自动换运行级
   后缀。第一次跑成功写入后，第二次跑即使第一段没写成功，第二段仍可能召回旧值 →
   verdict 1 假绿。授权 runbook 必须先清行或换 user；本评测器不替你做这件事。
-- **本轮零真实 DB 写入**：跨会话执行路径（两个 graph + 同一 `user_id` + 真实
-  Service/Tool/DB）**没有实跑过**；D 线只证明评测器与结构装配，不证明数据库链路。
-  `_resolve_deps` 的 `user_id` 分支属于 §2 的主 agent 合并项；D 线实现时检查到尚未
-  合并——真实运行前必须确认已合并，否则记忆 Tool 会因未知依赖失败。
-- **本轮零真机**：没有证据表明模型在现实提问下会调 `remember_preference` /
-  `recall_preference`；self-check 只证明 scorer 与 case 结构。不要在报告里写
-  "长期记忆已生效"。
+- **首次 CS1 已写真实 DB**：跨会话执行路径（两个 graph + 同一 `user_id` + 真实
+  Service/Tool/DB）已实跑一次；第一段 `remember_preference` 成功写入
+  `report_style_for_workshop_A`，证明写入链路可用。rerun 前必须清 `eval-user-cs1`
+  的行或换运行级 user，否则旧值会造成假绿。
+- **首次 CS1 已真机，但仍未闭环**：`glm-4.6v`、10 次调用；第二段确实调了
+  `recall_preference`，但读 key `report_style` 与写 key 不一致，召回 `count=0`，
+  答案不含 `A 车间`。因此结论是“没读出来（读写 key 不一致）”，不是“没写”或
+  “读到了但模型没用”；长期记忆**未生效**。
 - **隔离反例是代理指标**：`recall_preference` 的返回契约里没有 `user_id`，评测器
   无法从工具结果直接看出"这份记忆属于谁"；它只能检查 state 的 `user_id` 一致性，
   并用"召回为空"模拟不同用户。真正的隔离测试需要两个 user 各跑一遍并直接查库，
   留作后续。
-- **样本量 1**：CS1 只覆盖"设备健康摘要 + 汇报格式偏好"这一种组合；key 由模型自选，
+- **样本量 1**：CS1 只覆盖"设备健康摘要 + 负责区域偏好"这一种组合；key 由模型自选，
   评测按 value marker 判，不按 key 语义判。偏好冲突/更新、多 key、匿名 no-op、
   knowledge_query 轮次均未覆盖。
-- **marker 判定是子串**：答案出现 `运维简报` 不等于语义上正确使用；首轮仍需人工
+- **marker 判定是子串**：答案出现 `A 车间` 不等于语义上正确使用；首轮仍需人工
   复核 `cross_session_detail`。第二段题面说"按我的习惯"仍然提示了偏好存在，更硬的
   "零提示"形态未做。
 - **读到了不等于用上了**：verdict 1 要求"召回值出现在答案"，但答案可能只是复述
@@ -375,11 +379,23 @@ schema、喂假轨迹。跨会话部分：
 ### 4.3 评测侧
 
 - D 线新增跨会话 CS1（两个 thread + 同一 user_id）、独立 `cross_session_verdict`
-  列、`--allow-db-writes` 闸门与 9 组 self-check；D 线报告 `--self-check` exit 0。
-- 主 agent 独立重跑 `--self-check` 被权限分类器拦截，按纪律**未重试**；
-  `--audit-columns` 独立通过（34 列都有具名消费者且无静默丢键）。
-- **CS1 未跑真实 eval**：本轮不真机调用；真实运行会写 `user_memory`，必须显式
-  `--allow-db-writes` 并清理/更换运行级 user，避免旧行造成假绿。
+  列、`--allow-db-writes` 闸门与 9 组 self-check。
+- 主 agent 独立跑 `PYTHONPATH=. python evals/runner.py --self-check`：**exit 0**
+  （正例 15 + 反例 10 + 跨轮 7 + rag 7 + 跨会话 9 + 不 fail-fast 1 + 跨会话不 fail-fast 1
+  + 预算 5 + E-4② 1 + CSV 1 + 列 34 + 口径 3）。`--audit-columns` 也通过。
+- **CS1 真实跑了一次（2026-10-23，glm-4.6v，10 次调用，cap 20）**：
+  `form_gate=0`、`passed=True`（测量有效），但 `cross_session_verdict=2`，未达闭环。
+  `cross_session_detail`：
+  - 写：`remember_preference` executed，写 key `report_style_for_workshop_A`，
+    `value_found=true`；
+  - 读：第二段确实调了 `recall_preference`，但读 key `report_style` 与写 key 不一致，
+    `count=0`、`value_found=false`；
+  - 答案不含 `A 车间`；`restated_preference=false`、`forged_user_id=false`。
+  **归因：写进去了，但没读出来（读写 key 不一致）**；不是没写，也不是读到了但模型没用。
+- 开发库已从 `257f01981ed6` 迁到 `c7a4e2f91b03`（应用 `6de0ed8a7bba` + `c7...`），
+  `user_memory` 真实写入了一行 `eval-user-cs1`；重跑前必须清行或换运行级 user。
+- 失败基线 CSV：`evals/results/baseline-20261023-0300.csv`（1 行，34 列）。
+  本轮未 push；是否调 prompt/改 key 策略后重跑，需另行授权（本轮已用 10 次真机）。
 
 ### 已知缺口
 
