@@ -1,7 +1,8 @@
 # Day 13：Phase 8 HITL 设计与 Step 2 实现
 
 > 状态：Step 1 设计已验收；Step 2 已按裁定 **N-7 B / D-1 H1 / D-2 / D-3 / D-4** 实现，
-> 全量 **432 passed / 0 failed**；HTTP 冒烟已通过（2 请求、桩 LLM、0 真机），按授权 push。
+> 全量 **432 passed / 0 failed**；HTTP 冒烟已通过（2 请求、桩 LLM、0 真机）；
+> 已 push 到 origin/main。
 > 实现范围：`app/tools/control_tools.py`、`app/agent/{state,nodes,graph,prompts}.py`、
 > `app/schemas/agent.py`、`app/api/routes/agent.py`、`tests/test_hitl.py` 及既有守卫翻新。
 > **未动 `evals/`，未改 `route_after_risk_check`**（D-3 本批不改）。
@@ -864,7 +865,7 @@ snapshot.history 长度 1`；analysis prompt 含 `simulated`、`dispatched_to_de
   G-5（exactly-once）、G-7（评测自动批准）、G-8（TTL）等见 §10。
 - **全量已绿**：PostgreSQL 恢复后 **432 passed, 0 failed, 0 skipped**；环境受限阶段的
   295 passed / 133 errors 仅作过程记录。HTTP 冒烟已通过（2 请求、桩 LLM、0 真机）；
-  尚未 push。
+  已 push 到 origin/main。
 
 ### 12.4 清单外差异（必须单列）
 
