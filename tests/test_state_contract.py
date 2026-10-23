@@ -153,14 +153,15 @@ def _entry_update_calls() -> list[ast.keyword]:
 
 
 def test_every_branch_records_status_and_result():
-    """五个分支（未注册 / 高风险 / 参数拒 / 执行失败 / 成功）都必须写 status+result。
+    """五个写 status+result 的位置（2 个授权分支 + 3 个共用执行结果分支）。
 
-    少写一个，那条 entry 就没有原因可回喂——D-1 当初就是这么断掉的。
-    用 AST 找 entry.update(...) 调用，而不是正则扫文本。
+    Day 13 把"参数拒 / 执行失败 / 成功"三个结果分支抽进了 `_execute_tool_call`，
+    供 executor 与 execute_approved 共用；总数仍是 5。少写一个，那条 entry 就没有
+    原因可回喂——D-1 当初就是这么断掉的。用 AST 找 entry.update(...)，不扫文本。
     """
     updates = _entry_update_calls()
 
-    assert len(updates) == 5, f"executor 有 5 个出口分支，实际写 status+result 的有 {len(updates)} 个"
+    assert len(updates) == 5, f"5 个写 status+result 的位置，实际 {len(updates)} 个"
     assert all({"status", "result"} <= keys for keys in updates)
 
 
@@ -302,16 +303,33 @@ def _fields_written_without_reading_old(func) -> list[str]:
     return sorted(offenders)
 
 
-@pytest.mark.parametrize("factory", ["make_planner_node", "make_executor_node", "make_confirm_gate_node"])
+_APPENDING_FACTORIES = (
+    "make_planner_node",
+    "make_executor_node",
+    "make_confirm_gate_node",
+    "make_hitl_confirm_gate_node",
+    "make_execute_approved_node",
+)
+
+
+@pytest.mark.parametrize("factory", _APPENDING_FACTORIES)
 def test_appending_nodes_read_old_values_first(factory):
     """写这四个字段的节点都必须先 `_restated` 读旧值。
 
     Day 5 实测：无 reducer 字段是"最后写入者胜"。漏读旧值不会报错，
     而是**前面几轮的记录整批消失** —— 这类缺陷只能靠结构守卫拦。
+    Day 13 起两个 tool_inputs 写入方（executor / execute_approved）都在扫描面里。
     """
     builder = getattr(nodes_module, factory)
     offenders = _fields_written_without_reading_old(builder)
     assert offenders == [], f"{factory} 写了 {offenders} 却没先读旧值"
+
+
+def test_append_guard_covers_both_tool_inputs_writers():
+    """覆盖守卫：两个授权写入方都必须进"只追加"检查，不能只查 executor。"""
+    assert {"make_executor_node", "make_execute_approved_node"} <= set(
+        _APPENDING_FACTORIES
+    )
 
 
 def test_the_old_value_guard_ignores_compliant_nodes():
@@ -342,7 +360,15 @@ def test_the_old_value_guard_can_fire():
 # 所以清单**钉在测试里**：Step 3 每加一个"每轮归零"的新字段，这里必须跟着红一次，
 # 逼人同时想清楚"这个字段到底归哪边"。
 
-_TURN_START_FIELDS = {"intent", "device_id", "plan", "risk_level", "tool_round", "turn_boundaries"}
+_TURN_START_FIELDS = {
+    "intent",
+    "device_id",
+    "plan",
+    "risk_level",
+    "tool_round",
+    "approval",
+    "turn_boundaries",
+}
 # turn_boundaries 不是"归零"而是"每轮重算"（值 = 各列表当时的 len），但它必须在场，
 # 所以和 5 个归零字段同列在这张清单里——Step 4 扩展时这条守卫按设计红过一次。
 
@@ -387,29 +413,40 @@ _NODE_FACTORY_NAMES = (
     "make_planner_node",
     "make_risk_check_node",
     "make_confirm_gate_node",
+    "make_hitl_confirm_gate_node",
     "make_executor_node",
+    "make_execute_approved_node",
     "make_analysis_node",
 )
 
 
 @pytest.mark.parametrize(
-    ("key", "expected_writer"),
+    ("key", "expected_writers"),
     [
-        ("turn_boundaries", "make_turn_start_node"),
-        ("tool_inputs", "make_executor_node"),
-        ("history", "make_turn_end_node"),
+        ("turn_boundaries", ["make_turn_start_node"]),
+        ("tool_inputs", ["make_executor_node", "make_execute_approved_node"]),
+        ("history", ["make_turn_end_node"]),
     ],
 )
-def test_each_shared_channel_has_exactly_one_writer(key: str, expected_writer: str):
-    """边界 / 审计表 / 记忆各只有一个节点写（AST 扫全工厂的返回字典）。
+def test_each_shared_channel_has_exactly_its_authorized_writers(
+    key: str, expected_writers: list[str]
+):
+    """边界 / 审计表 / 记忆各只有授权的写入方（AST 扫全工厂的返回字典）。
 
-    多一个写入方 = 多一条静默覆盖路径；误删唯一写入方的返回键则切片与累积静默失效。
-    把"谁写"钉成恰好一个，两种漂移都会红。
+    Day 13 HITL 让 `tool_inputs` 出现第二个**授权**写入方 execute_approved：它只追加
+    人工批准的那一次执行记录。另两个通道仍各一个。多一个未授权写入方 = 多一条静默
+    覆盖路径；把清单钉死，漂移会红。
     """
     writers = [
         name for name in _NODE_FACTORY_NAMES if key in _returned_dict_keys(getattr(nodes_module, name))
     ]
-    assert writers == [expected_writer]
+    assert writers == expected_writers
+
+
+def test_writer_guard_covers_approved_executor():
+    """覆盖守卫：扫描列表里必须真的有 execute_approved，否则它永远不在检查面里。"""
+    assert "make_execute_approved_node" in _NODE_FACTORY_NAMES
+    assert "make_hitl_confirm_gate_node" in _NODE_FACTORY_NAMES
 
 
 _SLICED_LISTS = ("tool_inputs", "observations", "errors")

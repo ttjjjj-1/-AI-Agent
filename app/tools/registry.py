@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from app.tools.control_tools import SimulatedControlParams, simulated_device_control_tool
 from app.tools.device_tools import (
     DeviceCodeParams,
     DeviceIdParams,
@@ -103,6 +104,18 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         params_model=KnowledgeSearchParams,
         fn=search_knowledge_tool,
         deps=("session_factory", "retriever"),
+    ),
+    ToolSpec(
+        name="simulated_device_control",
+        description=(
+            "【模拟操作】按数字设备 ID 模拟启动或停止设备。只读取设备档案，"
+            "不会向任何真实设备下发指令，返回值含 simulated: true。"
+            "仅当用户明确要求启停某台设备时调用；这是高风险操作，必须经人工确认。"
+        ),
+        params_model=SimulatedControlParams,
+        fn=simulated_device_control_tool,
+        risk="high",
+        deps=("session_factory",),
     ),
 )
 

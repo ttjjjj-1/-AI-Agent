@@ -55,6 +55,10 @@ class AgentState(TypedDict):
     tool_round: 已进入 executor 的次数，用于强制执行 MAX_TOOL_ROUNDS
     risk_level: Risk Check 的判定结果，"low" / "high"，未判定时为 None；
         executor 发现未注册或高风险工具时也会把它改写为 "high"
+    approval: 本轮唯一一次人工确认的记录；None = 本轮没有确认动作。由
+        confirm_gate 写入、execute_approved 更新、turn_start 每轮重置。
+        **不是审计日志**：operator/comment 由客户端自报，未验证、不持久化；
+        设计边界见 docs/hitl-design.md §10
     errors: 本轮发生过的失败说明（意图不识别、参数缺失、未知工具、Tool 失败等）
     final_answer: 结果分析汇总出的回复，未生成时为 None
     history: 跨轮记忆：turn_end 每轮追加一条 {"user_input", "final_answer", "history_status"}
@@ -75,6 +79,7 @@ class AgentState(TypedDict):
     observations: list[str]
     tool_round: int
     risk_level: str | None
+    approval: dict | None
     errors: list[str]
     final_answer: str | None
     history: Annotated[list[dict], add]
@@ -98,6 +103,7 @@ def new_agent_state(user_input: str) -> AgentState:
         observations=[],
         tool_round=0,
         risk_level=None,
+        approval=None,
         errors=[],
         final_answer=None,
         history=[],

@@ -61,6 +61,8 @@ HistoryLimit = Annotated[int, Query(ge=1, le=MAX_HISTORY_LIMIT)]
 #
 # lru_cache 不缓存异常：缺 Key 时每个请求重试装配并 503，配置补上后自愈。
 # 懒构图让 /health 与 LLM 配置解耦（启动期构图会把真 Key 变成跑 pytest 的前置）。
+# Day 13：这个 saver 同时是 build_agent_graph 自动启用 HITL 的信号
+# （hitl=None：有 checkpointer 才挂 interrupt gate；无 saver 的图保持只拦停）。
 _agent_saver = MemorySaver()
 
 

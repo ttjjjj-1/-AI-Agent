@@ -232,10 +232,11 @@ async def test_unknown_tool_is_never_executed():
 
 
 async def test_registered_high_risk_tool_is_blocked(monkeypatch):
-    """注册表里若出现 risk=high 的条目，executor 必须拒收它。
+    """注册表里出现 risk=high 的条目时，executor 必须拦住、不执行。
 
-    现在没有任何高风险工具注册，所以这条只能注入假条目来测分支本身——
-    测的是"这道门存在且有效"，不是"我们有高风险工具"。
+    Day 13 起 `simulated_device_control` 是第一个真实的高风险注册条目；这条仍用
+    假条目测分支本身（证明这道门存在且不依赖具体工具）。"等待确认"不是失败：
+    blocked 条目 + observation 留痕，errors 为空。
     """
     async def never_called(**kwargs: Any) -> dict[str, Any]:  # pragma: no cover
         raise AssertionError("高风险工具不该被调用")
@@ -261,7 +262,10 @@ async def test_registered_high_risk_tool_is_blocked(monkeypatch):
 
     assert out["tool_calls"] == []
     assert out["risk_level"] == "high"
-    assert any("属高风险，已拒绝执行" in error for error in out["errors"])
+    assert out["tool_inputs"][0]["status"] == "blocked"
+    assert out["tool_inputs"][0]["result"] == "等待人工确认，未执行"
+    assert any("已暂停等待人工确认" in note for note in out["observations"])
+    assert out["errors"] == [], "等待确认不是失败；否则批准成功也会被判 failed"
     assert factory.calls == 0
 
 
@@ -529,8 +533,9 @@ async def test_alternating_rejection_is_bounded_by_max_rounds_not_by_the_stall_r
 
 # --- Step 4：executor 状态机闭合性 ----------------------------------------
 
-# 期望的完整边集。写成"恰好等于"而不是"不包含某条"，是为了让**任何新增边**都必须
-# 显式改动这里——回环、旁路、捷径这类问题都属于"多一条边"，宽松断言看不见。
+# 非 HITL 图的完整边集。写成"恰好等于"而不是"不包含某条"，是为了让**任何新增边**都
+# 必须显式改动这里——回环、旁路、捷径这类问题都属于"多一条边"，宽松断言看不见。
+# HITL 图（有 checkpointer）另有 execute_approved 两条边，由 tests/test_hitl.py 钉住。
 EXPECTED_EDGES = {
     ("__start__", "turn_start"),
     ("turn_start", "intent"),
@@ -556,10 +561,13 @@ def test_state_machine_edges_are_exactly_the_intended_set():
 
 
 def test_confirm_gate_has_no_way_back_into_the_executor():
-    """闸门之后只能去 analysis：高风险一旦判定，就不许再有第二次执行机会。
+    """**非 HITL 图**的闸门之后只能去 analysis：高风险判定后不许再执行。
 
     这条是结构断言，比"跑一遍看它有没有再调工具"更强——它不看模型行为，
-    直接证明图上不存在那条路。
+    直接证明图上不存在那条路。Day 13 的 HITL 图另有 `execute_approved`：
+    批准后只执行被批准的那一条，然后回 analysis；它仍然没有回 executor 的边，
+    由 `tests/test_hitl.py::test_hitl_confirm_gate_only_goes_to_approved_executor_or_analysis`
+    单独钉住。
     """
     app = build_agent_graph(llm=StubLLM([]), session_factory=CountingSessionFactory())
     edges = {(edge.source, edge.target) for edge in app.get_graph().edges}

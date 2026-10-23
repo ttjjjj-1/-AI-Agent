@@ -5,11 +5,13 @@ app.core.database / openai**：LLM 客户端、会话工厂、模型名一律由
 注入。SDK 的响应字段形状只在 app/core/llm.py 里出现，这里只看见 ToolCallResult。
 """
 
+import hashlib
 import json
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import ValidationError
+from langgraph.types import interrupt
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.agent.prompts import (
     ANALYSIS_SYSTEM_PROMPT,
@@ -47,6 +49,38 @@ EXECUTED = "executed"
 REJECTED = "rejected_args"
 FAILED = "failed"
 BLOCKED = "blocked"
+
+# approval.status 的取值。和 tool_inputs.status 刻意分开命名：前者是"人工决定走到哪一步"，
+# 后者是"这次工具调用发生了什么"，同名会让两个判据看起来一样。
+APPROVAL_APPROVED = "approved"
+APPROVAL_EXECUTED = "executed"
+APPROVAL_FAILED = "failed"
+APPROVAL_REJECTED = "rejected"
+APPROVAL_CANCELLED = "cancelled"
+APPROVAL_INVALID = "invalid"
+
+PENDING_APPROVAL_TYPE = "high_risk_approval"
+
+
+class HitlDecision(BaseModel):
+    """人工决定。这是**不可信输入**：HTTP 端点先校验，闸门在节点里再校验一次。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approval_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    decision: Literal["approve", "reject", "cancel"]
+    operator: str | None = Field(default=None, max_length=64)
+    comment: str | None = Field(default=None, max_length=500)
+
+
+def _make_approval_id(tool: str, call_id: str, args_raw: str) -> str:
+    """把"批准的是哪一条调用"绑成一个确定性标识。
+
+    刻意用确定性哈希而不是随机 uuid：confirm_gate 在 resume 时会整节点重跑；
+    随机 id 第二次就会变，人工看到的和恢复时校验的永远对不上。
+    """
+    payload = f"{tool}\x1f{call_id}\x1f{args_raw}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:32]
 
 
 class RetrieverNotConfigured(RuntimeError):
@@ -109,18 +143,19 @@ def _parse_device_id(value: Any) -> int | None:
 
 
 def make_turn_start_node() -> NodeFn:
-    """每轮入口：把 5 个"改变这一轮行为"的字段无条件归零，并重算回合边界。
+    """每轮入口：把 6 个"改变这一轮行为"的字段无条件归零，并重算回合边界。
 
     为什么是独立节点而不是调用方自己重置（Day 9 Step 2 选案 B）：重置规则收进图内
     才能单点维护、被测试钉住（拓扑测试 + 返回键守卫见 tests/）；为什么不是并进
     intent：intent 有三个返回点，重置合并进去后"哪些键归谁"会变成静默约定。
 
-    只重置 intent / device_id / plan / risk_level / tool_round。四个累积 list
-    （tool_calls / tool_inputs / observations / errors）刻意不重置——截取由
+    只重置 intent / device_id / plan / risk_level / tool_round / approval。四个累积
+    list（tool_calls / tool_inputs / observations / errors）刻意不重置——截取由
     turn_boundaries 完成：三个列表在入口处的长度就是本轮的切片起点，之后
     所有"本轮"判定与回喂都走 this_turn（缺口 1 轮号撞车、缺口 2 意外喂历史
     的共同修法，见 docs/memory-design.md §4）。注意这两个键不同性质：
-    前五个是"归零"，turn_boundaries 是"重算"——但它读旧值只为量长度，不写回。
+    前六个是"归零"，turn_boundaries 是"重算"——但它读旧值只为量长度，不写回。
+    `approval` 是每轮一次的确认记录，不能跨轮继承（Day 13）。
     """
 
     async def turn_start_node(state: AgentState) -> dict[str, Any]:
@@ -130,6 +165,7 @@ def make_turn_start_node() -> NodeFn:
             "plan": [],
             "risk_level": None,
             "tool_round": 0,
+            "approval": None,
             "turn_boundaries": {key: len(state.get(key, [])) for key in TURN_BOUNDARY_KEYS},
         }
 
@@ -197,29 +233,164 @@ def make_risk_check_node() -> NodeFn:
     return risk_check_node
 
 
-def make_confirm_gate_node() -> NodeFn:
-    """高风险闸门：不调用任何 Tool、不写任何数据，只留一条拦停说明。
+def _gate_subject(state: AgentState) -> str:
+    blocked = [
+        entry.get("tool")
+        for entry in this_turn(state, "tool_inputs")
+        if entry.get("status") == BLOCKED
+    ]
+    return ", ".join(str(name) for name in blocked if name) or ", ".join(
+        state.get("plan") or []
+    ) or str(state.get("intent"))
 
-    Phase 8 会把这个节点换成 LangGraph interrupt() + checkpointer，实现"暂停等人确认
-    后继续"。现在它只能拦停并说明，不能恢复执行——这两件事不要混为一谈。
+
+def _gate_note(state: AgentState) -> str:
+    return (
+        f"高风险或未授权的操作（{_gate_subject(state)}）已被风险检查拦下：需要人工确认后才能执行，"
+        "本轮未调用任何工具。"
+    )
+
+
+def make_confirm_gate_node() -> NodeFn:
+    """非 HITL 的闸门：不调用任何 Tool、不写任何数据，只留一条拦停说明。
+
+    有 checkpointer 时用下面的 `make_hitl_confirm_gate_node`；这个工厂保留给
+    "不带 interrupt 的图"（46 个既有测试调用点、单轮评测），行为与今天一致。
     """
 
     async def confirm_gate_node(state: AgentState) -> dict[str, Any]:
-        blocked = [
-            entry.get("tool")
-            for entry in this_turn(state, "tool_inputs")
-            if entry.get("status") == BLOCKED
-        ]
-        subject = ", ".join(str(name) for name in blocked if name) or ", ".join(
-            state.get("plan") or []
-        ) or str(state.get("intent"))
-        note = (
-            f"高风险或未授权的操作（{subject}）已被风险检查拦下：需要人工确认后才能执行，"
-            "本轮未调用任何工具。"
-        )
-        return {"observations": _restated(state, "observations") + [note]}
+        return {"observations": _restated(state, "observations") + [_gate_note(state)]}
 
     return confirm_gate_node
+
+
+def _select_pending_call(
+    state: AgentState,
+) -> tuple[dict[str, Any] | None, BaseModel | None, str | None]:
+    """在本轮 blocked 条目里找第一条**可批准**的高风险调用。
+
+    未注册工具永远不可批准：`resolve()` 返回 None 就跳过。参数不合法的调用也不
+    提交给人工——让人批准一条注定执行失败的调用没有意义；直接记错误、走分析。
+    """
+    for entry in this_turn(state, "tool_inputs"):
+        if entry.get("status") != BLOCKED:
+            continue
+        tool = entry.get("tool")
+        call_id = entry.get("call_id")
+        args_raw = entry.get("args_raw")
+        if not isinstance(tool, str) or not isinstance(call_id, str) or not isinstance(args_raw, str):
+            continue
+        spec = resolve(tool)
+        if spec is None or spec.risk != "high":
+            continue
+        try:
+            params = spec.params_model.model_validate(json.loads(args_raw))
+        except Exception:
+            return None, None, "高风险调用的参数不合法，无法提交人工确认"
+        return entry, params, None
+    return None, None, None
+
+
+def _build_pending_payload(
+    state: AgentState, entry: dict[str, Any], params: BaseModel
+) -> dict[str, Any]:
+    """从**持久化的 blocked 条目**构造 pending；不带随机数、不带时间。"""
+    tool = str(entry["tool"])
+    call_id = str(entry["call_id"])
+    args_raw = str(entry["args_raw"])
+    args = params.model_dump(mode="json")
+    others = [
+        str(other.get("tool"))
+        for other in this_turn(state, "tool_inputs")
+        if other.get("status") == BLOCKED
+        and other.get("call_id") != call_id
+        and other.get("tool")
+    ]
+    summary = f"高风险操作 {tool}，参数 {json.dumps(args, ensure_ascii=False)}"
+    if others:
+        summary += f"；同一轮另有未提交的调用：{', '.join(others)}"
+    return {
+        "type": PENDING_APPROVAL_TYPE,
+        "approval_id": _make_approval_id(tool, call_id, args_raw),
+        "tool": tool,
+        "call_id": call_id,
+        "args": args,
+        "args_raw": args_raw,
+        "risk": "high",
+        "summary": summary,
+        "message": "高风险操作需要人工确认；批准后只会执行下列这一条调用，不会执行同一轮里的其它调用。",
+    }
+
+
+def _validate_decision(raw: Any, expected_id: str) -> HitlDecision | None:
+    try:
+        decision = HitlDecision.model_validate(raw)
+    except Exception:
+        return None
+    return decision if decision.approval_id == expected_id else None
+
+
+def make_hitl_confirm_gate_node() -> NodeFn:
+    """HITL 闸门：零副作用，只读 state + 调用 interrupt()。
+
+    resume 会让整个节点从头重跑（docs/hitl-design.md §4.2），所以这里不能读库、
+    不能调 Tool、不能写外部状态；pending 载荷必须由已持久化的 blocked 条目确定性构造。
+    """
+
+    async def hitl_confirm_gate_node(state: AgentState) -> dict[str, Any]:
+        entry, params, invalid = _select_pending_call(state)
+        if invalid is not None:
+            return {"errors": _restated(state, "errors") + [invalid]}
+        if entry is None:
+            return {
+                "observations": _restated(state, "observations") + [_gate_note(state)]
+            }
+
+        pending = _build_pending_payload(state, entry, params)
+        decision = _validate_decision(interrupt(pending), pending["approval_id"])
+        if decision is None:
+            approval = {
+                "approval_id": pending["approval_id"],
+                "tool": pending["tool"],
+                "call_id": pending["call_id"],
+                "args_raw": pending["args_raw"],
+                "decision": None,
+                "status": APPROVAL_INVALID,
+                "operator": None,
+                "comment": None,
+            }
+            return {
+                "approval": approval,
+                "errors": _restated(state, "errors")
+                + ["人工确认结果不合法或与待确认请求不匹配，未执行"],
+            }
+
+        status = {
+            "approve": APPROVAL_APPROVED,
+            "reject": APPROVAL_REJECTED,
+            "cancel": APPROVAL_CANCELLED,
+        }[decision.decision]
+        note = {
+            "approve": "人工确认已通过，准备执行。",
+            "reject": "人工确认未通过，操作未执行。",
+            "cancel": "操作已取消，未执行。",
+        }[decision.decision]
+        approval = {
+            "approval_id": pending["approval_id"],
+            "tool": pending["tool"],
+            "call_id": pending["call_id"],
+            "args_raw": pending["args_raw"],
+            "decision": decision.decision,
+            "status": status,
+            "operator": decision.operator,
+            "comment": decision.comment,
+        }
+        return {
+            "approval": approval,
+            "observations": _restated(state, "observations") + [note],
+        }
+
+    return hitl_confirm_gate_node
 
 
 def _task_brief(state: AgentState) -> str:
@@ -315,43 +486,89 @@ def _stalled_at(entries: list[dict], round_no: int) -> bool:
     )
 
 
+async def _resolve_deps(
+    spec: ToolSpec,
+    session_factory: Callable[[], Any],
+    retriever_provider: Callable[[], Awaitable[Any]] | None,
+) -> dict[str, Any]:
+    """按注册表的声明注入执行期依赖；没声明的不注，未知名字当场报错。
+
+    未知依赖名 raise 而不是忽略，和 `app/rag/retriever.py` 拒绝未知过滤键是同一条
+    理由：忽略的失败形状是"结果看起来正常"，属于最难归因的那一类。
+    """
+    out: dict[str, Any] = {}
+    for name in spec.deps:
+        if name == "session_factory":
+            out["session_factory"] = session_factory
+        elif name == "retriever":
+            if retriever_provider is None:
+                raise RetrieverNotConfigured("组合根未装配 retriever_provider")
+            out["retriever"] = await retriever_provider()
+        else:
+            raise RuntimeError(f"工具 {spec.name} 声明了未知依赖 {name!r}")
+    return out
+
+
+async def _execute_tool_call(
+    *,
+    spec: ToolSpec,
+    call_id: str,
+    args_raw: str,
+    round_no: int,
+    session_factory: Callable[[], Any],
+    retriever_provider: Callable[[], Awaitable[Any]] | None,
+) -> tuple[dict[str, Any], str, str | None]:
+    """参数校验 + 依赖注入 + 执行 + 六键 entry；**不含授权判定**。
+
+    executor 与 execute_approved 共用这一份：approved 路径不能再写一套"看起来差不多"
+    的校验/注入，否则迟早出现"executor 会拦、approved 不拦"的漂移。
+    返回 (entry, observation, error)；entry.status ∈ {EXECUTED, REJECTED, FAILED}。
+    """
+    entry: dict[str, Any] = {
+        "round": round_no,
+        "call_id": call_id,
+        "tool": spec.name,
+        "args_raw": args_raw,
+    }
+    try:
+        params = spec.params_model.model_validate(json.loads(args_raw))
+    except Exception as exc:
+        entry.update(status=REJECTED, result=f"参数不合法：{_failure_detail(exc)}")
+        return (
+            entry,
+            f"{spec.name} 参数被拒绝，未执行",
+            f"{spec.name} 参数不合法：{type(exc).__name__}",
+        )
+
+    try:
+        injected = await _resolve_deps(spec, session_factory, retriever_provider)
+        payload = await spec.fn(**params.model_dump(), **injected)
+    except Exception as exc:
+        entry.update(status=FAILED, result=f"执行失败：{_failure_detail(exc)}")
+        return entry, f"{spec.name} 执行失败", f"{spec.name} 失败：{type(exc).__name__}"
+
+    rendered = json.dumps(payload, ensure_ascii=False)
+    entry.update(status=EXECUTED, result=rendered)
+    return entry, f"{spec.name} 结果：{rendered}", None
+
+
 def make_executor_node(
     llm: Any,
     model: str,
     session_factory: Callable[[], Any],
     retriever_provider: Callable[[], Awaitable[Any]] | None = None,
 ) -> NodeFn:
-    """执行器：模型决定调哪个工具，这里负责授权判定、参数校验、执行与留痕。
+    """执行器：模型决定调哪个工具，这里负责授权判定、风险判定与留痕。
 
-    顺序不能换：先 resolve（注册表=唯一授权来源）→ 再 risk → 再解析参数 → 再
-    model_validate → 最后才按 `spec.deps` 注入依赖并真调用。任何一步不过就记 error 并
-    跳过，绝不"顺手执行"。
+    顺序不能换：先 resolve（注册表=唯一授权来源）→ 再 risk → 然后才把参数校验、
+    依赖注入与执行交给共用 `_execute_tool_call`。任何一步不过就留痕并跳过，绝不
+    "顺手执行"。
 
     `retriever_provider` 是**惰性**的检索装配入口：只有当某个工具的 `deps` 声明了
     `retriever` 时才 await 它。建一次索引要编码整份语料，为一轮用不到检索的普通问答
     预付这笔成本既慢又花钱。给默认值 `None` 而不必填：`build_agent_graph` 有 46 个测试
     调用点，必填等于全改一遍；代价由一条 AST 守卫 + 一条 FAILED 测试兜住（§14.8 R3）。
     """
-
-    async def _injected_for(spec: ToolSpec) -> dict[str, Any]:
-        """按注册表的声明注入执行期依赖；没声明的不注，未知名字当场报错。
-
-        未知依赖名 raise 而不是忽略，和 `app/rag/retriever.py` 拒绝未知过滤键是同一条
-        理由：忽略的失败形状是"结果看起来正常"，属于最难归因的那一类。
-        """
-        out: dict[str, Any] = {}
-        for name in spec.deps:
-            if name == "session_factory":
-                out["session_factory"] = session_factory
-            elif name == "retriever":
-                if retriever_provider is None:
-                    raise RetrieverNotConfigured(
-                        "组合根未装配 retriever_provider"
-                    )
-                out["retriever"] = await retriever_provider()
-            else:
-                raise RuntimeError(f"工具 {spec.name} 声明了未知依赖 {name!r}")
-        return out
 
     async def executor_node(state: AgentState) -> dict[str, Any]:
         round_no = state.get("tool_round", 0) + 1
@@ -391,36 +608,27 @@ def make_executor_node(
                 risk_level = "high"
                 continue
             if spec.risk == "high":
-                entry.update(status=BLOCKED, result="高风险工具，未经人工确认不得执行")
+                # 等待确认不是失败：写 blocked 条目与 observation，不写 errors。
+                # 否则批准并成功执行后，answer_status / history_status 仍会被旧错误判成 failed。
+                entry.update(status=BLOCKED, result="等待人工确认，未执行")
                 tool_inputs = tool_inputs + [entry]
-                errors = errors + [f"工具 {call.name} 属高风险，已拒绝执行"]
+                observations = observations + [f"{call.name} 属高风险，已暂停等待人工确认"]
                 risk_level = "high"
                 continue
 
             tool_calls = tool_calls + [call.name]
-            try:
-                params = spec.params_model.model_validate(json.loads(call.arguments))
-            except Exception as exc:
-                entry.update(status=REJECTED, result=f"参数不合法：{_failure_detail(exc)}")
-                tool_inputs = tool_inputs + [entry]
-                observations = observations + [f"{call.name} 参数被拒绝，未执行"]
-                errors = errors + [f"{call.name} 参数不合法：{type(exc).__name__}"]
-                continue
-
-            try:
-                injected = await _injected_for(spec)
-                payload = await spec.fn(**params.model_dump(), **injected)
-            except Exception as exc:
-                entry.update(status=FAILED, result=f"执行失败：{_failure_detail(exc)}")
-                tool_inputs = tool_inputs + [entry]
-                observations = observations + [f"{call.name} 执行失败"]
-                errors = errors + [f"{call.name} 失败：{type(exc).__name__}"]
-                continue
-
-            rendered = json.dumps(payload, ensure_ascii=False)
-            entry.update(status=EXECUTED, result=rendered)
-            tool_inputs = tool_inputs + [entry]
-            observations = observations + [f"{call.name} 结果：{rendered}"]
+            result_entry, observation, error = await _execute_tool_call(
+                spec=spec,
+                call_id=call.call_id,
+                args_raw=call.arguments,
+                round_no=round_no,
+                session_factory=session_factory,
+                retriever_provider=retriever_provider,
+            )
+            tool_inputs = tool_inputs + [result_entry]
+            observations = observations + [observation]
+            if error is not None:
+                errors = errors + [error]
 
         if acted and _stalled_at(tool_inputs[this_turn_start:], round_no):
             errors = errors + [
@@ -441,6 +649,99 @@ def make_executor_node(
         }
 
     return executor_node
+
+
+def make_execute_approved_node(
+    session_factory: Callable[[], Any],
+    retriever_provider: Callable[[], Awaitable[Any]] | None = None,
+) -> NodeFn:
+    """执行人工批准的那一条 blocked 调用；不调用 LLM，也不回到 executor。
+
+    执行源是 checkpoint 里的 blocked 条目（tool / call_id / args_raw），不是 resume
+    请求体。resume 体只表达"同意/拒绝/取消"，不能改参数。
+    """
+
+    async def execute_approved_node(state: AgentState) -> dict[str, Any]:
+        approval = dict(state.get("approval") or {})
+        if approval.get("status") != APPROVAL_APPROVED:
+            return {
+                "errors": _restated(state, "errors") + ["没有可执行的人工批准，未执行"]
+            }
+
+        tool = approval.get("tool")
+        call_id = approval.get("call_id")
+        args_raw = approval.get("args_raw")
+        if not (
+            isinstance(tool, str)
+            and isinstance(call_id, str)
+            and isinstance(args_raw, str)
+            and approval.get("approval_id") == _make_approval_id(tool, call_id, args_raw)
+        ):
+            approval["status"] = APPROVAL_FAILED
+            return {
+                "approval": approval,
+                "errors": _restated(state, "errors")
+                + ["人工批准的执行目标已不存在或不匹配，未执行"],
+            }
+
+        blocked_entry = next(
+            (
+                entry
+                for entry in this_turn(state, "tool_inputs")
+                if entry.get("status") == BLOCKED
+                and entry.get("tool") == tool
+                and entry.get("call_id") == call_id
+                and entry.get("args_raw") == args_raw
+            ),
+            None,
+        )
+        if blocked_entry is None:
+            approval["status"] = APPROVAL_FAILED
+            return {
+                "approval": approval,
+                "errors": _restated(state, "errors")
+                + ["人工批准的执行目标已不存在或不匹配，未执行"],
+            }
+
+        spec = resolve(tool)
+        if spec is None or spec.risk != "high":
+            approval["status"] = APPROVAL_FAILED
+            return {
+                "approval": approval,
+                "errors": _restated(state, "errors")
+                + ["人工批准的工具已不再可执行，未执行"],
+            }
+
+        tool_calls = _restated(state, "tool_calls") + [tool]
+        result_entry, observation, error = await _execute_tool_call(
+            spec=spec,
+            call_id=call_id,
+            args_raw=args_raw,
+            round_no=blocked_entry.get("round", 0),
+            session_factory=session_factory,
+            retriever_provider=retriever_provider,
+        )
+        observations = _restated(state, "observations") + [
+            "人工确认已通过，执行下列调用。",
+            observation,
+        ]
+        errors = _restated(state, "errors")
+        if error is not None:
+            errors = errors + [error]
+        approval["status"] = (
+            APPROVAL_EXECUTED
+            if result_entry.get("status") == EXECUTED
+            else APPROVAL_FAILED
+        )
+        return {
+            "approval": approval,
+            "tool_calls": tool_calls,
+            "tool_inputs": _restated(state, "tool_inputs") + [result_entry],
+            "observations": observations,
+            "errors": errors,
+        }
+
+    return execute_approved_node
 
 
 def make_analysis_node(llm: Any, model: str) -> NodeFn:
@@ -515,6 +816,11 @@ def route_after_planner(state: AgentState) -> str:
 
 def route_after_risk_check(state: AgentState) -> str:
     return "confirm_gate" if state.get("risk_level") == "high" else "executor"
+
+
+def route_after_confirm_gate(state: AgentState) -> str:
+    approval = state.get("approval") or {}
+    return "execute_approved" if approval.get("status") == APPROVAL_APPROVED else "analysis"
 
 
 def route_after_executor(state: AgentState) -> str:

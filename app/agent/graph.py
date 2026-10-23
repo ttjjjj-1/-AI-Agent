@@ -4,7 +4,9 @@
     planner → (risk_check | analysis)
     risk_check → (executor | confirm_gate)
     executor → (executor | confirm_gate | analysis)     # Day 6 的回环，受 MAX_TOOL_ROUNDS 约束
-    confirm_gate → analysis
+    confirm_gate → analysis                            # 无 checkpointer / 非 HITL
+    confirm_gate → (analysis | execute_approved)       # 有 checkpointer（HITL）
+    execute_approved → analysis                        # 只执行被批准的那一条
     analysis → turn_end → END
 
 turn_start / turn_end 是每轮一头一尾：前者归零单轮字段并重算回合边界，后者把
@@ -22,17 +24,21 @@ from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.nodes import (
     make_analysis_node,
     make_confirm_gate_node,
+    make_execute_approved_node,
     make_executor_node,
+    make_hitl_confirm_gate_node,
     make_intent_node,
     make_planner_node,
     make_risk_check_node,
     make_turn_end_node,
     make_turn_start_node,
+    route_after_confirm_gate,
     route_after_executor,
     route_after_intent,
     route_after_planner,
@@ -55,6 +61,7 @@ def build_agent_graph(
     model: str | None = None,
     checkpointer: Any | None = None,
     retriever_provider: Callable[[], Awaitable[Any]] | None = None,
+    hitl: bool | None = None,
 ) -> CompiledStateGraph:
     """装配并编译 Agent 图。
 
@@ -71,8 +78,21 @@ def build_agent_graph(
     风险没有消失，它换了个地方——由一条 AST 守卫（扫 `app/` 下所有调用点）与一条
     FAILED 测试兜住，见 docs/rag-design.md §14.8 R3。
 
+    `hitl` 默认 `None` = 自动：有 checkpointer 就启用 HITL（confirm_gate 调 interrupt），
+    没有就用非 HITL 的只拦停 gate。这样 46 个测试调用点不必补 checkpointer，单轮评测也
+    保持旧行为；生产 HTTP 与跨轮评测有 saver，自动启用。`hitl=True` 但无 checkpointer
+    时显式 `ValueError`：interrupt() 的恢复依赖 checkpoint，不挂 saver 的 HITL 图会得到
+    一个不可恢复的暂停（Day 13 N-2）。`execute_approved` 节点只在 HITL 图里存在。
+
     `model` 不传时取 `settings.llm_model`，这是 `LLM_MODEL` 配置项的第一个消费方。
     """
+    enable_hitl = (checkpointer is not None) if hitl is None else hitl
+    if enable_hitl and checkpointer is None:
+        raise ValueError(
+            "HITL 需要 checkpointer：interrupt() 的恢复依赖 checkpoint；"
+            "无 checkpointer 会得到一个不可恢复的暂停"
+        )
+
     resolved_model = model or get_settings().llm_model
 
     graph: StateGraph[AgentState, Any, Any, AgentState] = StateGraph(AgentState)
@@ -80,7 +100,14 @@ def build_agent_graph(
     graph.add_node("intent", make_intent_node(llm, resolved_model))
     graph.add_node("planner", make_planner_node())
     graph.add_node("risk_check", make_risk_check_node())
-    graph.add_node("confirm_gate", make_confirm_gate_node())
+    if enable_hitl:
+        graph.add_node("confirm_gate", make_hitl_confirm_gate_node())
+        graph.add_node(
+            "execute_approved",
+            make_execute_approved_node(session_factory, retriever_provider),
+        )
+    else:
+        graph.add_node("confirm_gate", make_confirm_gate_node())
     graph.add_node("executor", make_executor_node(
         llm, resolved_model, session_factory, retriever_provider
     ))
@@ -111,7 +138,16 @@ def build_agent_graph(
         route_after_executor,
         {"executor": "executor", "confirm_gate": "confirm_gate", "analysis": "analysis"},
     )
-    graph.add_edge("confirm_gate", "analysis")
+    if enable_hitl:
+        # 闸门只允许去"专用执行节点"或"直接分析"；永远不能回模型驱动的 executor。
+        graph.add_conditional_edges(
+            "confirm_gate",
+            route_after_confirm_gate,
+            {"analysis": "analysis", "execute_approved": "execute_approved"},
+        )
+        graph.add_edge("execute_approved", "analysis")
+    else:
+        graph.add_edge("confirm_gate", "analysis")
     # 记忆的入册在 analysis 之后独立成节点：三处返回值合并写 history 是静默隐患
     # （Step 2 案 C 被否的同一理由），这里一处写入。
     graph.add_edge("analysis", "turn_end")
@@ -122,3 +158,13 @@ def build_agent_graph(
     return graph.compile(checkpointer=checkpointer).with_config(
         {"recursion_limit": RECURSION_LIMIT}
     )
+
+
+async def resume_agent(
+    graph: CompiledStateGraph, config: dict, decision: dict[str, Any]
+) -> dict[str, Any]:
+    """把人工决定送回暂停的图。
+
+    `Command` 只出现在 Agent 层；HTTP 路由只传普通 dict，不 import 框架类型。
+    """
+    return await graph.ainvoke(Command(resume=decision), config)

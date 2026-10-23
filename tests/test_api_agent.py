@@ -80,7 +80,14 @@ async def test_new_session_returns_thread_id_and_ok_answer(api_client: AsyncClie
 
     assert response.status_code == 200
     body = response.json()
-    assert set(body) == {"thread_id", "answer", "answer_status", "errors"}
+    assert set(body) == {
+        "thread_id",
+        "answer",
+        "answer_status",
+        "errors",
+        "pending_confirmation",
+    }
+    assert body["pending_confirmation"] is None
     assert re.fullmatch(r"[0-9a-f]{32}", body["thread_id"]), "thread_id 由服务端 uuid4 颁发"
     assert body["answer"] == "结论：正常。"
     assert body["answer_status"] == "ok"
@@ -203,7 +210,8 @@ class _FakeGraph:
         self._final_state = final_state
 
     async def aget_state(self, config: dict) -> SimpleNamespace:
-        return SimpleNamespace(values={"sentinel": True})
+        # Day 13：chat 路由会读 snapshot.interrupts 判断是否暂停；普通响应为空。
+        return SimpleNamespace(values={"sentinel": True}, interrupts=())
 
     async def ainvoke(self, graph_input: dict, config: dict) -> dict:
         return self._final_state

@@ -47,6 +47,8 @@ EXPECTED_ROUTE_PATHS = {
     "/api/v1/devices/{device_id}/history",
     "/api/v1/devices/{device_id}/health-summary",
     "/api/v1/agent/chat",
+    "/api/v1/agent/confirm",
+    "/api/v1/agent/cancel",
 }
 
 
@@ -224,6 +226,7 @@ async def test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones(grap
         "plan": ["device_control"],
         "risk_level": "high",
         "tool_round": 4,
+        "approval": {"status": "approved", "tool": "上一轮遗留"},
         "errors": ["上一轮的失败说明"],
     }
 
@@ -234,6 +237,7 @@ async def test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones(grap
     assert out["device_id"] == device_id
     assert out["plan"] == [TOOL_PERMISSION]
     assert out["risk_level"] == "low"
+    assert out["approval"] is None, "上一轮的确认记录不能跨轮继承"
     # 与 test_missing_device_id_no_longer_blocks_execution 同口径：executor 进两次
     assert out["tool_round"] == 2
     assert out["tool_inputs"][0]["round"] == 1
@@ -349,16 +353,13 @@ async def test_threshold_change_is_also_high_risk():
     assert out["tool_calls"] == []
 
 
-def test_high_risk_intents_have_no_registered_tool():
-    """两道独立门：路由把高风险带去闸门，注册表里也没有对应条目。
+def test_high_risk_intents_have_no_real_control_tool_and_mock_is_the_only_high_risk_entry():
+    """两道独立门：意图级高风险走闸门；工具级高风险有一个**明确标注的模拟**条目。
 
-    工具名**故意逐个列举**而不是写成"数量==3"：加一个工具就该逼人回来看一眼这条用例，
-    尤其要看下一行——`risk` 全是 low 意味着 executor 里"已注册但高风险→拦"那条分支
-    今天没有任何条目能触发。哪天加了写操作工具，这一行必须跟着改，闸门才算真的有活干。
-
-    Day 12 1C 按上面那句话的要求回来看过并改了这一处：新增的 `search_knowledge` 是**只读**
-    工具（不是写操作），所以列举加一项，而下一行仍然全 low——高风险分支到今天还是没有
-    任何注册条目能触发，这一点没有因为 1C 而改变。
+    工具名故意逐个列举：加一个工具就该逼人回来看一眼。Day 13 按这条测试自己的提醒
+    回来看过——`simulated_device_control` 是第一个 `risk="high"` 的注册条目，但它
+    只读设备档案、不操作真实设备。意图级 `device_control` 仍然没有真实控制工具；
+    这条边界写进 README（D-3/G-6）。
     """
     assert route_after_risk_check({"risk_level": "high"}) == "confirm_gate"
     assert "device_control" in nodes_module.HIGH_RISK_INTENTS
@@ -368,8 +369,12 @@ def test_high_risk_intents_have_no_registered_tool():
         "get_device_by_code",
         "get_device_profile",
         "search_knowledge",
+        "simulated_device_control",
     }
-    assert all(spec.risk == "low" for spec in TOOL_SPECS)
+    high_risk = {spec.name for spec in TOOL_SPECS if spec.risk == "high"}
+    assert high_risk == {"simulated_device_control"}, (
+        "工具级高风险闸门应有且只有模拟条目；真实控制工具接入前必须重新裁定"
+    )
 
 
 # --- 参数边界 --------------------------------------------------------------
@@ -564,6 +569,8 @@ def test_route_table_is_exactly_as_declared():
       "加端点"取代，属**决策变更、不是绕过**——期待集加入 POST /api/v1/agent/chat，
       正则删除（它会挡住所有合理命名；精确集合已覆盖它守的东西）。当天加路由时本
       守卫先红过一次（`['/api/v1/agent/chat']`），证明守卫在岗，随后翻新到此形态。
+    - Day 13 HITL 按裁定 N-7 B + D-1 H1 新增 confirm / cancel；本守卫再次按设计红过，
+      期待集加入两条——不是为了让测试变绿而放宽，而是因为端点本身是裁定的一部分。
 
     取路径用 app.openapi() 而不是遍历 app.routes：FastAPI 0.142 把 include_router 的
     结果包成 `_IncludedRouter`，遍历 app.routes 过滤 APIRoute 会得到空集合，断言会
