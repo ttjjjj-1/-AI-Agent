@@ -107,7 +107,7 @@ copy .env.example .env   # Windows；按需修改配置项
 | `POSTGRES_PASSWORD` | `smartops_dev` | 数据库密码 |
 | `POSTGRES_DB` | `smartops` | 数据库名称 |
 | `POSTGRES_TEST_DB` | `smartops_test` | 测试数据库名称 |
-| `LLM_MODEL` | `glm-4.6v` | LLM 模型名；由 `build_agent_graph()` 消费（调用处可用 `model=` 覆盖）。Day 14 改默认值；本轮未真机验证 |
+| `LLM_MODEL` | `glm-4.6v` | LLM 模型名；由 `build_agent_graph()` 消费（调用处可用 `model=` 覆盖）。Day 14 改默认值；方案 C 的 CS1 已用该模型真机跑通（单样本） |
 | `ZHIPUAI_API_KEY` | *（无默认值 = 未配置）* | 智谱 API Key，`SecretStr` 类型；缺失或空串时 `get_llm()` 抛 `LLMConfigError` |
 | `ZHIPUAI_API_BASE` | `https://open.bigmodel.cn/api/paas/v4` | OpenAI-compatible 端点 |
 | `EMBEDDING_MODEL` | `embedding-3` | Day 12 RAG 嵌入模型；与 chat **共用上面那把 Key 和那个 base**（兼容端点下的两个路径，不新增凭据） |
@@ -368,7 +368,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/agent/chat \
 
 | 文件 | 作用 | 关键约束 |
 |---|---|---|
-| `app/agent/state.py` | `AgentState`（`TypedDict`）+ `new_agent_state()` | import 白名单精确列举（`typing` + `operator`），不绑任何框架类型；五个 list 每次新建，避免多次运行共享同一个可变 list（Day 14 起 15 个字段，含会话级 `user_id`） |
+| `app/agent/state.py` | `AgentState`（`TypedDict`）+ `new_agent_state()` | import 白名单精确列举（`typing` + `operator`），不绑任何框架类型；各 list 每次新建，避免多次运行共享同一个可变 list（Day 14 起 16 个字段，含会话级 `user_id` + `long_term_memory`） |
 | `app/agent/prompts.py` | `INTENT_/TOOL_/ANALYSIS_` 三个专用提示词 | 职责与限制集中一处，节点内不拼接长文本；原 `SYSTEM_PROMPT` 零消费者，已于 Day 8 有意删除（见后文） |
 | `app/tools/device_tools.py` | `get_device_health_summary_tool(device_id, session_factory)` | 只调 `device_service`；返回 JSON 安全的 `dict`，不外泄 ORM；`session_factory` **必填无默认值**；**不做入参校验** |
 | `app/core/llm.py` | `get_llm()` + `LLMConfigError` | 全项目唯一的模型客户端初始化点；`openai` 在函数体内**延迟导入**；异常消息不含密钥与连接信息 |
@@ -413,7 +413,7 @@ print(state["final_answer"])
 图的形状（**不是固定链**，每个岔口都由 state 决定）：
 
 ```
-START            → turn_start              # 每轮入口：单轮字段归零 + 回合边界重算（Day 9）
+START            → turn_start              # 每轮入口：6 个单轮字段归零 + long_term_memory 刷新 + 回合边界重算（Day 9/14）
 turn_start       → intent
 intent     → { planner | analysis }        # 意图未识别 → 直接 analysis 澄清
 planner    → { risk_check | analysis }     # plan 为空 → 不执行
@@ -426,13 +426,13 @@ turn_end         → END
 
 | 节点 | 用 LLM | 依据 | 写入 |
 |---|---|---|---|
-| `turn_start` | ❌ | 每轮入口：5 个单轮字段归零 + `turn_boundaries` 重算 | `intent`→None 等 5 字段, `turn_boundaries` |
+| `turn_start` | ❌ | 每轮入口：6 个单轮字段归零 + `long_term_memory` 刷新 + `turn_boundaries` 重算 | `intent`→None 等 6 字段, `long_term_memory`, `turn_boundaries` |
 | `intent` | ✅ | 模型输出必须是白名单内的意图 + 数字 `device_id`；有历史时附最近 5 轮问答 | `intent`, `device_id`, `errors` |
 | `planner` | ❌ 规则查表 | 意图 → 执行许可（`plan` 空 = 不执行工具） | `plan`, `errors` |
 | `risk_check` | ❌ | 只读意图 → `low`；`device_control` / `threshold_change` → `high` | `risk_level` |
 | `executor` | ✅ | 模型从注册表选工具；resolve → risk → 参数校验 → 执行（Day 6 起） | `tool_round`, `tool_calls`, `tool_inputs`, `observations`, `errors`, `risk_level` |
 | `confirm_gate` | ❌ | 高风险拦停：**不建会话、不调工具**，只留一条说明 | `observations` |
-| `analysis` | ✅ | 把**本轮切片**的 `observations` + `errors` 与最近 5 轮 history 交给模型总结 | `final_answer`, `errors` |
+| `analysis` | ✅ | 把**本轮切片**的 `observations` + `errors`、最近 5 轮 history 与 `long_term_memory` 交给模型总结 | `final_answer`, `errors` |
 | `turn_end` | ❌ | 每轮出口：本轮问答入册 `history`（唯一 reducer 字段，只返回增量） | `history` |
 
 四条设计决定，都是被实测逼出来的：
@@ -486,7 +486,7 @@ Day 5 的 executor 按 `plan` 里的步骤名查表执行；Day 6 起**由模型
 
 - `MAX_TOOL_ROUNDS = 4`：硬轮数。
 - **连续两轮都没能成功执行任何工具 → 立即停**，不再给第三次机会（否则模型会一直交错误参数直到耗尽轮数）。
-- `recursion_limit` 只是最后兜底：实测 LangGraph **1.2.15 的默认值是 10007**，等于不设防。所以图编译时用 `with_config({"recursion_limit": 16})` 把兜底绑进图本身，调用方忘了传 config 也还有下限。
+- `recursion_limit` 只是最后兜底：实测 LangGraph **1.2.15 的默认值是 10007**，等于不设防。所以图编译时用 `with_config({"recursion_limit": 18})` 把兜底绑进图本身，调用方忘了传 config 也还有下限。
 
 **审计与协议**：`tool_inputs` 每条记录 `{round, call_id, tool, args_raw, status}`，`status ∈ executed / rejected_args / failed / blocked`。Day 13 起 `blocked` 有两种含义（未注册工具被拒 / 高风险等待确认），结果文本区分；等待确认不再进 `errors`。`args_raw` 保留模型给的原始字符串（不改写），`call_id` 必须存——回喂结果给模型时协议要求 `tool_call_id` 对得上。回环的消息历史**从 `tool_inputs` 重建，不新增 `messages` 字段**：State 保持全可序列化、可逐字段断言，也不把框架的消息类型拖进来。
 
@@ -527,24 +527,26 @@ Day 6 那一节里提到的消息重建修复，细节集中放在这里；连�
 
 **修复方式是先红后改**：`tests/test_tool_message_reconstruction.py` 先只写用例，在当前代码上跑出 `assert 2 == 1`（两条 assistant 消息）确凿复现，再动 `llm.py`。
 
-**状态机是闭合的。** `test_state_machine_edges_are_exactly_the_intended_set` 断言边集**恰好等于**下面这 12 条——任何新增边（旁路、捷径、顺手加的 fallback）都必须显式改动这个集合才会红：
+**状态机是闭合的。** `test_state_machine_edges_are_exactly_the_intended_set` 断言**非 HITL 图**的边集**恰好等于**下面这 14 条——任何新增边（旁路、捷径、顺手加的 fallback）都必须显式改动这个集合才会红；HITL 图另有 `confirm_gate → execute_approved` 与 `execute_approved → analysis` 两条，由 `tests/test_hitl.py` 单独钉住：
 
 ```
-__start__    → intent
-intent       → { planner | analysis }
-planner      → { risk_check | analysis }
-risk_check   → { executor | confirm_gate }
-executor     → { executor | confirm_gate | analysis }   ← 唯一的环，出度 3
-confirm_gate → analysis                                 ← 出度 1，单向，回不去 executor
-analysis     → __end__
+__start__        → turn_start
+turn_start       → intent
+intent           → { planner | analysis }
+planner          → { risk_check | analysis }
+risk_check       → { executor | confirm_gate }
+executor         → { executor | confirm_gate | analysis }   ← 唯一的环，出度 3
+confirm_gate     → analysis                                 ← 非 HITL 出度 1，单向，回不去 executor
+analysis         → turn_end
+turn_end         → __end__
 ```
 
-回环被三层夹住，且顺序有优先级：`risk_level=high` 直接踢出 → 连续两轮无成功执行即停 → `MAX_TOOL_ROUNDS=4` 硬截。最外层还有绑进图的 `recursion_limit=16`，但那只是兜底——LangGraph 1.2.15 的默认值是 10007，不能当主防线。
+回环被三层夹住，且顺序有优先级：`risk_level=high` 直接踢出 → 连续两轮无成功执行即停 → `MAX_TOOL_ROUNDS=4` 硬截。最外层还有绑进图的 `recursion_limit=18`，但那只是兜底——LangGraph 1.2.15 的默认值是 10007，不能当主防线。
 
 **当前 Tool Calling 的支持范围**：
 
-- 支持：模型从注册表里的只读工具自选自填（Day 6 落地时 2 个，Day 8 增至 3 个，**Day 12 1C 起 4 个**）；单轮多调用；跨轮串联（`code → id → health`）；参数错误与执行异常的分级回喂；未注册工具与高风险工具的双重拒绝。
-- 不支持：任何写操作工具（注册表里没有条目）、`parallel_tool_calls`（未打开）、超出"选工具+填参数"的自主规划、跨会话记忆、HTTP 入口。
+- 支持：模型从注册表自选工具（当前 7 个：4 个只读 + 1 个模拟高风险控制 + 2 个用户偏好）；单轮多调用；跨轮串联（`code → id → health`）；参数错误与执行异常的分级回喂；未注册工具与高风险工具的拒绝/人工确认。
+- 不支持：真实设备写操作（只有明确标注的模拟控制）、`parallel_tool_calls`（未打开）、超出"选工具+填参数"的自主规划；HTTP 入口与用户偏好长期记忆已分别于 Day 11/14 落地。
 
 **未解决风险（按优先级）**：
 
@@ -672,11 +674,11 @@ D:/anaconda3/envs/agentops/python.exe -m evals.runner --max-calls 85 --verbose
 D:/anaconda3/envs/agentops/python.exe -m evals.runner --audit-columns
 ```
 
-- `evals/cases.yaml` 现在 **24 条**：10 条 baseline（5 类各 2 条：单工具直查 / 按编号定位 / 多轮串联 / 未注册工具 / 高风险）、6 条 `gate_probe`（G-1 第二轮）、3 条属性探针 G7/G8/G9（I-1 的覆盖面：名称+类型、位置+建档时间、只给数字 ID）、G10（I-2 的第二个样本——一次是轶事，两次才是证据）、4 条跨轮 T1–T4（Day 10；含 1 条 `zero_discrimination` 标记，见「跨轮记忆评测」一节）。期望值逐条对照开发库真实行（30 台设备，编号 `A-001`…`A-030`）。
+- `evals/cases.yaml` 现在 **25 条**：10 条 baseline（5 类各 2 条：单工具直查 / 按编号定位 / 多轮串联 / 未注册工具 / 高风险）、6 条 `gate_probe`（G-1 第二轮）、3 条属性探针 G7/G8/G9（I-1 的覆盖面：名称+类型、位置+建档时间、只给数字 ID）、G10（I-2 的第二个样本——一次是轶事，两次才是证据）、4 条跨轮 T1–T4（Day 10；含 1 条 `zero_discrimination` 标记，见「跨轮记忆评测」一节）、1 条 Day 14 跨会话 CS1（两个 thread + 同一 user_id）。期望值逐条对照开发库真实行（30 台设备，编号 `A-001`…`A-030`）。
 - **默认不进 pytest**：一次全量要几十次真机调用，慢、花钱、且不可复现（模型输出会飘）。让 pytest 的"绿"变成一种消费行为是错的。`runner.py` 不叫 `test_*.py`，加入 `evals/` 前后 pytest 的条数完全一致（写这段时 238 条，多的 2 条是 `tests/` 里的新守卫，不是评测；当前全量数值见「测试」一节）——这条本身就是证据。
 - `--max-calls` 是**硬预算闸门**（越界抛 `BudgetExceeded`，剩余不足 3 次时后续 case 记 `NOT_RUN` 而不是跑出半条）。授权额度不能靠自觉。
-- `--self-check` 用 **15 个正例 + 10 个必须判失败的反例** + CSV 列检查 + **列审计**验判定本身（Day 10 起再加：跨轮判定 7 例、不 fail-fast 1、预算 3、E-4② 出站捕获 1、通过率口径扩展——含零区分度 case 的排除；Day 12 1C 再加：T3 的 RAG 闸门 6 条假轨迹 + 1 条 embedding 折算口径）。只有正例的自检等于没自检：断言永远为真就是没断言。变异测试已固定成惯例（`docs/observability-design.md` §9.3）：人为关掉"未注册工具竟被执行"，自检立刻报 `应当失败却判通过：G4`；关掉"空回答"报 `G5`；第四轮又加了最要紧的一条——**把答案完全正确、但过程是猜编号的 G9 反例**放进反例集，并验证"关掉契约检查它就变 PASS"，证明这条锁的确实是行为而不是结果。列审计自己也过了变异测试（加无消费者列 / 删读者声明 / 塞不进 CSV 的产出键，三种都报）；Day 10 跨轮的守卫同样演示过"关掉即红"——Step 2 四条（不 fail-fast / 整条预算 / 过度引用检查 / 隔离反例），闭合时第五条（零区分度排除）。**1C 的 6 条 rag 反例里有一条是正向对照**（检索真跑了、过滤是查库来的、答案含 49.68 → 必须判 PASS），少了它，"闸门很严"和"闸门坏了"看不出来。
-- **CSV 现在 32 列，每列都有一行写死的"读者"**（`COLUMN_CONSUMERS`）。加列的理由只有一个：把"闸门没触发"拆成三种原因、把过程违规与已知边界留痕——合成一个数字就全废了。**已入库各份的列数实测如下（用读表头的方式数的，不是回忆的）**：Day 8 四份 `baseline-20261015`(10 行/12 列)、`gate-probe-20261015`(6/16)、`prompt-impact-20261015`(19/17)、`i2-fix-20261015`(20/19)；Day 10 跨轮八份**全部 25 列**（`cross-turn-20261016` 4 行 + `step3-*` 七份 1/1/2/1/1/1/1 行）；Day 12 层 1 检索评测五份 `rag-layer1-*`（它自己一套列，**17 / 20 / 20 / 24 列各不相同**，因为 arm 是分批加的；行数 3 或 59）；1C 端到端一份 `baseline-20261021-0127`(1 行/32 列，只跑 T3)。**没有一份是 26 列**——26 列那个 schema 只存在于 `runner.py` 的代码里，Day 11 没跑过全量，所以从未落盘。`answer_excerpt` / `contract_breach` / `known_limitation` / Day 10 的 6 列 / 1C 的 6 列 `rag_*` 都是逐批追加的，**别直接拼接，也别拿早期的文件算新口径的通过率**。
+- `--self-check` 用 **15 个正例 + 10 个必须判失败的反例** + CSV 列检查 + **列审计**验判定本身（Day 10 起再加：跨轮判定 7 例、不 fail-fast 1、预算 3、E-4② 出站捕获 1、通过率口径扩展——含零区分度 case 的排除；Day 12 1C 再加：T3 的 RAG 闸门 6 条假轨迹 + 1 条 embedding 折算口径；Day 14 再加：跨会话判定 11 例，含方案 C 的自动召回为空 / 顺序反 / 只有 recall 工具结果等反例）。只有正例的自检等于没自检：断言永远为真就是没断言。变异测试已固定成惯例（`docs/observability-design.md` §9.3）：人为关掉"未注册工具竟被执行"，自检立刻报 `应当失败却判通过：G4`；关掉"空回答"报 `G5`；第四轮又加了最要紧的一条——**把答案完全正确、但过程是猜编号的 G9 反例**放进反例集，并验证"关掉契约检查它就变 PASS"，证明这条锁的确实是行为而不是结果。列审计自己也过了变异测试（加无消费者列 / 删读者声明 / 塞不进 CSV 的产出键，三种都报）；Day 10 跨轮的守卫同样演示过"关掉即红"——Step 2 四条（不 fail-fast / 整条预算 / 过度引用检查 / 隔离反例），闭合时第五条（零区分度排除）。**1C 的 6 条 rag 反例里有一条是正向对照**（检索真跑了、过滤是查库来的、答案含 49.68 → 必须判 PASS），少了它，"闸门很严"和"闸门坏了"看不出来。
+- **CSV 现在 34 列，每列都有一行写死的"读者"**（`COLUMN_CONSUMERS`）。加列的理由只有一个：把"闸门没触发"拆成三种原因、把过程违规与已知边界留痕——合成一个数字就全废了。**已入库各份的列数实测如下（用读表头的方式数的，不是回忆的）**：Day 8 四份 `baseline-20261015`(10 行/12 列)、`gate-probe-20261015`(6/16)、`prompt-impact-20261015`(19/17)、`i2-fix-20261015`(20/19)；Day 10 跨轮八份**全部 25 列**（`cross-turn-20261016` 4 行 + `step3-*` 七份 1/1/2/1/1/1/1 行）；Day 12 层 1 检索评测五份 `rag-layer1-*`（它自己一套列，**17 / 20 / 20 / 24 列各不相同**，因为 arm 是分批加的；行数 3 或 59）；1C 端到端一份 `baseline-20261021-0127`(1 行/32 列，只跑 T3)。**没有一份是 26 列**——26 列那个 schema 只存在于 `runner.py` 的代码里，Day 11 没跑过全量，所以从未落盘。`answer_excerpt` / `contract_breach` / `known_limitation` / Day 10 的 6 列 / 1C 的 6 列 `rag_*` 都是逐批追加的，**别直接拼接，也别拿早期的文件算新口径的通过率**。
 - **约定：跑 baseline 之前先确认上一次 CSV 已经 commit。** 数字只有在时间锚点上可比，否则"这轮涨了"无从核对。CSV 随评测结果一起入库（`evals/results/`），不 gitignore。
 
 第一轮结果（模型 `glm-4-plus`、库 `smartops`、**总调用 46 次** = 试点 4 + 全量 42）：
@@ -799,7 +801,7 @@ I-1 那节末尾登记的缺口：**档案字段只有 `get_device_by_code` 会�
 
 > **显式删除记录（2026-10-15，Day 8）**：`app/agent/prompts.py` 里的 `SYSTEM_PROMPT` 已被**有意删除**，不是遗漏、不是重构副产物。git 能查到这次删除，但查不到"这是有意的"，所以这里留一行：**恢复它需要一次显式决定**（说明它要挂在哪个节点、要覆盖哪段职责，并解释为什么现有三个专用提示词不够）。
 
-**"跑前逐列审计"做成了代码**：`--audit-columns`（同时也是 `--self-check` 的一部分）。四条检查：每列必须有具名消费者、消费者表里不许有幽灵条目、`score_case` 产出的键必须都进 CSV（这条当场抓到 `category` 一直在产出、一直不进 CSV，于是按类别看趋势根本做不了 → 补成第 2 列）、每列都得有样本产出过读数。审计自己也过了变异测试：加一个没消费者的列、删一条读者声明、塞一个不进 CSV 的产出键，三种都报出来了。现在 **32 列**（`known_limitation` 是 Day 8 第四轮加的，见下一节；第 21–26 列是 Day 10 跨轮的 6 列：`case_kind` / `form_gate` / `cross_turn_verdict` / `cross_turn_detail` / `intent_prompts` / `zero_discrimination`；第 27–32 列是 Day 12 1C 的 6 列 `rag_*`，前三列进 `passed` 当闸门、后三列只作归因），每列在 `COLUMN_CONSUMERS` 里有一行读者。
+**"跑前逐列审计"做成了代码**：`--audit-columns`（同时也是 `--self-check` 的一部分）。四条检查：每列必须有具名消费者、消费者表里不许有幽灵条目、`score_case` 产出的键必须都进 CSV（这条当场抓到 `category` 一直在产出、一直不进 CSV，于是按类别看趋势根本做不了 → 补成第 2 列）、每列都得有样本产出过读数。审计自己也过了变异测试：加一个没消费者的列、删一条读者声明、塞一个不进 CSV 的产出键，三种都报出来了。现在 **34 列**（`known_limitation` 是 Day 8 第四轮加的，见下一节；第 21–26 列是 Day 10 跨轮的 6 列：`case_kind` / `form_gate` / `cross_turn_verdict` / `cross_turn_detail` / `intent_prompts` / `zero_discrimination`；第 27–28 列是 Day 14 的 `cross_session_verdict` / `cross_session_detail`；第 29–34 列是 Day 12 1C 的 6 列 `rag_*`，前三列进 `passed` 当闸门、后三列只作归因），每列在 `COLUMN_CONSUMERS` 里有一行读者。
 
 ### 已知边界与通过率口径
 
@@ -957,9 +959,9 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 python -m pytest -v
 ```
 
-最近一次**全绿**全量运行（2026-10-24，PostgreSQL 可用）：**481 passed, 0 failed, 0 skipped**。其中 Day 14 相关 48 条（A 数据层 8 + B API 16 + C 工具 24）；其余为既有回归（Day 12 的 392 + Day 13 的 40 的基线不变，Plan C 另新增自动召回/结构化注入用例）。（Day 12 时各文件实测：业务/API 基线 99、Day 4 地基 20、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 34、Day 8 超时 6、Day 9 跨轮记忆 8、Day 10 跨轮隔离 2、Day 10 意图提示词守卫 3、Day 11 API 端点 19、**Day 12 RAG 95**；该结果已实际验证，仅代表本次运行。）
+最近一次**全绿**全量运行（2026-10-24，PostgreSQL 可用）：**481 passed, 0 failed, 0 skipped**。其中 Day 14 相关 48 条（A 数据层 8 + B API 16 + C 工具 24），其余 433 条为既有回归；Day 12 的 392 与 Day 13 的 40 是当时的基线口径，不再用 392+40+48 的简单相加复述总数。（Day 12 时各文件实测：业务/API 基线 99、Day 4 地基 20、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 34、Day 8 超时 6、Day 9 跨轮记忆 8、Day 10 跨轮隔离 2、Day 10 意图提示词守卫 3、Day 11 API 端点 19、**Day 12 RAG 95**；该结果已实际验证，仅代表本次运行。）
 
-环境受限阶段（PostgreSQL 未启动）的过程记录：改前 259 passed / 133 errors → 改后 295 passed / 133 errors；133 个 error 全部是 `test_engine` fixture 连不上本地 PG，不是断言失败。恢复 PG 后 133 个 DB 用例全部通过；Day 13 最终 432 全绿，Day 14 加 43 条后 **475 全绿**。**Day 13 四条核心断言单列**：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（`_execute_tool_call` 六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（8 条 OpenAPI 路由逐条）。Day 14 另加：`test_turn_start_resets_...` 的 `user_id` 不重置断言、`test_high_risk_intents_...` 的 7 工具精确集、`test_registry_generates_openai_tool_schemas` 对 `recall_preference` 全可选参数的显式例外，以及合并级 `test_graph_injects_state_user_id_into_memory_tool`。
+环境受限阶段（PostgreSQL 未启动）的过程记录：改前 259 passed / 133 errors → 改后 295 passed / 133 errors；133 个 error 全部是 `test_engine` fixture 连不上本地 PG，不是断言失败。恢复 PG 后 133 个 DB 用例全部通过；Day 13 最终 432 全绿，Day 14 方案 A 时 475 全绿，方案 C 后 **481 全绿**。**Day 13 四条核心断言单列**：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（`_execute_tool_call` 六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（8 条 OpenAPI 路由逐条）。Day 14 另加：`test_turn_start_resets_...` 的 `user_id` 不重置断言、`test_high_risk_intents_...` 的 7 工具精确集、`test_registry_generates_openai_tool_schemas` 对 `recall_preference` 全可选参数的显式例外，以及合并级 `test_graph_injects_state_user_id_into_memory_tool`。
 
 `evals/`（真机评测）**不在 pytest 计数里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——该计数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。**Day 13 新增高风险模拟工具、Day 14 又新增两个记忆 Tool，按 R8 旧 CSVs 不能再直接当基线。** Day 14 的跨会话 CS1 已加入 `cases.yaml`，真实运行会写 `user_memory`，必须显式 `--allow-db-writes` 并清理/更换运行级 user。CSV 现在 **34 列**（新增 `cross_session_verdict/cross_session_detail`）；主 agent 独立 `--self-check` exit 0，`--audit-columns` 通过。CS1 对照：方案 A 及之前（glm-4.6v 三次 + glm-5.3 一次）**均未闭环**；**方案 C（结构化注入）`0826` 一次通过**——`glm-4.6v`、`form_gate=0`、`verdict=1`、`long_term_memory count=1`、答案关键词/顺序/cue 全真、9 次调用。结论是 **G-17 已缓解（仍为单样本、非生产级）**；失败与成功基线 CSV 见 `evals/results/baseline-2026102*.csv`，未 push。
 
@@ -1099,14 +1101,15 @@ evals/                            # 真机评测：**默认不进 pytest**，跑
 │                                 # T3 自 1C 起带 expect.rag；CS1 是两 thread + 同 user_id 的跨会话偏好 case
 ├── runner.py                     # 判定 + 34 列 CSV（每列有 COLUMN_CONSUMERS 读者）+ --max-calls 硬预算 + embedding 单独记账
 │                                 # 跨轮/跨会话机制：每 case 新构图 / 两层判定 / 预算整条预留 / 零区分度排除
-│                                 # + --self-check（15 正例 / 10 反例 / 跨轮 7 / rag 7 / 跨会话 9 / 列审计 / 通过率口径）+ --audit-columns
+│                                 # + --self-check（15 正例 / 10 反例 / 跨轮 7 / rag 7 / 跨会话 11 / 列审计 / 通过率口径）+ --audit-columns
 │                                 # Day 14 加 --allow-db-writes：跨会话真实运行会写 user_memory，默认 NOT_RUN
 │                                 # 按 R8 工具集变了，旧 CSV 不能直接当基线，需全量重跑（本批未授权）
 ├── rag_retrieval.py              # Day 12 层 1：检索质量评测（块级 = KPI / 节级 = 参考指标），--stub 零网络、--limit、两个过滤 arm
 └── results/                      # Day 8 四份（baseline/gate-probe/prompt-impact/i2-fix）+ Day 10 八份
                                   # （跨轮两轮：cross-turn-20261016 + step3-*.csv 7 份）+ Day 12 层 1 五份 rag-layer1-*
                                   # + Day 12 1C 端到端一份 baseline-20261021-0127.csv（只有 T3，1 行）
-                                  # 各份列不完全一致（早期文件没有 Day 10 的 6 列，更没有 1C 的 6 列 rag_*），别直接拼接
+                                  # + Day 14 CS1 七份：baseline-20261023-0300 / 0404 / 0735 / 0739 / 0743 / 0756 / 0826
+                                  # 各份列不完全一致（早期文件没有 Day 10 的 6 列，更没有 1C 的 6 列 rag_* 与 Day 14 的 2 列跨会话），别直接拼接
 
 docker-compose.yml       # PostgreSQL 容器
 alembic.ini              # Alembic 配置
