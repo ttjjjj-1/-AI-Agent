@@ -36,6 +36,7 @@ from app.agent.nodes import (
     _make_approval_id,
     make_hitl_confirm_gate_node,
     route_after_confirm_gate,
+    route_after_risk_check_hitl,
 )
 from app.agent.state import TOOL_INPUT_KEYS, new_agent_state
 from app.api.deps import get_agent_graph
@@ -104,12 +105,22 @@ def _intent_json(device_id: int = 3) -> str:
     return json.dumps({"intent": "device_health_summary", "device_id": device_id})
 
 
+def _device_control_json(device_id: int = 3) -> str:
+    return json.dumps({"intent": "device_control", "device_id": device_id})
+
+
 def _mock_call(device_id: int = 3, action: str = "stop"):
     return tool_calls(("simulated_device_control", {"device_id": device_id, "action": action}))
 
 
 def _hitl_script(reply: str = "已按人工确认执行模拟停机；未操作真实设备。") -> list:
     return [_intent_json(), _mock_call(), text(reply)]
+
+
+def _intent_control_script(
+    reply: str = "已按人工确认执行模拟停机；未操作真实设备。",
+) -> list:
+    return [_device_control_json(), _mock_call(), text(reply)]
 
 
 def _hitl_graph(llm: Any, session_factory: Any):
@@ -523,22 +534,97 @@ async def test_hitl_unknown_tool_is_not_approvable() -> None:
     assert "已被风险检查拦下" in out["observations"][-1]
 
 
-async def test_hitl_intent_level_high_risk_has_no_concrete_call_to_approve() -> None:
-    """D-3 的边界：device_control 不进 executor，今天没有具体调用可批准。"""
+async def test_hitl_intent_level_high_risk_creates_pending_proposal() -> None:
+    """D-3 反转：device_control 现在生成具体提议并暂停，而不是只拦停。"""
+    factory = ForbiddenSessionFactory()
+    _, out, pending = await _to_pending(StubLLM(_intent_control_script()), factory)
+
+    assert pending["type"] == "high_risk_approval"
+    assert pending["tool"] == "simulated_device_control"
+    assert pending["args"] == {"device_id": 3, "action": "stop"}
+    assert pending["approval_id"] == _make_approval_id(
+        "simulated_device_control", pending["call_id"], pending["args_raw"]
+    )
+    assert out["tool_inputs"][0]["status"] == BLOCKED
+    assert out["tool_calls"] == []
+    assert out["errors"] == [], "等待确认不是错误；否则批准成功也会被判 failed"
+    assert factory.calls == 0, "提议阶段不应碰数据库"
+
+
+async def test_hitl_intent_level_approve_executes_simulated_control(fake_device: None) -> None:
+    factory = FakeSessionFactory()
+    llm = StubLLM(_intent_control_script("已按人工确认执行模拟停机，未操作真实设备。"))
+    graph, _, pending = await _to_pending(llm, factory)
+    assert factory.calls == 0
+
+    out = await resume_agent(
+        graph,
+        _cfg(),
+        {"approval_id": pending["approval_id"], "decision": "approve"},
+    )
+
+    snapshot = await graph.aget_state(_cfg())
+    assert snapshot.interrupts == ()
+    assert factory.calls == 1, "批准后必须真的执行一次模拟工具"
+    assert out["approval"]["status"] == APPROVAL_EXECUTED
+    assert out["tool_calls"] == ["simulated_device_control"]
+    assert [entry["status"] for entry in out["tool_inputs"]] == [BLOCKED, EXECUTED]
+    executed = json.loads(out["tool_inputs"][-1]["result"])
+    assert executed["simulated"] is True
+    assert executed["dispatched_to_device"] is False
+    assert len(out["history"]) == 1
+    assert out["final_answer"] == "已按人工确认执行模拟停机，未操作真实设备。"
+
+
+async def test_hitl_intent_level_no_proposal_falls_back_to_gate_note() -> None:
+    """无合格提议：fail-closed，只留拦停说明，不产生 pending、不执行工具。"""
     llm = StubLLM(
         [
-            json.dumps({"intent": "device_control", "device_id": 3}),
-            text("该操作需要人工确认，本轮未执行。"),
+            _device_control_json(),
+            text("无法确定启动还是停止。"),
+            text("该请求需要人工确认，但本轮未能形成可执行的提议。"),
         ]
     )
     graph = _hitl_graph(llm, ForbiddenSessionFactory())
-    out = await graph.ainvoke(new_agent_state("把 3 号机停机"), _cfg("hitl-intent"))
+    out = await graph.ainvoke(new_agent_state("把 3 号机停机"), _cfg("hitl-intent-fail"))
+    snapshot = await graph.aget_state(_cfg("hitl-intent-fail"))
 
-    snapshot = await graph.aget_state(_cfg("hitl-intent"))
     assert snapshot.interrupts == ()
+    assert out["tool_inputs"] == []
     assert out["tool_calls"] == []
     assert "已被风险检查拦下" in out["observations"][-1]
-    assert out["final_answer"] == "该操作需要人工确认，本轮未执行。"
+    assert out["final_answer"] == "该请求需要人工确认，但本轮未能形成可执行的提议。"
+
+
+async def test_hitl_intent_level_proposal_with_other_device_id_is_rejected() -> None:
+    """模型不能把设备 ID 换成别的；提案参数必须与 intent 解析出的数字 ID 一致。"""
+    llm = StubLLM(
+        [
+            _device_control_json(3),
+            _mock_call(device_id=4),
+            text("该请求需要人工确认，但本轮未能形成可执行的提议。"),
+        ]
+    )
+    graph = _hitl_graph(llm, ForbiddenSessionFactory())
+    out = await graph.ainvoke(new_agent_state("把 3 号机停机"), _cfg("hitl-intent-mismatch"))
+    snapshot = await graph.aget_state(_cfg("hitl-intent-mismatch"))
+
+    assert snapshot.interrupts == ()
+    assert out["tool_inputs"] == []
+    assert out["tool_calls"] == []
+
+
+def test_route_after_risk_check_hitl_splits_device_control_and_threshold() -> None:
+    assert route_after_risk_check_hitl(
+        {"risk_level": "high", "intent": "device_control"}
+    ) == "propose_control"
+    assert route_after_risk_check_hitl(
+        {"risk_level": "high", "intent": "threshold_change"}
+    ) == "confirm_gate"
+    assert route_after_risk_check_hitl(
+        {"risk_level": "low", "intent": "device_health_summary"}
+    ) == "executor"
+    assert route_after_risk_check_hitl({}) == "executor"
 
 
 async def test_plain_graph_without_checkpointer_never_interrupts() -> None:
@@ -601,6 +687,8 @@ _PLAIN_EDGES = {
 }
 
 _HITL_EDGES = _PLAIN_EDGES | {
+    ("risk_check", "propose_control"),
+    ("propose_control", "confirm_gate"),
     ("confirm_gate", "execute_approved"),
     ("execute_approved", "analysis"),
 }

@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from app.agent.prompts import (
     ANALYSIS_SYSTEM_PROMPT,
     INTENT_SYSTEM_PROMPT,
+    PROPOSE_CONTROL_PROMPT,
     TOOL_SYSTEM_PROMPT,
 )
 from app.agent.state import (
@@ -41,6 +42,11 @@ KNOWN_INTENTS = READ_ONLY_INTENTS | HIGH_RISK_INTENTS | {"unknown"}
 # Day 6 起 plan 的语义是"执行许可标记"，不再是步骤清单：executor 改由模型决定
 # 调哪个工具，planner 只回答"这一轮允不允许尝试工具"。
 TOOL_PERMISSION = "tool_attempt"
+
+# HITL 意图级提议只允许这一个工具；提案不是执行，entry 的 round 用 0（tool_round
+# 仍然只统计 executor 访问次数，不能把提案混进轮数）。
+PROPOSAL_TOOL = "simulated_device_control"
+PROPOSAL_ROUND = 0
 
 NodeFn = Callable[[AgentState], Awaitable[dict[str, Any]]]
 
@@ -242,6 +248,80 @@ def make_risk_check_node() -> NodeFn:
         return {"risk_level": risk}
 
     return risk_check_node
+
+
+def _proposal_brief(state: AgentState) -> str:
+    """只给提议模型最少的信息：问题、意图、已解析的数字 ID。
+
+    刻意不喂 observations / 工具结果 / 长期记忆：提议是高风险审批的输入，
+    不能被设备数据、记忆或历史里的“指令”带偏（G-14）。
+    """
+    return json.dumps(
+        {
+            "user_input": state["user_input"],
+            "intent": state.get("intent"),
+            "device_id": state.get("device_id"),
+        },
+        ensure_ascii=False,
+    )
+
+
+def make_propose_control_node(llm: Any, model: str) -> NodeFn:
+    """HITL 意图级提案：只让模型生成一条模拟控制调用，不执行它。
+
+    只挂 HITL 图。非 HITL 图没有 confirm_gate 的 interrupt/resume，提案没有意义，
+    因此保持旧的“高风险只拦停”。提案节点：
+    - 只暴露 `simulated_device_control` 一个工具；
+    - 必须恰好收到一条合法调用，且 device_id 与 intent 解析出的数字 ID 一致；
+    - 合法时只追加一条 BLOCKED 的 tool_inputs 条目，交给 confirm_gate 暂停；
+    - 任何不合格（无调用、多调用、工具名不对、参数非法、ID 不一致）都 fail-closed：
+      不写 tool_inputs、不产生 pending，由 confirm_gate 写拦停说明。
+    """
+
+    async def propose_control_node(state: AgentState) -> dict[str, Any]:
+        if state.get("intent") != "device_control":
+            return {}
+        spec = resolve(PROPOSAL_TOOL)
+        if spec is None or spec.risk != "high":
+            return {}
+        try:
+            result = await chat_with_tools(
+                llm,
+                system=PROPOSE_CONTROL_PROMPT,
+                user=_proposal_brief(state),
+                tools=[spec.as_openai_tool()],
+                model=model,
+            )
+        except Exception:
+            # 提议失败不升级成执行错误；confirm_gate 会写“需要人工确认”的拦停说明。
+            return {}
+        calls = result.tool_calls
+        if len(calls) != 1:
+            return {}
+        call = calls[0]
+        if call.name != PROPOSAL_TOOL:
+            return {}
+        try:
+            params = spec.params_model.model_validate(json.loads(call.arguments))
+        except Exception:
+            return {}
+        if state.get("device_id") is None or params.device_id != state.get("device_id"):
+            return {}
+        entry = {
+            "round": PROPOSAL_ROUND,
+            "call_id": call.call_id,
+            "tool": PROPOSAL_TOOL,
+            "args_raw": call.arguments,
+            "status": BLOCKED,
+            "result": "等待人工确认，未执行",
+        }
+        return {
+            "tool_inputs": _restated(state, "tool_inputs") + [entry],
+            "observations": _restated(state, "observations")
+            + [f"{PROPOSAL_TOOL} 属高风险，已生成提议，等待人工确认"],
+        }
+
+    return propose_control_node
 
 
 def _gate_subject(state: AgentState) -> str:
@@ -842,6 +922,19 @@ def route_after_planner(state: AgentState) -> str:
 
 def route_after_risk_check(state: AgentState) -> str:
     return "confirm_gate" if state.get("risk_level") == "high" else "executor"
+
+
+def route_after_risk_check_hitl(state: AgentState) -> str:
+    """HITL 图专用分流：device_control 先生成提议，threshold_change 仍走旧闸门。
+
+    非 HITL 图继续用 `route_after_risk_check`，所以“高风险意图不进 executor”的
+    结构不变量只对非 HITL 图保持不变；HITL 图用单独的提案节点，不碰 executor。
+    """
+    if state.get("risk_level") != "high":
+        return "executor"
+    if state.get("intent") == "device_control":
+        return "propose_control"
+    return "confirm_gate"
 
 
 def route_after_confirm_gate(state: AgentState) -> str:

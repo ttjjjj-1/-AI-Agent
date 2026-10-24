@@ -2,7 +2,9 @@
 
     START → turn_start → intent → (planner | analysis)
     planner → (risk_check | analysis)
-    risk_check → (executor | confirm_gate)
+    risk_check → (executor | confirm_gate)             # 非 HITL
+    risk_check → (executor | propose_control | confirm_gate)  # HITL：device_control 先提案
+    propose_control → confirm_gate                    # HITL 提案，不执行
     executor → (executor | confirm_gate | analysis)     # Day 6 的回环，受 MAX_TOOL_ROUNDS 约束
     confirm_gate → analysis                            # 无 checkpointer / 非 HITL
     confirm_gate → (analysis | execute_approved)       # 有 checkpointer（HITL）
@@ -35,6 +37,7 @@ from app.agent.nodes import (
     make_hitl_confirm_gate_node,
     make_intent_node,
     make_planner_node,
+    make_propose_control_node,
     make_risk_check_node,
     make_turn_end_node,
     make_turn_start_node,
@@ -43,6 +46,7 @@ from app.agent.nodes import (
     route_after_intent,
     route_after_planner,
     route_after_risk_check,
+    route_after_risk_check_hitl,
 )
 from app.agent.state import MAX_TOOL_ROUNDS, AgentState
 from app.core.config import get_settings
@@ -115,6 +119,10 @@ def build_agent_graph(
     graph.add_node("risk_check", make_risk_check_node())
     if enable_hitl:
         graph.add_node("confirm_gate", make_hitl_confirm_gate_node())
+        # 只挂 HITL 图：没有 interrupt/resume 时提案没有意义，非 HITL 图保持旧拦停。
+        graph.add_node(
+            "propose_control", make_propose_control_node(llm, resolved_model)
+        )
         graph.add_node(
             "execute_approved",
             make_execute_approved_node(session_factory, retriever_provider),
@@ -141,11 +149,23 @@ def build_agent_graph(
         route_after_planner,
         {"risk_check": "risk_check", "analysis": "analysis"},
     )
-    graph.add_conditional_edges(
-        "risk_check",
-        route_after_risk_check,
-        {"executor": "executor", "confirm_gate": "confirm_gate"},
-    )
+    if enable_hitl:
+        graph.add_conditional_edges(
+            "risk_check",
+            route_after_risk_check_hitl,
+            {
+                "executor": "executor",
+                "confirm_gate": "confirm_gate",
+                "propose_control": "propose_control",
+            },
+        )
+        graph.add_edge("propose_control", "confirm_gate")
+    else:
+        graph.add_conditional_edges(
+            "risk_check",
+            route_after_risk_check,
+            {"executor": "executor", "confirm_gate": "confirm_gate"},
+        )
     graph.add_conditional_edges(
         "executor",
         route_after_executor,

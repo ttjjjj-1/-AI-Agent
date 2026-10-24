@@ -305,6 +305,7 @@ def _fields_written_without_reading_old(func) -> list[str]:
 
 _APPENDING_FACTORIES = (
     "make_planner_node",
+    "make_propose_control_node",
     "make_executor_node",
     "make_confirm_gate_node",
     "make_hitl_confirm_gate_node",
@@ -325,11 +326,13 @@ def test_appending_nodes_read_old_values_first(factory):
     assert offenders == [], f"{factory} 写了 {offenders} 却没先读旧值"
 
 
-def test_append_guard_covers_both_tool_inputs_writers():
-    """覆盖守卫：两个授权写入方都必须进"只追加"检查，不能只查 executor。"""
-    assert {"make_executor_node", "make_execute_approved_node"} <= set(
-        _APPENDING_FACTORIES
-    )
+def test_append_guard_covers_all_tool_inputs_writers():
+    """覆盖守卫：三个 tool_inputs 写入方都必须进"只追加"检查，不能只查 executor。"""
+    assert {
+        "make_propose_control_node",
+        "make_executor_node",
+        "make_execute_approved_node",
+    } <= set(_APPENDING_FACTORIES)
 
 
 def test_the_old_value_guard_ignores_compliant_nodes():
@@ -416,6 +419,7 @@ _NODE_FACTORY_NAMES = (
     "make_risk_check_node",
     "make_confirm_gate_node",
     "make_hitl_confirm_gate_node",
+    "make_propose_control_node",
     "make_executor_node",
     "make_execute_approved_node",
     "make_analysis_node",
@@ -427,7 +431,14 @@ _NODE_FACTORY_NAMES = (
     [
         ("turn_boundaries", ["make_turn_start_node"]),
         ("long_term_memory", ["make_turn_start_node"]),
-        ("tool_inputs", ["make_executor_node", "make_execute_approved_node"]),
+        (
+            "tool_inputs",
+            [
+                "make_propose_control_node",
+                "make_executor_node",
+                "make_execute_approved_node",
+            ],
+        ),
         ("history", ["make_turn_end_node"]),
     ],
 )
