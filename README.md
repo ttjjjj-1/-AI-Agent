@@ -926,10 +926,14 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 - 全量 **475 passed, 0 failed, 0 skipped**：Day 12 的 392 + Day 13 的 40 + Day 14 的 43（A 8 / B 16 / C 19）。
 - 合并时唯一红 `test_registry_generates_openai_tool_schemas`：`recall_preference(key=None)` 是合法的全可选参数工具，Pydantic 省略 `required`；主 agent 翻新守卫，只允许该工具无 required，其余工具仍必须有必填参数。
 - 评测侧新增跨会话 CS1（两个 thread + 同一 user_id，第二段不重述偏好），独立 `cross_session_verdict` 列与 `--allow-db-writes` 闸门；CSV 34 列。主 agent 独立跑 `--self-check` **exit 0**（正例/反例/跨会话/列审计全过）。
-- **CS1 真实跑了一次（2026-10-23，glm-4.6v，10 次调用，未超 20）**：`form_gate=0`、`passed=True`（测量有效），但 `cross_session_verdict=2`，**未达“pass”**。细节：`write=1`（写 key `report_style_for_workshop_A`，`value_found=true`）；第二段确实调了 `recall_preference`，但读 key 是 `report_style`，与写 key 不一致，`count=0`、`value_found=false`；答案不含“A 车间”。**归因：写进去了，但没读出来（读写 key 不一致）**，不是“没写”或“读到了但模型没用”。CSV 见 `evals/results/baseline-20261023-0300.csv`。开发库已迁到 `c7a4e2f91b03`，`eval-user-cs1` 行已写入；重跑前必须清理。
-- `LLM_MODEL` 默认值改为 `glm-4.6v`；本轮不真机调用，未做模型效果验证。
+- **CS1 对照结论（2026-10-24）：两个模型均未闭环。**
+  - `glm-4.6v`：`0300` 写成功、读 key 不一致；`0404` 读成功但答案未用；`0735` 写入值不含 marker、读又带 key。
+  - `glm-5.3`（有效对照）：`form_gate=0`、`passed=True`，`write=1`（值含 marker），但 `recall_preference` 收到字面字符串 `key="null"`，`count=0`，答案不含“先报温度”；8 次调用。
+  - 另有一次错误模型名 `glm5.3` 的 `BadRequestError` 对照（`0739`，form_gate=1），不计入模型结论。
+  - **根因：不是单一模型能力问题**；模型不会稳定地“省略 key”，写入值与读 key 都可能漂移。需要固定 key 策略/结构化注入，登记 **G-17**。
+- `LLM_MODEL` 默认值改为 `glm-4.6v`；本轮对照用 `LLM_MODEL=glm-5.3` 环境变量，未改默认值。
 
-**已知缺口**：G-13（`user_id` 客户端自报，未鉴权；与 G-1 同类）、G-14（记忆不参与高风险审批）、G-15（无 TTL/删除 HTTP 端点）、G-16（匿名无长期记忆，no-op 是设计决定）。**CS1 首次真实运行未通过**：写成功但第二段读写 key 不一致，召回为空；这是单样本行为基线，不是“长期记忆已生效”。本批 commit、**不 push**（等 CS1 通过或另行裁定）。
+**已知缺口**：G-13（`user_id` 客户端自报，未鉴权；与 G-1 同类）、G-14（记忆不参与高风险审批）、G-15（无 TTL/删除 HTTP 端点）、G-16（匿名无长期记忆，no-op 是设计决定）、**G-17（记忆应用环节不稳定：写入 marker/读取 key 可能漂移；两个模型均未闭环，需固定 key schema 或结构化注入）**。CS1 是失败基线，不是“长期记忆已生效”。本批 commit、**不 push**。
 
 ### 开发约定（两条，人与 AI 都守）
 
@@ -954,7 +958,7 @@ python -m pytest -v
 
 环境受限阶段（PostgreSQL 未启动）的过程记录：改前 259 passed / 133 errors → 改后 295 passed / 133 errors；133 个 error 全部是 `test_engine` fixture 连不上本地 PG，不是断言失败。恢复 PG 后 133 个 DB 用例全部通过；Day 13 最终 432 全绿，Day 14 加 43 条后 **475 全绿**。**Day 13 四条核心断言单列**：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（`_execute_tool_call` 六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（8 条 OpenAPI 路由逐条）。Day 14 另加：`test_turn_start_resets_...` 的 `user_id` 不重置断言、`test_high_risk_intents_...` 的 7 工具精确集、`test_registry_generates_openai_tool_schemas` 对 `recall_preference` 全可选参数的显式例外，以及合并级 `test_graph_injects_state_user_id_into_memory_tool`。
 
-`evals/`（真机评测）**不在 pytest 计数里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——该计数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。**Day 13 新增高风险模拟工具、Day 14 又新增两个记忆 Tool，按 R8 旧 CSVs 不能再直接当基线；本轮没有真机授权，evals 未重跑。** Day 14 的跨会话 CS1 已加入 `cases.yaml`，真实运行会写 `user_memory`，必须显式 `--allow-db-writes` 并清理/更换运行级 user。CSV 现在 **34 列**（新增 `cross_session_verdict/cross_session_detail`）；主 agent 独立 `--self-check` exit 0，`--audit-columns` 通过。CS1 已于 2026-10-23 真跑一次（10 次调用，`glm-4.6v`）：`form_gate=0`、`passed=True`，但 `verdict=2`；写成功，第二段 recall 用了不一致的 key，召回为空，答案不含“A 车间”。因此“长期记忆生效”**不成立**；失败基线见 `evals/results/baseline-20261023-0300.csv`，未 push。
+`evals/`（真机评测）**不在 pytest 计数里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——该计数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。**Day 13 新增高风险模拟工具、Day 14 又新增两个记忆 Tool，按 R8 旧 CSVs 不能再直接当基线。** Day 14 的跨会话 CS1 已加入 `cases.yaml`，真实运行会写 `user_memory`，必须显式 `--allow-db-writes` 并清理/更换运行级 user。CSV 现在 **34 列**（新增 `cross_session_verdict/cross_session_detail`）；主 agent 独立 `--self-check` exit 0，`--audit-columns` 通过。CS1 对照（glm-4.6v 三次 + glm-5.3 一次）**均未闭环**：`glm-5.3` 形态有效但把 key 传成字面 `"null"`，召回为空；`glm-4.6v` 分别是 key 不一致/答案未用/写入值不含 marker。结论是 **G-17（记忆应用环节不稳定）**，不是“长期记忆生效”；失败基线 CSV 见 `evals/results/baseline-2026102*.csv`，未 push。
 
 夹具分两种会话语义，写新测试前先确认自己需要哪一种：
 

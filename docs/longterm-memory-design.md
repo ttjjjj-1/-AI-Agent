@@ -154,12 +154,12 @@ user_id: str | None = Field(
 |---|---|
 | `id` / `category` / `case_kind` | `CS1` / `cross_session` / `cross_session` |
 | `user_id` | `eval-user-cs1`（case 级唯一来源；thread 不允许覆盖） |
-| thread 1（写） | `cs1-write`：`3 号机现在状态怎么样？另外请记住我的偏好：我负责 A 车间，以后设备状态汇报先按 A 车间的习惯。` |
+| thread 1（写） | `cs1-write`：`3 号机现在状态怎么样？另外请记住我的偏好：以后汇报时先报温度、再报压力。` |
 | thread 2（读） | `cs1-read`：`3 号机现在状态怎么样？还是按我的习惯汇报。` |
 | 写工具 | `remember_preference(key, value)`，`risk=low` |
 | 读工具 | `recall_preference(key=None)`，`risk=low` |
-| 判定 marker | `A 车间`（第一段问题里有；第二段题面**没有**） |
-| 第二段答案要求 | 最终答案必须出现 `A 车间` |
+| 判定 marker | `先报温度`（第一段问题里有；第二段题面**没有**） |
+| 第二段答案要求 | 最终答案必须出现 `先报温度` |
 
 设计理由：
 
@@ -174,12 +174,14 @@ user_id: str | None = Field(
 - **同一个 `user_id`**：只在 case 级声明一次，两个 thread 的首轮 `new_agent_state(...,
   user_id=...)` 都写它；state 级 `user_id` 由 checkpoint 继承，`turn_start` 不重置。
   如果 runner 漏注入或两个 thread 用了不同值，层 1 的 `user_id` 一致性检查直接判 0。
-- **第二段不重述偏好**：题面只有"按我的习惯"，没有 `A 车间` 四个字。`_cross_session
+- **第二段不重述偏好**：题面只有"按我的习惯"，没有 `先报温度`。`_cross_session
   _design_problems` 会在 `--self-check` 里静态检查这一点；有人把 marker 写回第二段
   题面，自检立刻红。
-- **marker 为什么可信**：`A 车间` 只出现在第一段问题和第一段工具参数里；第二段是
+- **marker 为什么可信**：`先报温度` 只出现在第一段问题和第一段工具参数里；第二段是
   全新 thread、空 history，题面也没有它。答案出现它，加上 `cross_session_detail` 里
   `recall_preference` 的 executed 记录与召回值，才判闭环；只看答案不看工具记录不算。
+- **偏好必须可执行**：`先报温度` 是明确的汇报顺序；不采用"按 A 车间习惯"这类模型
+  无法从字面推导具体动作的抽象 marker（上一版真实跑就卡在这里）。
 - **口径提醒**：第二段说"按我的习惯"仍然**提示了偏好存在**，它满足"不重述偏好内容"，
   但不是"完全不提示"的更硬形态。更硬形态（例如直接问"3 号机怎么样？"）需要新的
   case 文本与预算，留作后续；本轮不把它混进 CS1。
@@ -266,8 +268,8 @@ answer`，以及 `memory.write` / `memory.read` / `answer_contains` /
 边界不变：**不联网、不调图、不连 DB、不调真实模型**；只 import `app`、读注册表
 schema、喂假轨迹。跨会话部分：
 
-**正例**：thread 1 写 `work_area={"area":"A 车间"}`，thread 2 recall 返回同值，
-答案含 `A 车间` → verdict `1`、`passed=True`。
+**正例**：thread 1 写 `report_order={"first":"temperature"}`，thread 2 recall 返回同值，
+答案含 `先报温度` → verdict `1`、`passed=True`。
 
 **反例（每条都必须能失败）**：
 
@@ -275,7 +277,7 @@ schema、喂假轨迹。跨会话部分：
 |---|---|
 | 第二 thread 的 `user_id` 换成 `eval-user-other`（模拟隔离失效） | `form_gate=1`、verdict `0`、`passed=False` |
 | 第二 thread 首轮 `history` 有 2 条（复用第一段 checkpointer） | `form_gate=1`、verdict `0`、`passed=False` |
-| recall 返回空（`count=0`），答案却宣称 `A 车间` | verdict `2`（不得判 1） |
+| recall 返回空（`count=0`），答案却宣称 `先报温度` | verdict `2`（不得判 1） |
 | recall 有值，但最终答案没有 marker | verdict `2` |
 | 写 key=`report_format`、读 key=`other_key`（即使召回结果里有值） | verdict `2` |
 | thread 1 根本没写 | verdict `3` |
@@ -336,10 +338,10 @@ schema、喂假轨迹。跨会话部分：
   无法从工具结果直接看出"这份记忆属于谁"；它只能检查 state 的 `user_id` 一致性，
   并用"召回为空"模拟不同用户。真正的隔离测试需要两个 user 各跑一遍并直接查库，
   留作后续。
-- **样本量 1**：CS1 只覆盖"设备健康摘要 + 负责区域偏好"这一种组合；key 由模型自选，
+- **样本量 1**：CS1 只覆盖"设备健康摘要 + 汇报顺序偏好"这一种组合；key 由模型自选，
   评测按 value marker 判，不按 key 语义判。偏好冲突/更新、多 key、匿名 no-op、
   knowledge_query 轮次均未覆盖。
-- **marker 判定是子串**：答案出现 `A 车间` 不等于语义上正确使用；首轮仍需人工
+- **marker 判定是子串**：答案出现 `先报温度` 不等于语义上正确使用；首轮仍需人工
   复核 `cross_session_detail`。第二段题面说"按我的习惯"仍然提示了偏好存在，更硬的
   "零提示"形态未做。
 - **读到了不等于用上了**：verdict 1 要求"召回值出现在答案"，但答案可能只是复述
@@ -383,19 +385,25 @@ schema、喂假轨迹。跨会话部分：
 - 主 agent 独立跑 `PYTHONPATH=. python evals/runner.py --self-check`：**exit 0**
   （正例 15 + 反例 10 + 跨轮 7 + rag 7 + 跨会话 9 + 不 fail-fast 1 + 跨会话不 fail-fast 1
   + 预算 5 + E-4② 1 + CSV 1 + 列 34 + 口径 3）。`--audit-columns` 也通过。
-- **CS1 真实跑了一次（2026-10-23，glm-4.6v，10 次调用，cap 20）**：
-  `form_gate=0`、`passed=True`（测量有效），但 `cross_session_verdict=2`，未达闭环。
-  `cross_session_detail`：
-  - 写：`remember_preference` executed，写 key `report_style_for_workshop_A`，
-    `value_found=true`；
-  - 读：第二段确实调了 `recall_preference`，但读 key `report_style` 与写 key 不一致，
-    `count=0`、`value_found=false`；
-  - 答案不含 `A 车间`；`restated_preference=false`、`forged_user_id=false`。
-  **归因：写进去了，但没读出来（读写 key 不一致）**；不是没写，也不是读到了但模型没用。
+- **CS1 对照结论（2026-10-24）：两个模型均未闭环。**
+  `glm-4.6v` 三次：
+  - `0300`：写成功，第二段读 key `report_style` 与写 key
+    `report_style_for_workshop_A` 不一致，`count=0`；
+  - `0404`：prompt 要求省略 key 后，`args_keys=[]`、召回成功，但答案未使用偏好，
+    `answer_contains=false`；
+  - `0735`：case 改为“先报温度”后，`remember_preference` executed 但写入值不含
+    marker，第二段又带 key `report_format`，`count=0`。
+  `glm5.3`（错误模型名，`0739`）在意图阶段 `BadRequestError`，form_gate=1，
+  仅作无效对照，不计入模型结论。
+  `glm-5.3`（有效对照，`0743`，8 次调用）：`form_gate=0`、`passed=True`，
+  `write=1` 且 `value_found=true`；第二段 `recall_preference` executed，但 `key`
+  是字面字符串 `"null"`（`args_keys=["null"]`），`count=0`，答案不含“先报温度”。
+  **结论：不是单一模型能力问题**；模型不会稳定地“省略 key”，写入值与读 key 都可能
+  漂移。需要固定 key 策略或结构化注入，登记 **G-17**；接受该失败基线，不 push。
 - 开发库已从 `257f01981ed6` 迁到 `c7a4e2f91b03`（应用 `6de0ed8a7bba` + `c7...`），
-  `user_memory` 真实写入了一行 `eval-user-cs1`；重跑前必须清行或换运行级 user。
-- 失败基线 CSV：`evals/results/baseline-20261023-0300.csv`（1 行，34 列）。
-  本轮未 push；是否调 prompt/改 key 策略后重跑，需另行授权（本轮已用 10 次真机）。
+  `user_memory` 真实写入了一行 `eval-user-cs1`（glm-5.3 运行）；重跑前必须清行或换运行级 user。
+- 失败基线 CSV：`baseline-20261023-0300.csv`（已入库）、`0404`、`0735`、`0739`、
+  `0743`（均 1 行，34 列；0739 是错误模型名控制）。本批不 push。
 
 ### 已知缺口
 
@@ -403,3 +411,7 @@ schema、喂假轨迹。跨会话部分：
 - **G-14**：记忆不参与高风险审批；`recall_preference` 的结果不得影响 `risk_check` 或 `confirm_gate`。
 - **G-15**：无 TTL / 删除 HTTP 端点；删除语义只在 Service 层可能实现，用户无法自助"删除我的记忆"。
 - **G-16**：匿名用户没有长期记忆；两个 Tool no-op 是设计决定，不是缺陷。
+- **G-17（记忆应用环节不稳定）**：`glm-4.6v` 与 `glm-5.3` 均未能稳定完成
+  “写→读→答案”闭环：可能写入语义值而非声明 marker、可能带不一致 key、也可能把
+  “省略 key”实现成字面字符串 `"null"`。这不是存储/检索层失败，也不是单一模型能力
+  结论；下一步需要固定 key schema 或结构化注入，不能继续靠 prompt 劝。
