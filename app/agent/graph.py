@@ -50,6 +50,7 @@ from app.agent.nodes import (
 )
 from app.agent.state import MAX_TOOL_ROUNDS, AgentState
 from app.core.config import get_settings
+from app.observability.trace_store import TraceStore
 from app.services import memory_service
 from app.tools.memory_tools import memory_payload
 
@@ -68,6 +69,8 @@ def build_agent_graph(
     checkpointer: Any | None = None,
     retriever_provider: Callable[[], Awaitable[Any]] | None = None,
     hitl: bool | None = None,
+    trace: TraceStore | None = None,
+    observability_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> CompiledStateGraph:
     """装配并编译 Agent 图。
 
@@ -91,6 +94,13 @@ def build_agent_graph(
     一个不可恢复的暂停（Day 13 N-2）。`execute_approved` 节点只在 HITL 图里存在。
 
     `model` 不传时取 `settings.llm_model`，这是 `LLM_MODEL` 配置项的第一个消费方。
+
+    `trace` / `observability_factory` 都有关键字默认值，既有调用点不需要改：
+    - `trace` 注入后，会 emit 的节点把事件写进这个收集器；为 None 时节点回落到
+      `current_trace()` 的请求级 ContextVar（生产 HTTP 用这条路径）。
+    - `observability_factory` 本身不被图消费，只挂在编译结果的
+      `_smartops_observability_factory` 属性上，供 API 路由（C 线）在请求结束后
+      用它持久化事件。不改变图类型与行为。
     """
     enable_hitl = (checkpointer is not None) if hitl is None else hitl
     if enable_hitl and checkpointer is None:
@@ -114,25 +124,28 @@ def build_agent_graph(
 
     graph: StateGraph[AgentState, Any, Any, AgentState] = StateGraph(AgentState)
     graph.add_node("turn_start", make_turn_start_node(recall_long_term))
-    graph.add_node("intent", make_intent_node(llm, resolved_model))
+    graph.add_node("intent", make_intent_node(llm, resolved_model, trace=trace))
     graph.add_node("planner", make_planner_node())
     graph.add_node("risk_check", make_risk_check_node())
     if enable_hitl:
         graph.add_node("confirm_gate", make_hitl_confirm_gate_node())
         # 只挂 HITL 图：没有 interrupt/resume 时提案没有意义，非 HITL 图保持旧拦停。
         graph.add_node(
-            "propose_control", make_propose_control_node(llm, resolved_model)
+            "propose_control",
+            make_propose_control_node(llm, resolved_model, trace=trace),
         )
         graph.add_node(
             "execute_approved",
-            make_execute_approved_node(session_factory, retriever_provider),
+            make_execute_approved_node(
+                session_factory, retriever_provider, trace=trace
+            ),
         )
     else:
         graph.add_node("confirm_gate", make_confirm_gate_node())
     graph.add_node("executor", make_executor_node(
-        llm, resolved_model, session_factory, retriever_provider
+        llm, resolved_model, session_factory, retriever_provider, trace=trace
     ))
-    graph.add_node("analysis", make_analysis_node(llm, resolved_model))
+    graph.add_node("analysis", make_analysis_node(llm, resolved_model, trace=trace))
     graph.add_node("turn_end", make_turn_end_node())
 
     # turn_start 是每轮唯一入口：带 checkpointer 跑多轮时，继承的脏值在这里归零，
@@ -188,9 +201,13 @@ def build_agent_graph(
 
     # with_config 把 recursion_limit 绑进图本身：调用方忘记传 config 也仍有兜底，
     # 而 LangGraph 的默认值（10007）在这个量级上等同于没有兜底。
-    return graph.compile(checkpointer=checkpointer).with_config(
+    compiled = graph.compile(checkpointer=checkpointer).with_config(
         {"recursion_limit": RECURSION_LIMIT}
     )
+    # C 线路由用 getattr 读取；属性只承载"请求结束后该往哪个库写事件"，
+    # 不参与图拓扑/路由，所以不改变图类型或行为。
+    setattr(compiled, "_smartops_observability_factory", observability_factory)
+    return compiled
 
 
 async def resume_agent(

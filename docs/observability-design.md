@@ -1,8 +1,9 @@
-# Agent 可观测性设计（Day 8 Step 3）
+# Agent 可观测性设计（Day 8 Step 3；Day 15 已实现中等版）
 
-**状态：设计，零代码改动。** 本文档不实施，只回答三个问题并锁定决策，供触发条件满足时直接开工。
+**状态：Day 15 已落地中等事件模型（AgentRun + AgentEvent + PG 两表 + HTTP 查询）。**
+下文 §1–§9 是 Day 8 的设计原文（保留作决策史）；实际实现与它的差异见 §10。
 
-范围约束：不改 `AgentState` schema、不写实现、不引入依赖、不接 HTTP 端点。
+范围约束：不改 `AgentState` schema、不引入依赖、不改现有 chat/confirm/cancel 响应体。
 
 配套文档：[docs/streaming-design.md](streaming-design.md)（Day 8 Step 5，流式前置设计）。两份是**上下游**关系，不是并列关系：本文定"记什么、记在哪"，那份定"怎么送出去、送之前压不压缩"。同一批编号（R5、R1、N-6）在两处的分工见那份的 §5 对照表。**两份互相引用是刻意的**——单向引用（只有下游指上游）过一段时间就会漂成两份平行论述，双向才锁得住。
 
@@ -201,3 +202,35 @@ CSV 的每一列、State 的每个字段、函数返回的每个新字段，都�
 Day 8 第二轮起把**变异测试**固定下来：写完一批"必须判失败"的反例，就人为关掉对应那条判定重跑一次，看它是不是立刻报警。第二轮的结果是关掉越权检查立刻报 `G4`、再关掉空回答检查接着报 `G5`——每条反例咬的都是它自己那条规则。"自检通过"本身不说明任何事，**"关掉规则后自检失败"才说明**。
 
 第四轮补了一个更狠的用例，因为这条原则最容易被自己用虚：G9 的契约是"**猜对编号也算 FAIL**"，所以除了正例，反例必须是**答案完全正确、过程违规**的那一条；并且验证"把契约检查关掉 → 它就变 PASS"。否则这条契约锁住的还是结果，不是行为——而"锁行为"正是它存在的唯一理由。
+
+---
+
+## 10. Day 15 实现回写（中等事件模型）
+
+### 10.1 决策变更
+
+Day 8 的方案 B 是"内存 collector → JSON line → 只在真实合规要求后上 PostgreSQL"；Day 15 的裁定把它改为**直接使用自定义 PostgreSQL 两张表**（复用现有 PG、零新依赖），因为已有 HTTP 端点与 HITL，需要跨请求查询。`langgraph` 1.2.15 没有 `TraceStore`，不引入新包。
+
+### 10.2 实际事件模型
+
+- `AgentRun`：`run_id / thread_id / status / started_at / ended_at / final_answer / errors_count / errors_excerpt / tool_round`。
+- `AgentEvent`：`run_id / seq / type / node / round / tool / call_id / status / latency_ms / prompt_tokens / completion_tokens / finish_reason / result_bytes / payload / created_at`。
+
+**已实现的事件类型**：`llm_call`、`tool_requested`、`tool_gated`、`tool_executed`。§2 的完整 8 类里，`run_started` / `node_finished` / `route_decision` / 审批事件本轮没有实现——run 的生命周期由 `AgentRun.status` 表达，审批结果仍只在状态与 pending 响应里（G-2 未闭）。
+
+### 10.3 存储、打点与端点
+
+- 迁移：`alembic/versions/d8b1f3a72c40_add_agent_run_tables.py`，`down_revision = c7a4e2f91b03`；`agent_runs` + `agent_events`，事件 `(run_id, seq)` 唯一、`run_id` 外键级联删除。
+- 收集：`app/observability/trace_store.py` 的 `TraceEvent/TraceStore/InMemoryTrace/current_trace/use_trace`；节点只 `record()`，不写库。
+- 打点：intent/analysis/executor/proposal 的 `llm_call`；executor 的 `tool_requested` / `tool_gated` / `tool_executed`；D-3 proposal 的 `tool_gated` 带 `payload.source="proposal"`；执行批准调用时 `tool_executed` 带 `node="execute_approved"`。
+- 写入：`app/api/routes/agent.py` 在每次真实图调用后，用图对象上的 `_smartops_observability_factory` 把 run + 事件交给 `observability_service.record_run`；没有该属性的 fake/测试图完全跳过。记录异常 **fail-open**，不改变响应。
+- 查询：
+  - `GET /api/v1/agent/threads/{thread_id}/runs`（列表，分页）
+  - `GET /api/v1/agent/runs/{run_id}`（详情 + 按 seq 升序的事件流）
+- run 语义：一次 `ainvoke` 一条 run；HITL pending 记 `paused`，resume 是另一条 `ok/failed`，用 `thread_id` 关联；`run_id` 不回显到 chat 响应，客户端用列表端点发现。
+
+### 10.4 已知边界
+
+- `prompt_tokens/completion_tokens` 在桩客户端下为 `None`（桩没有 usage）；真实端点是否返回 usage 需真机验证。
+- 无鉴权：持有 `thread_id` 即可查该会话的 run/事件（G-1）；无保留策略/采样（§8 未定）；无审批事件（G-2）；完整 8 类事件未全做。
+- 记录失败只会丢观测，不会让 chat/confirm/cancel 失败；这是刻意的 fail-open。

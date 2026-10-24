@@ -28,7 +28,8 @@ from app.agent.state import (
     this_turn,
     turn_start_index,
 )
-from app.core.llm import ToolTurn, chat, chat_with_tools
+from app.core.llm import ToolTurn, chat_meta, chat_with_tools
+from app.observability.trace_store import TraceEvent, TraceStore, current_trace
 from app.tools.registry import TOOL_SCHEMAS, ToolSpec, resolve
 
 # `knowledge_query` 必须进只读集合，只加进 KNOWN_INTENTS 没有用：planner 对不在
@@ -66,6 +67,16 @@ APPROVAL_CANCELLED = "cancelled"
 APPROVAL_INVALID = "invalid"
 
 PENDING_APPROVAL_TYPE = "high_risk_approval"
+
+
+def _emit(trace: TraceStore | None, event: TraceEvent) -> None:
+    """记录一条可观测性事件。
+
+    `trace` 是构图时显式注入的收集器（测试/单次 run 用）；为 None 时回落到
+    `current_trace()` 的请求级 ContextVar——这样生产 HTTP 不用改 57 个调用点也能
+    按请求隔离事件。两者都没有时是 NoopTrace，零副作用。
+    """
+    (trace or current_trace()).record(event)
 
 
 class HitlDecision(BaseModel):
@@ -189,7 +200,9 @@ def make_turn_start_node(
     return turn_start_node
 
 
-def make_intent_node(llm: Any, model: str) -> NodeFn:
+def make_intent_node(
+    llm: Any, model: str, *, trace: TraceStore | None = None
+) -> NodeFn:
     async def intent_node(state: AgentState) -> dict[str, Any]:
         try:
             # 记忆的消费点 1：最近几轮问答进提示词（指代消解的唯一信息来源）。
@@ -200,8 +213,27 @@ def make_intent_node(llm: Any, model: str) -> NodeFn:
                 user_prompt = json.dumps(
                     {"history": window, "user_input": user_prompt}, ensure_ascii=False
                 )
-            raw = await chat(llm, system=INTENT_SYSTEM_PROMPT, user=user_prompt, model=model)
-            parsed = _parse_json_object(raw)
+            meta = await chat_meta(
+                llm, system=INTENT_SYSTEM_PROMPT, user=user_prompt, model=model
+            )
+            # 先记事件再解析：JSON 解析失败也要留下"这次模型调用发生过"。
+            _emit(
+                trace,
+                TraceEvent(
+                    type="llm_call",
+                    node="intent",
+                    latency_ms=meta.latency_ms,
+                    prompt_tokens=meta.prompt_tokens,
+                    completion_tokens=meta.completion_tokens,
+                    finish_reason=meta.finish_reason,
+                    payload={
+                        "purpose": "intent",
+                        "model": model,
+                        "content_chars": len(meta.content),
+                    },
+                ),
+            )
+            parsed = _parse_json_object(meta.content)
         except Exception as exc:
             # 模型不可用或输出不是 JSON：不崩、不猜，写进 errors 让路由改道。
             # 只记异常类型名：SDK 的异常文本可能带请求 URL 等信息，不进 state。
@@ -266,7 +298,9 @@ def _proposal_brief(state: AgentState) -> str:
     )
 
 
-def make_propose_control_node(llm: Any, model: str) -> NodeFn:
+def make_propose_control_node(
+    llm: Any, model: str, *, trace: TraceStore | None = None
+) -> NodeFn:
     """HITL 意图级提案：只让模型生成一条模拟控制调用，不执行它。
 
     只挂 HITL 图。非 HITL 图没有 confirm_gate 的 interrupt/resume，提案没有意义，
@@ -296,6 +330,23 @@ def make_propose_control_node(llm: Any, model: str) -> NodeFn:
             # 提议失败不升级成执行错误；confirm_gate 会写“需要人工确认”的拦停说明。
             return {}
         calls = result.tool_calls
+        _emit(
+            trace,
+            TraceEvent(
+                type="llm_call",
+                node="propose_control",
+                round=PROPOSAL_ROUND,
+                latency_ms=result.latency_ms,
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+                finish_reason=result.finish_reason,
+                payload={
+                    "purpose": "proposal",
+                    "model": model,
+                    "requested_tools": len(calls),
+                },
+            ),
+        )
         if len(calls) != 1:
             return {}
         call = calls[0]
@@ -307,6 +358,30 @@ def make_propose_control_node(llm: Any, model: str) -> NodeFn:
             return {}
         if state.get("device_id") is None or params.device_id != state.get("device_id"):
             return {}
+        # 只有**合格**提议才留两条事件：它既是一次工具请求，也必然被高风险闸门拦下。
+        _emit(
+            trace,
+            TraceEvent(
+                type="tool_requested",
+                node="propose_control",
+                round=PROPOSAL_ROUND,
+                tool=call.name,
+                call_id=call.call_id,
+                payload={"source": "proposal"},
+            ),
+        )
+        _emit(
+            trace,
+            TraceEvent(
+                type="tool_gated",
+                node="propose_control",
+                round=PROPOSAL_ROUND,
+                tool=call.name,
+                call_id=call.call_id,
+                status="blocked",
+                payload={"source": "proposal"},
+            ),
+        )
         entry = {
             "round": PROPOSAL_ROUND,
             "call_id": call.call_id,
@@ -617,12 +692,17 @@ async def _execute_tool_call(
     session_factory: Callable[[], Any],
     retriever_provider: Callable[[], Awaitable[Any]] | None,
     user_id: str | None,
+    trace: TraceStore | None = None,
+    node: str = "executor",
 ) -> tuple[dict[str, Any], str, str | None]:
     """参数校验 + 依赖注入 + 执行 + 六键 entry；**不含授权判定**。
 
     executor 与 execute_approved 共用这一份：approved 路径不能再写一套"看起来差不多"
     的校验/注入，否则迟早出现"executor 会拦、approved 不拦"的漂移。
     返回 (entry, observation, error)；entry.status ∈ {EXECUTED, REJECTED, FAILED}。
+
+    `trace` / `node` 只用于可观测性：三条结果分支都记一条 tool_executed，
+    不改变 entry 内容、返回值或异常语义。
     """
     entry: dict[str, Any] = {
         "round": round_no,
@@ -630,10 +710,27 @@ async def _execute_tool_call(
         "tool": spec.name,
         "args_raw": args_raw,
     }
+
+    def emit_executed() -> None:
+        _emit(
+            trace,
+            TraceEvent(
+                type="tool_executed",
+                node=node,
+                round=round_no,
+                tool=spec.name,
+                call_id=call_id,
+                status=entry["status"],
+                result_bytes=len(str(entry["result"])),
+                payload={"source": node},
+            ),
+        )
+
     try:
         params = spec.params_model.model_validate(json.loads(args_raw))
     except Exception as exc:
         entry.update(status=REJECTED, result=f"参数不合法：{_failure_detail(exc)}")
+        emit_executed()
         return (
             entry,
             f"{spec.name} 参数被拒绝，未执行",
@@ -647,10 +744,12 @@ async def _execute_tool_call(
         payload = await spec.fn(**params.model_dump(), **injected)
     except Exception as exc:
         entry.update(status=FAILED, result=f"执行失败：{_failure_detail(exc)}")
+        emit_executed()
         return entry, f"{spec.name} 执行失败", f"{spec.name} 失败：{type(exc).__name__}"
 
     rendered = json.dumps(payload, ensure_ascii=False)
     entry.update(status=EXECUTED, result=rendered)
+    emit_executed()
     return entry, f"{spec.name} 结果：{rendered}", None
 
 
@@ -659,6 +758,8 @@ def make_executor_node(
     model: str,
     session_factory: Callable[[], Any],
     retriever_provider: Callable[[], Awaitable[Any]] | None = None,
+    *,
+    trace: TraceStore | None = None,
 ) -> NodeFn:
     """执行器：模型决定调哪个工具，这里负责授权判定、风险判定与留痕。
 
@@ -691,10 +792,39 @@ def make_executor_node(
             model=model,
             turns=_turns_from_state(state),
         )
+        calls = result.tool_calls
+        _emit(
+            trace,
+            TraceEvent(
+                type="llm_call",
+                node="executor",
+                round=round_no,
+                latency_ms=result.latency_ms,
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+                finish_reason=result.finish_reason,
+                payload={
+                    "purpose": "tool",
+                    "model": model,
+                    "requested_tools": len(calls),
+                },
+            ),
+        )
 
         acted = False
-        for call in result.tool_calls:
+        for call in calls:
             acted = True
+            _emit(
+                trace,
+                TraceEvent(
+                    type="tool_requested",
+                    node="executor",
+                    round=round_no,
+                    tool=call.name,
+                    call_id=call.call_id,
+                    payload={"source": "executor"},
+                ),
+            )
             entry: dict[str, Any] = {
                 "round": round_no,
                 "call_id": call.call_id,
@@ -708,6 +838,18 @@ def make_executor_node(
                 tool_inputs = tool_inputs + [entry]
                 errors = errors + [f"模型请求了未注册的工具：{call.name}"]
                 risk_level = "high"
+                _emit(
+                    trace,
+                    TraceEvent(
+                        type="tool_gated",
+                        node="executor",
+                        round=round_no,
+                        tool=call.name,
+                        call_id=call.call_id,
+                        status="blocked",
+                        payload={"source": "executor", "reason": "unknown_tool"},
+                    ),
+                )
                 continue
             if spec.risk == "high":
                 # 等待确认不是失败：写 blocked 条目与 observation，不写 errors。
@@ -716,6 +858,18 @@ def make_executor_node(
                 tool_inputs = tool_inputs + [entry]
                 observations = observations + [f"{call.name} 属高风险，已暂停等待人工确认"]
                 risk_level = "high"
+                _emit(
+                    trace,
+                    TraceEvent(
+                        type="tool_gated",
+                        node="executor",
+                        round=round_no,
+                        tool=call.name,
+                        call_id=call.call_id,
+                        status="blocked",
+                        payload={"source": "executor", "reason": "high_risk"},
+                    ),
+                )
                 continue
 
             tool_calls = tool_calls + [call.name]
@@ -727,6 +881,8 @@ def make_executor_node(
                 session_factory=session_factory,
                 retriever_provider=retriever_provider,
                 user_id=state.get("user_id"),
+                trace=trace,
+                node="executor",
             )
             tool_inputs = tool_inputs + [result_entry]
             observations = observations + [observation]
@@ -757,6 +913,8 @@ def make_executor_node(
 def make_execute_approved_node(
     session_factory: Callable[[], Any],
     retriever_provider: Callable[[], Awaitable[Any]] | None = None,
+    *,
+    trace: TraceStore | None = None,
 ) -> NodeFn:
     """执行人工批准的那一条 blocked 调用；不调用 LLM，也不回到 executor。
 
@@ -824,6 +982,8 @@ def make_execute_approved_node(
             session_factory=session_factory,
             retriever_provider=retriever_provider,
             user_id=state.get("user_id"),
+            trace=trace,
+            node="execute_approved",
         )
         observations = _restated(state, "observations") + [
             "人工确认已通过，执行下列调用。",
@@ -848,7 +1008,9 @@ def make_execute_approved_node(
     return execute_approved_node
 
 
-def make_analysis_node(llm: Any, model: str) -> NodeFn:
+def make_analysis_node(
+    llm: Any, model: str, *, trace: TraceStore | None = None
+) -> NodeFn:
     async def analysis_node(state: AgentState) -> dict[str, Any]:
         # 记忆的消费点 2：喂给模型的是"本轮切片 + 最近历史 + 自动召回快照"——旧
         # observations/errors 是全量审计，不属于本轮认知（读全量会把上一轮的结果与
@@ -865,7 +1027,7 @@ def make_analysis_node(llm: Any, model: str) -> NodeFn:
         if window:
             facts["history"] = window
         try:
-            answer = await chat(
+            meta = await chat_meta(
                 llm,
                 system=ANALYSIS_SYSTEM_PROMPT,
                 user=json.dumps(facts, ensure_ascii=False),
@@ -876,6 +1038,23 @@ def make_analysis_node(llm: Any, model: str) -> NodeFn:
                 "final_answer": "无法生成分析结果：模型调用失败。",
                 "errors": _restated(state, "errors") + [f"结果分析失败：{type(exc).__name__}"],
             }
+        _emit(
+            trace,
+            TraceEvent(
+                type="llm_call",
+                node="analysis",
+                latency_ms=meta.latency_ms,
+                prompt_tokens=meta.prompt_tokens,
+                completion_tokens=meta.completion_tokens,
+                finish_reason=meta.finish_reason,
+                payload={
+                    "purpose": "analysis",
+                    "model": model,
+                    "content_chars": len(meta.content),
+                },
+            ),
+        )
+        answer = meta.content
         if not answer.strip():
             return {
                 "final_answer": "模型未返回内容，未能给出结论。",

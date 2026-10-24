@@ -1,5 +1,10 @@
 # Day 13：Phase 8 HITL 设计与 Step 2 实现
 
+> **Day 15 更新（2026-10-24）**：D-3 已实现——HITL 图新增 `propose_control`
+> 与 `route_after_risk_check_hitl`，`device_control` 走“提案→pending→确认→模拟执行”；
+> `threshold_change` 仍只拦停。下文“D-3 本批不改 / 意图级不可执行”保留为 Day 13 时点。
+> Day 15 全量 **513 passed**，真机冒烟 10 次；详见 README「D-3 + 可观测性（Day 15）」。
+>
 > 状态：Step 1 设计已验收；Step 2 已按裁定 **N-7 B / D-1 H1 / D-2 / D-3 / D-4** 实现，
 > 全量 **432 passed / 0 failed**；HTTP 冒烟已通过（2 请求、桩 LLM、0 真机）；
 > 已 push 到 origin/main。

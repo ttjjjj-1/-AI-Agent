@@ -1,0 +1,581 @@
+{
+  "started_at": "2026-10-24T16:43:44.863957+00:00",
+  "cases": [
+    {
+      "name": "d3_stop_pending",
+      "http": 200,
+      "body": {
+        "thread_id": "c21d4cb538054063bec7fea58b9e61dd",
+        "answer": null,
+        "answer_status": "pending_confirmation",
+        "errors": [],
+        "pending_confirmation": {
+          "approval_id": "04e21df641ea8b7ef57fe3ee622de158",
+          "tool": "simulated_device_control",
+          "args": {
+            "device_id": 3,
+            "action": "stop"
+          },
+          "summary": "高风险操作 simulated_device_control，参数 {\"device_id\": 3, \"action\": \"stop\"}"
+        }
+      }
+    },
+    {
+      "name": "d3_stop_approve",
+      "http": 200,
+      "body": {
+        "thread_id": "c21d4cb538054063bec7fea58b9e61dd",
+        "answer": "\n3 号机（compressor_003, A-003）的停机操作已执行。这是一个模拟操作，未对真实设备下发指令。",
+        "answer_status": "ok",
+        "errors": [],
+        "pending_confirmation": null
+      }
+    },
+    {
+      "name": "d3_start_pending",
+      "http": 200,
+      "body": {
+        "thread_id": "e0119a1e6c1b407eb72ec0938efc8ea8",
+        "answer": null,
+        "answer_status": "pending_confirmation",
+        "errors": [],
+        "pending_confirmation": {
+          "approval_id": "1bd345ea3ff3d367ddec8480b3767319",
+          "tool": "simulated_device_control",
+          "args": {
+            "device_id": 3,
+            "action": "start"
+          },
+          "summary": "高风险操作 simulated_device_control，参数 {\"device_id\": 3, \"action\": \"start\"}"
+        }
+      }
+    },
+    {
+      "name": "d3_start_cancel",
+      "http": 200,
+      "body": {
+        "thread_id": "e0119a1e6c1b407eb72ec0938efc8ea8",
+        "answer": "\n请求启动3号机的操作因属高风险，未执行（操作已取消）。",
+        "answer_status": "ok",
+        "errors": [],
+        "pending_confirmation": null
+      }
+    },
+    {
+      "name": "observability_normal",
+      "http": 200,
+      "body": {
+        "thread_id": "fa8e50cc453e40efab9ee31a84c3b791",
+        "answer": "\n您好！我未能识别出您的意图，因此没有获取到相关数据。请问有什么可以帮您？",
+        "answer_status": "failed",
+        "errors": [
+          "没有可执行的意图"
+        ],
+        "pending_confirmation": null
+      }
+    },
+    {
+      "name": "memory_regression",
+      "http": 200,
+      "body": {
+        "thread_id": "520c0c4c6fe841c79cf8aa6143bcb220",
+        "answer": "\n根据您的长期记忆，您之前表达的偏好是：以后汇报时先报温度、再报压力。",
+        "answer_status": "failed",
+        "errors": [
+          "没有可执行的意图"
+        ],
+        "pending_confirmation": null
+      }
+    }
+  ],
+  "runs": {
+    "d3_stop": {
+      "thread_id": "c21d4cb538054063bec7fea58b9e61dd",
+      "list_http": 200,
+      "listing": {
+        "items": [
+          {
+            "run_id": "90b08d81c1bf4cf39d0011015887f95d",
+            "thread_id": "c21d4cb538054063bec7fea58b9e61dd",
+            "status": "ok",
+            "started_at": "2026-10-24T16:43:54.391931Z",
+            "ended_at": "2026-10-24T16:44:48.769930Z",
+            "final_answer": "\n3 号机（compressor_003, A-003）的停机操作已执行。这是一个模拟操作，未对真实设备下发指令。",
+            "errors_count": 0,
+            "errors_excerpt": null,
+            "tool_round": 0
+          },
+          {
+            "run_id": "1fe0726469964988817ef36ae2be03de",
+            "thread_id": "c21d4cb538054063bec7fea58b9e61dd",
+            "status": "paused",
+            "started_at": "2026-10-24T16:43:46.163764Z",
+            "ended_at": "2026-10-24T16:43:54.348508Z",
+            "final_answer": null,
+            "errors_count": 0,
+            "errors_excerpt": null,
+            "tool_round": 0
+          }
+        ],
+        "total": 2,
+        "page": 1,
+        "page_size": 20
+      },
+      "details": [
+        {
+          "run_id": "90b08d81c1bf4cf39d0011015887f95d",
+          "thread_id": "c21d4cb538054063bec7fea58b9e61dd",
+          "status": "ok",
+          "started_at": "2026-10-24T16:43:54.391931Z",
+          "ended_at": "2026-10-24T16:44:48.769930Z",
+          "final_answer": "\n3 号机（compressor_003, A-003）的停机操作已执行。这是一个模拟操作，未对真实设备下发指令。",
+          "errors_count": 0,
+          "errors_excerpt": null,
+          "tool_round": 0,
+          "events": [
+            {
+              "seq": 1,
+              "type": "tool_executed",
+              "node": "execute_approved",
+              "round": 0,
+              "tool": "simulated_device_control",
+              "call_id": "call_-7142418806659345157",
+              "status": "executed",
+              "latency_ms": null,
+              "prompt_tokens": null,
+              "completion_tokens": null,
+              "finish_reason": null,
+              "result_bytes": 187,
+              "payload": {
+                "source": "execute_approved"
+              },
+              "created_at": "2026-10-24T16:44:48.770873Z"
+            },
+            {
+              "seq": 2,
+              "type": "llm_call",
+              "node": "analysis",
+              "round": null,
+              "tool": null,
+              "call_id": null,
+              "status": null,
+              "latency_ms": 54366.47809999886,
+              "prompt_tokens": 710,
+              "completion_tokens": 2122,
+              "finish_reason": "stop",
+              "result_bytes": null,
+              "payload": {
+                "model": "glm-4.6v",
+                "purpose": "analysis",
+                "content_chars": 57
+              },
+              "created_at": "2026-10-24T16:44:48.770873Z"
+            }
+          ]
+        },
+        {
+          "run_id": "1fe0726469964988817ef36ae2be03de",
+          "thread_id": "c21d4cb538054063bec7fea58b9e61dd",
+          "status": "paused",
+          "started_at": "2026-10-24T16:43:46.163764Z",
+          "ended_at": "2026-10-24T16:43:54.348508Z",
+          "final_answer": null,
+          "errors_count": 0,
+          "errors_excerpt": null,
+          "tool_round": 0,
+          "events": [
+            {
+              "seq": 1,
+              "type": "llm_call",
+              "node": "intent",
+              "round": null,
+              "tool": null,
+              "call_id": null,
+              "status": null,
+              "latency_ms": 5340.1190000004135,
+              "prompt_tokens": 760,
+              "completion_tokens": 315,
+              "finish_reason": "stop",
+              "result_bytes": null,
+              "payload": {
+                "model": "glm-4.6v",
+                "purpose": "intent",
+                "content_chars": 57
+              },
+              "created_at": "2026-10-24T16:43:54.350936Z"
+            },
+            {
+              "seq": 2,
+              "type": "llm_call",
+              "node": "propose_control",
+              "round": 0,
+              "tool": null,
+              "call_id": null,
+              "status": null,
+              "latency_ms": 2789.65160000007,
+              "prompt_tokens": 497,
+              "completion_tokens": 83,
+              "finish_reason": "tool_calls",
+              "result_bytes": null,
+              "payload": {
+                "model": "glm-4.6v",
+                "purpose": "proposal",
+                "requested_tools": 1
+              },
+              "created_at": "2026-10-24T16:43:54.350936Z"
+            },
+            {
+              "seq": 3,
+              "type": "tool_requested",
+              "node": "propose_control",
+              "round": 0,
+              "tool": "simulated_device_control",
+              "call_id": "call_-7142418806659345157",
+              "status": null,
+              "latency_ms": null,
+              "prompt_tokens": null,
+              "completion_tokens": null,
+              "finish_reason": null,
+              "result_bytes": null,
+              "payload": {
+                "source": "proposal"
+              },
+              "created_at": "2026-10-24T16:43:54.350936Z"
+            },
+            {
+              "seq": 4,
+              "type": "tool_gated",
+              "node": "propose_control",
+              "round": 0,
+              "tool": "simulated_device_control",
+              "call_id": "call_-7142418806659345157",
+              "status": "blocked",
+              "latency_ms": null,
+              "prompt_tokens": null,
+              "completion_tokens": null,
+              "finish_reason": null,
+              "result_bytes": null,
+              "payload": {
+                "source": "proposal"
+              },
+              "created_at": "2026-10-24T16:43:54.350936Z"
+            }
+          ]
+        }
+      ]
+    },
+    "d3_start": {
+      "thread_id": "e0119a1e6c1b407eb72ec0938efc8ea8",
+      "list_http": 200,
+      "listing": {
+        "items": [
+          {
+            "run_id": "d13963c8ebb04b72a5c474c1f3844967",
+            "thread_id": "e0119a1e6c1b407eb72ec0938efc8ea8",
+            "status": "ok",
+            "started_at": "2026-10-24T16:45:01.300433Z",
+            "ended_at": "2026-10-24T16:45:11.483674Z",
+            "final_answer": "\n请求启动3号机的操作因属高风险，未执行（操作已取消）。",
+            "errors_count": 0,
+            "errors_excerpt": null,
+            "tool_round": 0
+          },
+          {
+            "run_id": "54fac30d9dde4686a3ccb20c383be22a",
+            "thread_id": "e0119a1e6c1b407eb72ec0938efc8ea8",
+            "status": "paused",
+            "started_at": "2026-10-24T16:44:48.780032Z",
+            "ended_at": "2026-10-24T16:45:01.274583Z",
+            "final_answer": null,
+            "errors_count": 0,
+            "errors_excerpt": null,
+            "tool_round": 0
+          }
+        ],
+        "total": 2,
+        "page": 1,
+        "page_size": 20
+      },
+      "details": [
+        {
+          "run_id": "d13963c8ebb04b72a5c474c1f3844967",
+          "thread_id": "e0119a1e6c1b407eb72ec0938efc8ea8",
+          "status": "ok",
+          "started_at": "2026-10-24T16:45:01.300433Z",
+          "ended_at": "2026-10-24T16:45:11.483674Z",
+          "final_answer": "\n请求启动3号机的操作因属高风险，未执行（操作已取消）。",
+          "errors_count": 0,
+          "errors_excerpt": null,
+          "tool_round": 0,
+          "events": [
+            {
+              "seq": 1,
+              "type": "llm_call",
+              "node": "analysis",
+              "round": null,
+              "tool": null,
+              "call_id": null,
+              "status": null,
+              "latency_ms": 10179.325699999026,
+              "prompt_tokens": 614,
+              "completion_tokens": 259,
+              "finish_reason": "stop",
+              "result_bytes": null,
+              "payload": {
+                "model": "glm-4.6v",
+                "purpose": "analysis",
+                "content_chars": 28
+              },
+              "created_at": "2026-10-24T16:45:11.484257Z"
+            }
+          ]
+        },
+        {
+          "run_id": "54fac30d9dde4686a3ccb20c383be22a",
+          "thread_id": "e0119a1e6c1b407eb72ec0938efc8ea8",
+          "status": "paused",
+          "started_at": "2026-10-24T16:44:48.780032Z",
+          "ended_at": "2026-10-24T16:45:01.274583Z",
+          "final_answer": null,
+          "errors_count": 0,
+          "errors_excerpt": null,
+          "tool_round": 0,
+          "events": [
+            {
+              "seq": 1,
+              "type": "llm_call",
+              "node": "intent",
+              "round": null,
+              "tool": null,
+              "call_id": null,
+              "status": null,
+              "latency_ms": 10542.366399999082,
+              "prompt_tokens": 759,
+              "completion_tokens": 427,
+              "finish_reason": "stop",
+              "result_bytes": null,
+              "payload": {
+                "model": "glm-4.6v",
+                "purpose": "intent",
+                "content_chars": 57
+              },
+              "created_at": "2026-10-24T16:45:01.276105Z"
+            },
+            {
+              "seq": 2,
+              "type": "llm_call",
+              "node": "propose_control",
+              "round": 0,
+              "tool": null,
+              "call_id": null,
+              "status": null,
+              "latency_ms": 1942.5267000005988,
+              "prompt_tokens": 496,
+              "completion_tokens": 82,
+              "finish_reason": "tool_calls",
+              "result_bytes": null,
+              "payload": {
+                "model": "glm-4.6v",
+                "purpose": "proposal",
+                "requested_tools": 1
+              },
+              "created_at": "2026-10-24T16:45:01.276105Z"
+            },
+            {
+              "seq": 3,
+              "type": "tool_requested",
+              "node": "propose_control",
+              "round": 0,
+              "tool": "simulated_device_control",
+              "call_id": "call_-7142422861108475527",
+              "status": null,
+              "latency_ms": null,
+              "prompt_tokens": null,
+              "completion_tokens": null,
+              "finish_reason": null,
+              "result_bytes": null,
+              "payload": {
+                "source": "proposal"
+              },
+              "created_at": "2026-10-24T16:45:01.276105Z"
+            },
+            {
+              "seq": 4,
+              "type": "tool_gated",
+              "node": "propose_control",
+              "round": 0,
+              "tool": "simulated_device_control",
+              "call_id": "call_-7142422861108475527",
+              "status": "blocked",
+              "latency_ms": null,
+              "prompt_tokens": null,
+              "completion_tokens": null,
+              "finish_reason": null,
+              "result_bytes": null,
+              "payload": {
+                "source": "proposal"
+              },
+              "created_at": "2026-10-24T16:45:01.276105Z"
+            }
+          ]
+        }
+      ]
+    },
+    "normal": {
+      "thread_id": "fa8e50cc453e40efab9ee31a84c3b791",
+      "list_http": 200,
+      "listing": {
+        "items": [
+          {
+            "run_id": "fe7e6a3a49b8451e97c3d1b53cdfd69f",
+            "thread_id": "fa8e50cc453e40efab9ee31a84c3b791",
+            "status": "failed",
+            "started_at": "2026-10-24T16:45:11.504325Z",
+            "ended_at": "2026-10-24T16:45:23.783718Z",
+            "final_answer": "\n您好！我未能识别出您的意图，因此没有获取到相关数据。请问有什么可以帮您？",
+            "errors_count": 1,
+            "errors_excerpt": "没有可执行的意图",
+            "tool_round": 0
+          }
+        ],
+        "total": 1,
+        "page": 1,
+        "page_size": 20
+      },
+      "details": [
+        {
+          "run_id": "fe7e6a3a49b8451e97c3d1b53cdfd69f",
+          "thread_id": "fa8e50cc453e40efab9ee31a84c3b791",
+          "status": "failed",
+          "started_at": "2026-10-24T16:45:11.504325Z",
+          "ended_at": "2026-10-24T16:45:23.783718Z",
+          "final_answer": "\n您好！我未能识别出您的意图，因此没有获取到相关数据。请问有什么可以帮您？",
+          "errors_count": 1,
+          "errors_excerpt": "没有可执行的意图",
+          "tool_round": 0,
+          "events": [
+            {
+              "seq": 1,
+              "type": "llm_call",
+              "node": "intent",
+              "round": null,
+              "tool": null,
+              "call_id": null,
+              "status": null,
+              "latency_ms": 4302.599900000132,
+              "prompt_tokens": 754,
+              "completion_tokens": 86,
+              "finish_reason": "stop",
+              "result_bytes": null,
+              "payload": {
+                "model": "glm-4.6v",
+                "purpose": "intent",
+                "content_chars": 41
+              },
+              "created_at": "2026-10-24T16:45:23.785501Z"
+            },
+            {
+              "seq": 2,
+              "type": "llm_call",
+              "node": "analysis",
+              "round": null,
+              "tool": null,
+              "call_id": null,
+              "status": null,
+              "latency_ms": 7969.0852999992785,
+              "prompt_tokens": 587,
+              "completion_tokens": 599,
+              "finish_reason": "stop",
+              "result_bytes": null,
+              "payload": {
+                "model": "glm-4.6v",
+                "purpose": "analysis",
+                "content_chars": 37
+              },
+              "created_at": "2026-10-24T16:45:23.785501Z"
+            }
+          ]
+        }
+      ]
+    },
+    "memory": {
+      "thread_id": "520c0c4c6fe841c79cf8aa6143bcb220",
+      "list_http": 200,
+      "listing": {
+        "items": [
+          {
+            "run_id": "a73e605916c84b67991e630464dc3b46",
+            "thread_id": "520c0c4c6fe841c79cf8aa6143bcb220",
+            "status": "failed",
+            "started_at": "2026-10-24T16:45:23.793326Z",
+            "ended_at": "2026-10-24T16:45:57.157458Z",
+            "final_answer": "\n根据您的长期记忆，您之前表达的偏好是：以后汇报时先报温度、再报压力。",
+            "errors_count": 1,
+            "errors_excerpt": "没有可执行的意图",
+            "tool_round": 0
+          }
+        ],
+        "total": 1,
+        "page": 1,
+        "page_size": 20
+      },
+      "details": [
+        {
+          "run_id": "a73e605916c84b67991e630464dc3b46",
+          "thread_id": "520c0c4c6fe841c79cf8aa6143bcb220",
+          "status": "failed",
+          "started_at": "2026-10-24T16:45:23.793326Z",
+          "ended_at": "2026-10-24T16:45:57.157458Z",
+          "final_answer": "\n根据您的长期记忆，您之前表达的偏好是：以后汇报时先报温度、再报压力。",
+          "errors_count": 1,
+          "errors_excerpt": "没有可执行的意图",
+          "tool_round": 0,
+          "events": [
+            {
+              "seq": 1,
+              "type": "llm_call",
+              "node": "intent",
+              "round": null,
+              "tool": null,
+              "call_id": null,
+              "status": null,
+              "latency_ms": 6321.6427999996085,
+              "prompt_tokens": 759,
+              "completion_tokens": 213,
+              "finish_reason": "stop",
+              "result_bytes": null,
+              "payload": {
+                "model": "glm-4.6v",
+                "purpose": "intent",
+                "content_chars": 41
+              },
+              "created_at": "2026-10-24T16:45:57.159367Z"
+            },
+            {
+              "seq": 2,
+              "type": "llm_call",
+              "node": "analysis",
+              "round": null,
+              "tool": null,
+              "call_id": null,
+              "status": null,
+              "latency_ms": 27035.47299999991,
+              "prompt_tokens": 661,
+              "completion_tokens": 838,
+              "finish_reason": "stop",
+              "result_bytes": null,
+              "payload": {
+                "model": "glm-4.6v",
+                "purpose": "analysis",
+                "content_chars": 35
+              },
+              "created_at": "2026-10-24T16:45:57.159367Z"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "llm_calls": 10,
+  "finished_at": "2026-10-24T16:45:57.521381+00:00"
+}

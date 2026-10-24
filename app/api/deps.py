@@ -116,6 +116,8 @@ def get_agent_graph() -> CompiledStateGraph:
         checkpointer=_agent_saver,
         # 传的是**工厂函数本身**而不是索引实例：构图期不编码，第一轮真的用到检索才付钱。
         retriever_provider=get_retriever,
+        # C 线路由在请求结束后用这个工厂写 AgentRun/AgentEvent；图只把它挂成属性。
+        observability_factory=async_session,
     )
 
 

@@ -3,8 +3,8 @@ An enterprise-grade AI Agent for intelligent device operations and maintenance, 
 基于 LangGraph 构建面向智能设备运维场景的企业级 AI Agent，通过 RAG、Tool Calling、Memory 和 Human-in-the-loop 实现设备查询、故障诊断、SOP 检索、工单管理、运维报告及高风险设备控制，并结合 PostgreSQL、Redis、Milvus 和 Prometheus/Grafana 构建完整的数据与可观测性体系。
 
 > **⚠️ 上面和下面那张图是目标蓝图，范围大于当前实现。**
-> 截至 Day 14，仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、**Agent 聊天端点（`POST /api/v1/agent/chat`，带 `thread_id` 的多轮会话）**、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，**LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**多轮记忆**）、**跨轮记忆真机评测**（`evals/`，T1–T4 两轮对照，默认不进 pytest），以及 **RAG 的第一段落地**：`app/rag/`（A 案按 `##` 切块 + 智谱 embedding-3 + 内存余弦检索 + 元数据过滤下推）、8 份合成知识文档（48 块）与 59 条问答对、层 1 检索评测 harness，以及第 4 个只读工具 **`search_knowledge`**（已接进 Agent，`device_type` 过滤由代码查库得到）。**Day 13 再往前一步：工具级 HITL**——第 5 个工具 **`simulated_device_control`**（明确标注的模拟高风险工具）+ `confirm_gate` 的 `interrupt()/Command(resume)` + `POST /api/v1/agent/confirm` / `POST /api/v1/agent/cancel`；**注意它只覆盖工具级闸门，不是意图级 `device_control` 主场景**（见「Day 13」一节的 D-3/G-6）；以及 **长期记忆最小版（Day 14）**：`user_memory` 表（Alembic）+ `remember_preference` / `recall_preference` 两个 low-risk Tool（只存用户原话；`user_id` 从 `AgentState` 的 deps 注入，模型不可伪造；`turn_start` 每轮自动召回进 `long_term_memory` 并结构化注入 analysis）+ `AgentChatRequest.user_id`（会话级；省略继承、显式不同 409；匿名 no-op）。
-> **尚未实现**：Milvus（检索现在是进程内 `InMemoryRetriever`，接口 `Retriever` 已为替换留好边界）、Reranker、Query Rewrite、磁盘向量缓存、按文档种类拆分的检索工具（`doc_kind` 元数据）、C 案 `###` 级切块（已正式放弃）、Redis（跨会话/跨进程记忆）、**真实设备的高风险执行闭环**（Day 13 只做到模拟工具的工具级确认；意图级 `device_control` 仍只拦停，见 Day 13 节）、Prometheus/Grafana。图中的 `Tool[6 个工具函数]` 目前有 **4 个只读工具 + 1 个高风险模拟控制工具 + 2 个用户偏好工具**（健康摘要、按编号定位设备、按 ID 取档案、知识库检索、模拟启停、记住/召回偏好）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint（进程内 `MemorySaver`）**——图里的 `MemorySaver / Redis` 只实现了前者，Day 11 起由 HTTP 端点作为生产调用方（记忆在请求间存续，进程重启即丢）。Day 14 的长期记忆只做**用户偏好最小版**：`user_memory` 是 PostgreSQL 表，不是 Redis；匿名 no-op；无 TTL/删除端点、无鉴权（G-13/G-15/G-16）。
+> 截至 Day 15，仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、**Agent 聊天端点（`POST /api/v1/agent/chat`，带 `thread_id` 的多轮会话）**、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，**LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**多轮记忆**）、**跨轮记忆真机评测**（`evals/`，T1–T4 两轮对照，默认不进 pytest），以及 **RAG 的第一段落地**：`app/rag/`（A 案按 `##` 切块 + 智谱 embedding-3 + 内存余弦检索 + 元数据过滤下推）、8 份合成知识文档（48 块）与 59 条问答对、层 1 检索评测 harness，以及第 4 个只读工具 **`search_knowledge`**（已接进 Agent，`device_type` 过滤由代码查库得到）。**Day 13 再往前一步：工具级 HITL**——第 5 个工具 **`simulated_device_control`**（明确标注的模拟高风险工具）+ `confirm_gate` 的 `interrupt()/Command(resume)` + `POST /api/v1/agent/confirm` / `POST /api/v1/agent/cancel`；**注意它只覆盖工具级闸门，不是意图级 `device_control` 主场景**（见「Day 13」一节的 D-3/G-6）；以及 **长期记忆最小版（Day 14）**：`user_memory` 表（Alembic）+ `remember_preference` / `recall_preference` 两个 low-risk Tool（只存用户原话；`user_id` 从 `AgentState` 的 deps 注入，模型不可伪造；`turn_start` 每轮自动召回进 `long_term_memory` 并结构化注入 analysis）+ `AgentChatRequest.user_id`（会话级；省略继承、显式不同 409；匿名 no-op）。**Day 15：D-3 意图级 HITL + 可观测性中等版**——HITL 图新增 `propose_control`，`device_control` 走“提案 → pending → 人工确认 → 模拟执行”；新增 `agent_runs` / `agent_events` 两张 PG 表与 `GET /api/v1/agent/threads/{thread_id}/runs` / `GET /api/v1/agent/runs/{run_id}` 查询端点。
+> **尚未实现**：Milvus（检索现在是进程内 `InMemoryRetriever`，接口 `Retriever` 已为替换留好边界）、Reranker、Query Rewrite、磁盘向量缓存、按文档种类拆分的检索工具（`doc_kind` 元数据）、C 案 `###` 级切块（已正式放弃）、Redis（跨会话/跨进程记忆）、**真实设备的高风险执行闭环**（Day 15 D-3 已把 `device_control` 接到模拟控制工具并走人工确认；`threshold_change` 仍只拦停；真实设备控制仍未实现，见 Day 15 节）、Prometheus/Grafana（Day 15 已有自定义 PG 事件表与查询端点，未接 Prometheus/Grafana）。图中的 `Tool[6 个工具函数]` 目前有 **4 个只读工具 + 1 个高风险模拟控制工具 + 2 个用户偏好工具**（健康摘要、按编号定位设备、按 ID 取档案、知识库检索、模拟启停、记住/召回偏好）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint（进程内 `MemorySaver`）**——图里的 `MemorySaver / Redis` 只实现了前者，Day 11 起由 HTTP 端点作为生产调用方（记忆在请求间存续，进程重启即丢）。Day 14 的长期记忆只做**用户偏好最小版**：`user_memory` 是 PostgreSQL 表，不是 Redis；匿名 no-op；无 TTL/删除端点、无鉴权（G-13/G-15/G-16）。
 > 请按"规划中"阅读该图，实现进度以下方各 Day 小节为准。
 
 ```mermaid
@@ -68,7 +68,7 @@ flowchart TD
     style Cross fill:#f0f0f0
 ```
 
-## 快速开始（Day 1-14：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基 + LangGraph 图 + Tool Calling + 可靠性审计 + 评测 + Agent 记忆 + 跨轮评测 + RAG + 工具级 HITL + 长期记忆最小版）
+## 快速开始（Day 1-15：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基 + LangGraph 图 + Tool Calling + 可靠性审计 + 评测 + Agent 记忆 + 跨轮评测 + RAG + 工具级 HITL + 长期记忆最小版 + 意图级 HITL + 可观测性）
 
 ### 环境要求
 
@@ -77,7 +77,7 @@ flowchart TD
 - Git
 - `.env` 对数据库层是可选项：`app/core/config.py` 的默认值即可连上本地 `docker-compose` 起的 PostgreSQL。要用 LLM 则必须提供 `ZHIPUAI_API_KEY`，写在 `.env` 或环境变量里都行——**但环境变量优先级更高，同名时 `.env` 会被覆盖**（见下方「配置」）。
 
-> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、5 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，**4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要），`device_histories` 的复合索引迁移（Day 3.5），**Agent 地基**（Day 4：`AgentState` 状态契约 + 1 个只读 Tool + 集中式 LLM 初始化封装），**LangGraph Agent 图**（Day 5：6 个节点 + 4 条条件路由 + 高风险闸门；Day 9 增至 8 个节点——每轮头尾加 turn_start / turn_end；Day 13 HITL 图再加 `execute_approved`，共 9 个）+ **Tool Calling**（Day 6：模型选工具、注册表授权、参数校验、有界回环），**Agent 聊天端点**（Day 11：`POST /api/v1/agent/chat`，进程级 `MemorySaver` 支撑多轮会话），**RAG 第一段**（Day 12：`app/rag/` 切块 / 嵌入 / 内存检索 + 元数据过滤，8 份合成知识文档与 59 条问答对，层 1 检索评测 harness，第 4 个只读工具 `search_knowledge` 接进 Agent），以及 **工具级 HITL 第一段**（Day 13：模拟控制工具 + interrupt/resume + confirm/cancel 端点；**不是**意图级设备控制主场景），以及 **长期记忆最小版**（Day 14：`user_memory` 表 + 两个低风险偏好 Tool + 会话级 `user_id`；跨会话记忆，匿名 no-op；未鉴权、无 TTL/删除）。
+> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、5 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，**4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要），`device_histories` 的复合索引迁移（Day 3.5），**Agent 地基**（Day 4：`AgentState` 状态契约 + 1 个只读 Tool + 集中式 LLM 初始化封装），**LangGraph Agent 图**（Day 5：6 个节点 + 4 条条件路由 + 高风险闸门；Day 9 增至 8 个节点——每轮头尾加 turn_start / turn_end；Day 13 HITL 图再加 `execute_approved`，共 9 个）+ **Tool Calling**（Day 6：模型选工具、注册表授权、参数校验、有界回环），**Agent 聊天端点**（Day 11：`POST /api/v1/agent/chat`，进程级 `MemorySaver` 支撑多轮会话），**RAG 第一段**（Day 12：`app/rag/` 切块 / 嵌入 / 内存检索 + 元数据过滤，8 份合成知识文档与 59 条问答对，层 1 检索评测 harness，第 4 个只读工具 `search_knowledge` 接进 Agent），以及 **工具级 HITL 第一段**（Day 13：模拟控制工具 + interrupt/resume + confirm/cancel 端点；**Day 15 补上意图级 device_control 主场景**），以及 **长期记忆最小版**（Day 14：`user_memory` 表 + 两个低风险偏好 Tool + 会话级 `user_id`；跨会话记忆，匿名 no-op；未鉴权、无 TTL/删除），以及 **Day 15 的 D-3 + 可观测性**（`device_control` 的“提案→pending→确认→模拟执行” + `agent_runs/agent_events` 两张 PG 表 + runs/events 查询端点；未接 Prometheus/Grafana）。
 > 分层为 `API → Agent → Tool → Service → Repository → Database`。图的入口是 `app.agent.graph.build_agent_graph(llm=..., session_factory=..., retriever_provider=...)`，生产调用点在 `app/api/deps.py` 的组合根（Day 11 起由 `POST /api/v1/agent/chat` 暴露；此前"不为展示效果硬接聊天接口"的守卫已按决策变更翻新，见 `tests/test_agent_graph.py` 的路由表断言）。`device_service.get_device_health_summary()` 按"参数简单、返回结构稳定、不返回 ORM"设计，已被 `app/tools/device_tools.py` 包装成 Agent 可用的 Tool。
 > **RAG 的依赖方向与业务层隔开**：`app/rag/` 不 import `app.core` / `app.services` / `app.agent` / `app.tools`（有一条 AST 守卫逐模块钉住，见 `tests/test_rag_retriever.py`），所以嵌入配置一律由组合根显式注入；`search_knowledge` 这个 Tool 同时接 `app.rag`（检索）与 `app.services.device_service`（查机型），是 AGENTS.md §4 第 3、7 条的交汇点。
 
@@ -288,7 +288,11 @@ uvicorn app.main:app --reload
 | POST | `/api/v1/agent/chat` | Agent 聊天（多轮会话：不带 `thread_id` 开新会话，带则续用；有 pending 时 409） |
 | POST | `/api/v1/agent/confirm` | HITL：确认/拒绝一条待确认调用（N-7 B） |
 | POST | `/api/v1/agent/cancel` | HITL：显式取消一条待确认调用（N-7 B） |
+| GET | `/api/v1/agent/threads/{thread_id}/runs` | Day 15：某会话的 run 列表（分页；未知 thread 返回空列表） |
+| GET | `/api/v1/agent/runs/{run_id}` | Day 15：单次 run 详情 + 按 seq 升序的事件流 |
 | GET | `/docs` | Swagger UI（FastAPI 内置） |
+
+Day 15 的 run 查询**不改变** chat/confirm/cancel 的响应；每次真实图调用后记录一条 run（HITL pending 记 `paused`，resume 记另一条 `ok`/`failed`，用 `thread_id` 关联）。已实现事件：`llm_call` / `tool_requested` / `tool_gated` / `tool_executed`；D-3 提案的 `tool_gated` 带 `payload.source="proposal"`。run_id 不回显到 chat 响应，客户端用 thread 列表端点发现。
 
 参数与返回契约：
 
@@ -527,7 +531,7 @@ Day 6 那一节里提到的消息重建修复，细节集中放在这里；连�
 
 **修复方式是先红后改**：`tests/test_tool_message_reconstruction.py` 先只写用例，在当前代码上跑出 `assert 2 == 1`（两条 assistant 消息）确凿复现，再动 `llm.py`。
 
-**状态机是闭合的。** `test_state_machine_edges_are_exactly_the_intended_set` 断言**非 HITL 图**的边集**恰好等于**下面这 14 条——任何新增边（旁路、捷径、顺手加的 fallback）都必须显式改动这个集合才会红；HITL 图另有 `confirm_gate → execute_approved` 与 `execute_approved → analysis` 两条，由 `tests/test_hitl.py` 单独钉住：
+**状态机是闭合的。** `test_state_machine_edges_are_exactly_the_intended_set` 断言**非 HITL 图**的边集**恰好等于**下面这 14 条——任何新增边（旁路、捷径、顺手加的 fallback）都必须显式改动这个集合才会红；HITL 图另有 `risk_check → propose_control`、`propose_control → confirm_gate`、`confirm_gate → execute_approved`、`execute_approved → analysis` 四条，由 `tests/test_hitl.py` 单独钉住：
 
 ```
 __start__        → turn_start
@@ -899,7 +903,7 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 ### 工具级 HITL（Day 13：暂停 → 确认 → 执行的第一段）
 
-**先划边界：Day 13 交付的是"工具级 HITL"，不是意图级设备控制主场景。** 用户直接说"停机 3 号"会被识别成 `device_control`；现有路由让高风险意图**直接去 `confirm_gate`，executor 根本不运行**，所以没有具体的 `tool / call_id / args_raw` 可以批准，仍然只得到拦停说明。能走完整"暂停 → 确认 → 执行"的是：低风险意图下模型调用了 `simulated_device_control` → executor 的工具级风险门拦住 → 有 checkpointer 的图调用 `interrupt()` 暂停 → `/agent/confirm` 或 `/agent/cancel` 恢复 → 只执行被批准的那一条。**要让主场景也可执行，需要另行裁定 D-3（把 executor 的提议放到闸门前）；本批没改 `route_after_risk_check`。**
+**先划边界：Day 13 交付的是"工具级 HITL"，不是意图级设备控制主场景。** 用户直接说"停机 3 号"会被识别成 `device_control`；Day 13 的现有路由让高风险意图**直接去 `confirm_gate`，executor 根本不运行**，所以没有具体的 `tool / call_id / args_raw` 可以批准，仍然只得到拦停说明。能走完整"暂停 → 确认 → 执行"的是：低风险意图下模型调用了 `simulated_device_control` → executor 的工具级风险门拦住 → 有 checkpointer 的图调用 `interrupt()` 暂停 → `/agent/confirm` 或 `/agent/cancel` 恢复 → 只执行被批准的那一条。**Day 15 的 D-3 已补上意图级 `device_control` 主场景**（HITL 图 `propose_control`）；本节保留 Day 13 时点，`threshold_change` 仍只拦停。
 
 **模拟控制工具**：`simulated_device_control(device_id, action=start|stop)`，`risk="high"`，只**读**设备档案以证明目标是真设备，返回 `simulated: true`、`dispatched_to_device: false` 与明确说明；不写库、不下发指令、不出网。名字必须是 ASCII（OpenAI tools schema 的 function name 约束），中文"模拟"放在 description/note 里。它不是"假装生产功能"——AGENTS.md §13 明确允许 clearly labeled mock，且它让工具级风险闸门第一次有真实注册条目。
 
@@ -909,9 +913,9 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **HTTP 冒烟（2026-10-23，2 次请求）**：真实 uvicorn + HTTP 端点，注入桩 LLM 与假 session（**0 次真机 API、0 次 DB**）。第 1 次 `POST /agent/chat` 返回 `200`、`answer_status="pending_confirmation"`、`answer=null`、`errors=[]`，`pending_confirmation` 恰好四键 `approval_id / tool / args / summary`；第 2 次 `POST /agent/confirm` 返回 `200`、`answer_status="ok"`、`pending_confirmation=null`，答案含“模拟 / 未向真实设备下发指令”；`snapshot.values["history"]` 长度 **1**（第 1 轮没有 turn_end，只有恢复后这一轮 +1）。analysis 节点的 prompt 里确实含 `simulated`、`dispatched_to_device`、`SIM-001`，证明工具结果传到了分析节点。第 3 次 confirm 没有跑；409 断言由 `test_http_confirm_approve_completes_and_duplicate_returns_409`（重复确认）、`test_http_confirm_without_pending_returns_409`（无 pending）、`test_http_confirm_wrong_approval_id_returns_409`（凭据不匹配）与 `test_http_chat_with_pending_returns_409_and_keeps_pending`（chat 遇到 pending）覆盖。
 
-**已知缺口（别把 HITL 当"安全可用"）**：G-1 没有鉴权——`thread_id` 就是批准凭据；G-2 没有"谁批的、批了什么、什么时候"的持久载体（`operator/comment` 客户端自报、未验证、不落库）；G-3 没有会话级锁，并发 confirm 是竞态；G-4 `MemorySaver` 进程内、重启丢 pending；G-5 不是 exactly-once（真实控制工具必须用 `approval_id` 做幂等）；G-6 意图级主场景仍不可执行；**G-7 评测无法人工批准**——跨轮评测图有 saver 会启用 HITL，高风险 case 会停在 `interrupt()`，`_form_gate` 判形态破坏，故评测集加高风险 case 前必须先做自动批准桩。另按 R8：**Day 13 改了工具集（新增 `simulated_device_control`），旧 CSVs 不能直接当基线，必须全量重跑 evals 并逐条对比**；本批未获真机授权，未跑。
+**已知缺口（别把 HITL 当"安全可用"）**：G-1 没有鉴权——`thread_id` 就是批准凭据；G-2 没有"谁批的、批了什么、什么时候"的持久载体（`operator/comment` 客户端自报、未验证、不落库）；G-3 没有会话级锁，并发 confirm 是竞态；G-4 `MemorySaver` 进程内、重启丢 pending；G-5 不是 exactly-once（真实控制工具必须用 `approval_id` 做幂等）；G-6 在 Day 13 时点意图级主场景仍不可执行（**Day 15 D-3 已闭合 `device_control`；`threshold_change` 仍只拦停**）；**G-7 评测无法人工批准**——跨轮评测图有 saver 会启用 HITL，高风险 case 会停在 `interrupt()`，`_form_gate` 判形态破坏，故评测集加高风险 case 前必须先做自动批准桩。另按 R8：**Day 13 改了工具集（新增 `simulated_device_control`），旧 CSVs 不能直接当基线，必须全量重跑 evals 并逐条对比**；本批未获真机授权，未跑。
 
-**测试**：`tests/test_hitl.py` 36 条（N-9 语义、mock 契约、未确认/批准/拒绝/取消/无效、approval_id 绑定、自动构图、边集、AST 守卫、HTTP，以及 `_execute_tool_call` 两条路径产出形状、`answer_status` 精确键、route/auto-mode 分支守卫），零真机；2026-10-23 PostgreSQL 恢复后全量 **432 passed, 0 failed, 0 skipped**。恢复前的环境受限阶段是 295 passed / 133 errors（全是 PG fixture）；恢复后 133 个 DB 用例全部通过，四条核心断言单列通过：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（条目六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（8 条路由逐条）。设计与全部裁定见 [docs/hitl-design.md](docs/hitl-design.md)。
+**测试**：`tests/test_hitl.py` Day 13 时 36 条、Day 15 后 40 条（N-9 语义、mock 契约、未确认/批准/拒绝/取消/无效、approval_id 绑定、自动构图、边集、AST 守卫、HTTP，以及 `_execute_tool_call` 两条路径产出形状、`answer_status` 精确键、route/auto-mode 分支守卫、D-3 意图级提案），零真机；Day 13 时全量 **432 passed, 0 failed, 0 skipped**（当时 8 条路由；Day 15 当前为 513 passed / 10 条路由，见测试节）。恢复前的环境受限阶段是 295 passed / 133 errors（全是 PG fixture）；恢复后 133 个 DB 用例全部通过，四条核心断言单列通过：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（条目六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（Day 13 时 8 条路由逐条）。设计与全部裁定见 [docs/hitl-design.md](docs/hitl-design.md)。
 
 ### 长期记忆最小版（Day 14：用户偏好 + 会话级 user_id + 结构化注入）
 
@@ -926,7 +930,7 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **实现与验证**：
 - 合并级测试 `test_graph_injects_state_user_id_into_memory_tool` 证明“模型参数无 user_id → executor deps 注入 → Service 落库 → 召回”闭环；`test_graph_自动召回并注入_analysis` 进一步证明**不调 recall Tool**，`turn_start` 自动读取的记忆也进入了 analysis 的结构化输入。
-- 全量 **481 passed, 0 failed, 0 skipped**；Day 14 相关 48 条（A 8 / B 16 / C 24）。
+- Day 14 当时全量 **481 passed, 0 failed, 0 skipped**（Day 15 后为 513，见测试节）；Day 14 相关 48 条（A 8 / B 16 / C 24）。
 - 评测侧 CS1 改为方案 C 语义判分：读证据来自 `state.long_term_memory`，答案判据是“`answer_keywords` 齐全 + `answer_order` 顺序正确 + `answer_cues` 明确说明按偏好”；自检 11 条正反例 **exit 0**，`--audit-columns` **34 列通过**。
 - **CS1 对照结论（2026-10-24）**：
   - 方案 A 及之前两个模型均未闭环：`glm-4.6v` 分别出现 key 不一致 / 答案未用 / 写入值不含 marker；`glm-5.3` 有效对照下把 key 传成字面 `"null"`，召回为空。根因不是单一模型能力问题。
@@ -939,6 +943,28 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 - **应用：✅（单样本、非生产级）** 第二段答案 `按您的偏好，…温度…压力…`，关键词、顺序、cue 三项全真；仍依赖具体模型，且只有一个样本，不能推成“长期记忆稳定可用”。
 
 **已知缺口**：G-13（`user_id` 客户端自报，未鉴权；与 G-1 同类）、G-14（记忆不参与高风险审批）、G-15（无 TTL/删除 HTTP 端点）、G-16（匿名无长期记忆，no-op 是设计决定）、**G-17（已缓解，非生产级）**：记忆的应用环节不稳定。存储和检索已通（方案 A 修复了 key 管理），但模型在 analysis 阶段不一定主动召回，且写入值不一定是原话。已用 glm-4.6v / glm-5.3 两个模型对照，确认不是单一模型能力问题。下一步方向：结构化注入（把召回记忆作为结构化事实直接注入 analysis 输入），而非靠 prompt 劝模型主动召回。触发条件：真实用户反馈“它记住了但没按我说的做”时。**2026-10-24 方案 C 已按该方向落地**：`turn_start` 自动召回进 `long_term_memory`，analysis 结构化输入；CS1 `0826` 一次通过（9 次调用）。仍为单样本、模型依赖，非生产级。本批 commit、**不 push**。
+
+### D-3 + 可观测性（Day 15）
+
+**D-3：意图级 HITL（只做 `device_control`）**
+
+- HITL 图新增 `propose_control`；`route_after_risk_check_hitl` 把 `device_control` 送去提案、`threshold_change` 仍走旧闸门；非 HITL 图保持原路由与非 HITL 边集。
+- 提案节点只暴露 `simulated_device_control`，模型必须给**恰好一条**合法调用；无合格提议、工具名不对、参数非法或 device_id 与 intent 解析结果不一致都 fail-closed：不写 pending，由 `confirm_gate` 写拦停说明。提案 entry 只追加 `tool_inputs`（`round=0`），不改 `state.py`、不新增工具、不做编号解析。
+- 实际红的 3 条守卫与最初预期不同：`test_hitl_intent_level_high_risk_creates_pending_proposal`（旧“无 pending”语义反转并改名）、`test_hitl_and_plain_edge_sets_are_exact`（HITL 增加 `risk_check → propose_control`、`propose_control → confirm_gate`）、`test_each_shared_channel_has_exactly_its_authorized_writers`（`tool_inputs` 第三个写入方）；另同步了 `_APPENDING_FACTORIES` 覆盖。你最初列的 `test_confirm_gate_has_no_way_back...` 与 `test_state_machine_edges...` 因非 HITL 图不变而保持绿。
+- 桩 HTTP + 真机均验证“停机 → pending → approve → 模拟执行”；启动 → pending → cancel 也验证。真机答案明确说明模拟、未向真实设备下发指令。
+- **G-6：`device_control` 主场景闭合；`threshold_change` 仍无对应工具，保持旧拦停。**
+
+**可观测性：中等事件模型**
+
+- 两张 PostgreSQL 表：`agent_runs`（run 元数据）与 `agent_events`（有序事件流）；迁移 `d8b1f3a72c40`，`down_revision = c7a4e2f91b03`。
+- `app/observability/trace_store.py` 提供 `TraceEvent / TraceStore / NoopTrace / InMemoryTrace / current_trace / use_trace`；节点只 `record()`，不直接写库。写入在 API 路由结束后经 `observability_service.record_run` 完成，失败 **fail-open**，不改变 chat/confirm/cancel 响应。
+- 已实现事件：`llm_call`、`tool_requested`、`tool_gated`、`tool_executed`。D-3 提案的 `tool_gated` 带 `payload.source="proposal"`；批准执行的 `tool_executed` 带 `node="execute_approved"`。
+- 查询端点：`GET /api/v1/agent/threads/{thread_id}/runs`（列表/分页）与 `GET /api/v1/agent/runs/{run_id}`（详情 + 按 seq 升序的事件流）。HITL pending 记 `paused`，resume 记另一条 `ok`/`failed`，用 `thread_id` 关联；`run_id` 不回显到 chat 响应。
+- `ChatResult`/`ToolCallResult` 已保留 token 与 `finish_reason`；**桩测下 token 为 `None`**，真机 `glm-4.6v` 返回了 prompt/completion tokens（例如某次 analysis 为 710/2122）。完整 Day 8 八类事件未全做（`run_started / node_finished / route_decision / 审批事件` 缺），审批审计仍只到 G-2。
+- 验收：`test_trace_store` 4、`test_trace_emit` 6、`test_api_observability` 15、`test_observability_integration` 2；D-3 定向 172 passed；全量 **513 passed**。迁移在 `smartops_migrate_test` 完成 upgrade → downgrade → upgrade，开发库已升级到 `d8b1f3a72c40`。
+- 真机冒烟（`glm-4.6v`，**10 次调用，硬上限内**）：D-3 停机 pending/approve、启动 pending/cancel、记忆回归、runs/events 查询均通过；记忆回归正确复述“以后汇报时先报温度、再报压力”。`你好` 的“正常对话”被意图识别为 `unknown`（HTTP 200、`answer_status=failed`），干净正常轮的验收由桩测 `test_normal_turn_persists_run_and_llm_events` 覆盖；证据见 `evals/results/day15-smoke-20261024.json`。
+
+**已知缺口（Day 15 后）**：G-1..G-5 与 G-7..G-17 不变；G-6 对 `device_control` 闭合、`threshold_change` 仍只拦停；**O-1 部分闭合**——中等事件模型已实现，但完整 8 类事件、审批事件、保留/采样策略与运行查询鉴权未做；真实端点 token 的稳定性只有本次冒烟样本。
 
 ### 开发约定（两条，人与 AI 都守）
 
@@ -959,9 +985,9 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 python -m pytest -v
 ```
 
-最近一次**全绿**全量运行（2026-10-24，PostgreSQL 可用）：**481 passed, 0 failed, 0 skipped**。其中 Day 14 相关 48 条（A 数据层 8 + B API 16 + C 工具 24），其余 433 条为既有回归；Day 12 的 392 与 Day 13 的 40 是当时的基线口径，不再用 392+40+48 的简单相加复述总数。（Day 12 时各文件实测：业务/API 基线 99、Day 4 地基 20、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 34、Day 8 超时 6、Day 9 跨轮记忆 8、Day 10 跨轮隔离 2、Day 10 意图提示词守卫 3、Day 11 API 端点 19、**Day 12 RAG 95**；该结果已实际验证，仅代表本次运行。）
+最近一次**全绿**全量运行（2026-10-24，PostgreSQL 可用）：**513 passed, 0 failed, 0 skipped**。其中 Day 14 相关 48 条；Day 15 新增/更新了 `test_trace_store` 4、`test_trace_emit` 6、`test_api_observability` 15、`test_observability_integration` 2，`test_hitl` 36→40；其余为既有回归。（Day 12 时各文件实测：业务/API 基线 99、Day 4 地基 20、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 34、Day 8 超时 6、Day 9 跨轮记忆 8、Day 10 跨轮隔离 2、Day 10 意图提示词守卫 3、Day 11 API 端点 19、**Day 12 RAG 95**；该结果已实际验证，仅代表本次运行。）
 
-环境受限阶段（PostgreSQL 未启动）的过程记录：改前 259 passed / 133 errors → 改后 295 passed / 133 errors；133 个 error 全部是 `test_engine` fixture 连不上本地 PG，不是断言失败。恢复 PG 后 133 个 DB 用例全部通过；Day 13 最终 432 全绿，Day 14 方案 A 时 475 全绿，方案 C 后 **481 全绿**。**Day 13 四条核心断言单列**：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（`_execute_tool_call` 六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（8 条 OpenAPI 路由逐条）。Day 14 另加：`test_turn_start_resets_...` 的 `user_id` 不重置断言、`test_high_risk_intents_...` 的 7 工具精确集、`test_registry_generates_openai_tool_schemas` 对 `recall_preference` 全可选参数的显式例外，以及合并级 `test_graph_injects_state_user_id_into_memory_tool`。
+环境受限阶段（PostgreSQL 未启动）的过程记录：改前 259 passed / 133 errors → 改后 295 passed / 133 errors；133 个 error 全部是 `test_engine` fixture 连不上本地 PG，不是断言失败。恢复 PG 后 133 个 DB 用例全部通过；Day 13 最终 432 全绿，Day 14 方案 A 时 475 全绿，方案 C 后 481 全绿，Day 15 后 **513 全绿**。**Day 13 四条核心断言单列**：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（`_execute_tool_call` 六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（10 条 OpenAPI 路由逐条）。Day 14 另加：`test_turn_start_resets_...` 的 `user_id` 不重置断言、`test_high_risk_intents_...` 的 7 工具精确集、`test_registry_generates_openai_tool_schemas` 对 `recall_preference` 全可选参数的显式例外，以及合并级 `test_graph_injects_state_user_id_into_memory_tool`。
 
 `evals/`（真机评测）**不在 pytest 计数里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——该计数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。**Day 13 新增高风险模拟工具、Day 14 又新增两个记忆 Tool，按 R8 旧 CSVs 不能再直接当基线。** Day 14 的跨会话 CS1 已加入 `cases.yaml`，真实运行会写 `user_memory`，必须显式 `--allow-db-writes` 并清理/更换运行级 user。CSV 现在 **34 列**（新增 `cross_session_verdict/cross_session_detail`）；主 agent 独立 `--self-check` exit 0，`--audit-columns` 通过。CS1 对照：方案 A 及之前（glm-4.6v 三次 + glm-5.3 一次）**均未闭环**；**方案 C（结构化注入）`0826` 一次通过**——`glm-4.6v`、`form_gate=0`、`verdict=1`、`long_term_memory count=1`、答案关键词/顺序/cue 全真、9 次调用。结论是 **G-17 已缓解（仍为单样本、非生产级）**；失败与成功基线 CSV 见 `evals/results/baseline-2026102*.csv`，未 push。
 
@@ -977,17 +1003,18 @@ app/
 ├── main.py              # FastAPI 应用工厂：装配路由与异常处理器
 ├── api/
 │   ├── health.py        # /health 路由
-│   ├── deps.py          # get_db 注入、page/page_size → skip/limit 转换、history limit 校验、Agent 图组合根（MemorySaver 单例 + 懒构图）
+│   ├── deps.py          # get_db 注入、page/page_size → skip/limit 转换、history limit 校验、Agent 图组合根（MemorySaver 单例 + 懒构图 + observability_factory）
 │   ├── error_handlers.py# NotFoundError → 404、LLMConfigError → 503、未预期异常 → 500 固定文案
 │   └── routes/
 │       ├── __init__.py  # /api/v1 聚合路由
 │       ├── devices.py   # 4 个设备查询端点（薄，只调 Service）
-│       └── agent.py     # POST /agent/chat + /confirm + /cancel：user_id 归属 / pending 检查 / 本轮 errors 切片 / resume 组装（薄，业务判定在图与 Service）
+│       ├── agent.py     # POST /agent/chat + /confirm + /cancel：user_id 归属 / pending 检查 / 本轮 errors 切片 / resume 组装 / run 记录（薄，业务判定在图与 Service）
+│       └── runs.py      # Day 15：GET /agent/threads/{thread_id}/runs + GET /agent/runs/{run_id}（只读查询）
 ├── agent/
 │   ├── state.py         # AgentState（TypedDict）+ new_agent_state + this_turn/turn_start_index；Day 14 加会话级 user_id + long_term_memory（16 字段）
-│   ├── prompts.py       # INTENT_/TOOL_/ANALYSIS_ 三个专用提示词（Day 14 加记忆 Tool 规则与 long_term_memory 结构化注入；SYSTEM_PROMPT 已于 Day 8 删除）
-│   ├── nodes.py         # 10 个节点工厂 + 5 个路由函数；turn_start 每轮自动召回 long_term_memory；HITL gate 的 interrupt() 恰好一处；_resolve_deps 注入 user_id
-│   └── graph.py         # build_agent_graph()：StateGraph 装配与条件边；组合根注入 recall_long_term；hitl=None 自动（有 saver 启用 HITL）；resume_agent() 封装 Command(resume)
+│   ├── prompts.py       # INTENT_/TOOL_/ANALYSIS_/PROPOSE_CONTROL_ 四个专用提示词（Day 14 记忆规则 + Day 15 D-3 提案提示词）
+│   ├── nodes.py         # 11 个节点工厂 + 6 个路由函数；turn_start 自动召回；D-3 propose_control；HITL gate；executor/execute_approved 共用 _execute_tool_call；trace 打点
+│   └── graph.py         # build_agent_graph()：StateGraph 装配与条件边；D-3 HITL 路由；trace/observability_factory 注入；hitl=None 自动；resume_agent()
 ├── tools/
 │   ├── device_tools.py  # 3 个只读设备 Tool：只调 Service、返回 dict、session_factory 必填
 │   ├── knowledge_tools.py # 第 4 个只读 Tool（Day 12 1C）：检索 app/rag，机型经 device_service 查库得到
@@ -1001,21 +1028,25 @@ app/
 │   └── retriever.py     # Retriever 可替换接口 + InMemoryRetriever（余弦 + 过滤下推；未知过滤键直接 raise）
 ├── core/
 │   ├── config.py        # Pydantic Settings（读取 .env）
-│   ├── llm.py           # get_llm()：全项目唯一的模型客户端初始化点（SDK 延迟导入）
+│   ├── llm.py           # get_llm()：唯一客户端初始化点；ChatResult/chat_meta + ToolCallResult 的 token/finish_reason
 │   ├── database.py      # SQLAlchemy 异步引擎配置
 │   ├── enums.py         # DeviceStatus / AlarmSeverity / WorkOrderStatus / Priority
 │   └── exceptions.py    # 领域异常 NotFoundError / DeviceNotFoundError
+├── observability/       # Day 15：纯内存事件契约（不 import DB/框架）
+│   └── trace_store.py   # TraceEvent / TraceStore / NoopTrace / InMemoryTrace / current_trace / use_trace
 ├── models/
 │   ├── __init__.py
 │   ├── device.py        # 设备模型
 │   ├── device_history.py # 设备历史数据模型
 │   ├── alarm.py         # 报警模型
 │   ├── work_order.py    # 工单模型
-│   └── user_memory.py   # Day 14：用户偏好表 UserMemory（JSONB 存原话字符串 + 唯一 user_id/memory_key）
+│   ├── user_memory.py   # Day 14：用户偏好表 UserMemory（JSONB 存原话字符串 + 唯一 user_id/memory_key）
+│   └── agent_run.py     # Day 15：AgentRun / AgentEvent 两张可观测性表
 ├── schemas/
 │   ├── __init__.py
 │   ├── device.py        # 设备请求/响应 Schema（含 DeviceListResponse、DeviceHealthSummary）
 │   ├── agent.py         # AgentChatRequest（含 user_id）/ AgentChatResponse（含 pending_confirmation）+ AgentConfirmRequest / AgentCancelRequest
+│   ├── run.py           # Day 15：run 列表/详情 + 事件响应 Schema
 │   ├── alarm.py         # 报警 Schema
 │   └── work_order.py    # 工单 Schema
 ├── repositories/
@@ -1024,19 +1055,22 @@ app/
 │   ├── device_history_repo.py
 │   ├── alarm_repo.py    # 含 count_alarms_since
 │   ├── work_order_repo.py # 含 count_active_by_device
-│   └── user_memory_repo.py # Day 14：upsert/get/list；不 commit
+│   ├── user_memory_repo.py # Day 14：upsert/get/list；不 commit
+│   └── agent_run_repo.py # Day 15：run/event 写入与查询；不 commit
 └── services/
     ├── __init__.py
     ├── device_service.py # 设备业务逻辑（唯一业务入口，含 get_device_health_summary）
     ├── alarm_service.py
     ├── work_order_service.py
-    └── memory_service.py # Day 14：偏好读写；事务边界在 Service
+    ├── memory_service.py # Day 14：偏好读写；事务边界在 Service
+    └── observability_service.py # Day 15：run/event 落库与查询；事务边界在 Service
 
 alembic/
 ├── env.py               # Alembic 配置
 ├── script.py.mako
 └── versions/            # initial_schema → 枚举 CHECK 约束/server_default → 复合索引 6de0ed8a7bba
                          # → Day 14 user_memory：c7a4e2f91b03
+                         # → Day 15 agent_runs/agent_events：d8b1f3a72c40
 
 scripts/
 ├── init_data.py         # 模拟数据初始化
@@ -1061,7 +1095,7 @@ tests/
 ├── test_agent_graph.py           # LangGraph 图：条件路由 / 风险闸门 / 失败处理 / 每轮头尾（46 例）
 ├── test_tool_calling.py          # Day 6/7/8：注册表授权 / 参数校验 / 回环上限 / get_llm 时间上界（46 例）
 ├── test_tool_message_reconstruction.py # Day 7：消息重建形状与配对不变式（14 例）
-├── test_state_contract.py        # Day 8/9：键契约 + 结构守卫（切片收口 / 单一写入方 / reducer 白名单）；Day 13 加两个 tool_inputs 写入方的覆盖守卫
+├── test_state_contract.py        # Day 8/9：键契约 + 结构守卫（切片收口 / 单一写入方 / reducer 白名单）；Day 15 加 propose_control 第三写入方覆盖
 ├── test_memory_turns.py          # Day 9：跨轮记忆——提示词取证 / 边界切片 / 恰好 2 条 / 失败入册（8 例）
 ├── test_cross_turn_isolation.py  # Day 10：跨轮 case 隔离（构造级）+ 共享 saver 污染反例（2 例）
 ├── test_intent_prompt_cross_turn.py # Day 10：跨轮提示词守卫——输入形态 / 四情形 / 反携带（3 例）
@@ -1071,10 +1105,14 @@ tests/
 ├── test_rag_retriever.py         # Day 12：余弦排序 / 过滤下推 / 未知键拒绝 / app.rag 依赖方向守卫（24 例）
 ├── test_qa_expectations.py       # Day 12：问答对契约与语料一致性（AGENTS.md §6 的"返回结构化结果"落到可核对）（11 例）
 ├── test_knowledge_tools.py       # Day 12 1C：search_knowledge 参数契约 / 过滤来源 / fail-closed / provider 注入时机（19 例）
-├── test_hitl.py                  # Day 13：N-9 语义 / 模拟工具 / 未确认-批准-拒绝-取消 / 自动构图 / AST / HTTP（36 例，DB-free）
+├── test_hitl.py                  # Day 13：N-9 语义 / 模拟工具 / 未确认-批准-拒绝-取消 / 自动构图 / AST / HTTP / Day 15 D-3（40 例，DB-free）
 ├── test_memory_service.py        # Day 14：user_memory upsert / 唯一约束 / 用户隔离 / 事务回滚（8 例）
 ├── test_memory_tools.py          # Day 14：两个偏好 Tool 的 params/deps/risk / 匿名 no-op / 图→deps→DB 合并级 / 自动召回注入（24 例）
 ├── test_api_user_id.py           # Day 14：新会话写入 / 续会话继承 / 显式相同 / 显式不同 409（16 例，DB-free）
+├── test_trace_store.py           # Day 15：TraceEvent/TraceStore/ContextVar 单元测试（4 例）
+├── test_trace_emit.py            # Day 15：节点打点与 ChatResult/token None（6 例）
+├── test_api_observability.py     # Day 15：run 列表/详情/边界/fail-open/HITL两段（15 例）
+├── test_observability_integration.py # Day 15：D-3 + 可观测性合并级 HTTP 验收（2 例）
 ├── test_llm_timeout.py           # Day 8：本地慢服务器证超时与重试次数（6 例）
 └── test_error_handlers.py        # 异常翻译与凭据不泄露（7 例）
 
@@ -1084,7 +1122,7 @@ data/knowledge/                   # RAG 语料（.gitignore 里按精确白名�
 └── *.md                          # 全库机型取值 = compressor / motor / pump / valve / sensor（阈值跨机型逐字一致，见设计 §13.1）
 
 docs/                             # 设计文档（各份的"设计 / 实测回写"状态以文件头部标注为准）
-├── observability-design.md       # Day 8 Step 3：事件清单 / 字段 / 存哪里（A vs B）/ 触发条件 T1–T5
+├── observability-design.md       # Day 8 Step 3 设计原文 + Day 15 中等事件模型实现回写（§10）
 ├── streaming-design.md           # Day 8 Step 5：节点流 vs token 流 / R5 决策 / AsyncOpenAI A-B / R1 缓解
 ├── memory-design.md              # Day 9 Step 3：载体三案 / history + turn_boundaries / 回合边界 / 已知约束
 ├── cross-turn-eval-design.md     # Day 10：两层判定（形态闸门→记忆信号）/ 六题选项 / 四种结果指向
@@ -1109,6 +1147,7 @@ evals/                            # 真机评测：**默认不进 pytest**，跑
                                   # （跨轮两轮：cross-turn-20261016 + step3-*.csv 7 份）+ Day 12 层 1 五份 rag-layer1-*
                                   # + Day 12 1C 端到端一份 baseline-20261021-0127.csv（只有 T3，1 行）
                                   # + Day 14 CS1 七份：baseline-20261023-0300 / 0404 / 0735 / 0739 / 0743 / 0756 / 0826
+                                  # + Day 15 真机冒烟：day15-smoke-20261024.json（10 次调用，D-3 + runs/events）
                                   # 各份列不完全一致（早期文件没有 Day 10 的 6 列，更没有 1C 的 6 列 rag_* 与 Day 14 的 2 列跨会话），别直接拼接
 
 docker-compose.yml       # PostgreSQL 容器

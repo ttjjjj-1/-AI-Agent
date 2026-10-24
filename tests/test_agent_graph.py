@@ -49,6 +49,8 @@ EXPECTED_ROUTE_PATHS = {
     "/api/v1/agent/chat",
     "/api/v1/agent/confirm",
     "/api/v1/agent/cancel",
+    "/api/v1/agent/threads/{thread_id}/runs",
+    "/api/v1/agent/runs/{run_id}",
 }
 
 

@@ -62,8 +62,35 @@ def get_llm() -> Any:
     )
 
 
-async def chat(client: Any, *, system: str, user: str, model: str) -> str:
-    """单次对话补全：只封装 SDK 调用，不含任何业务判断。
+@dataclass(frozen=True)
+class ChatResult:
+    """一次对话补全的归一化结果：内容 + 可观测性元数据。
+
+    token 与 finish_reason 都可能缺失（桩客户端、兼容端点不给 usage），所以默认 None；
+    节点只读这些属性，不碰 SDK 的响应形状。
+    """
+
+    content: str
+    latency_ms: float = 0.0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    finish_reason: str | None = None
+    model: str | None = None
+
+
+def _usage_counts(response: Any) -> tuple[int | None, int | None]:
+    """尽量取出 usage；缺失时两个计数都是 None，不猜 0。"""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return None, None
+    return getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None)
+
+
+async def chat_meta(client: Any, *, system: str, user: str, model: str) -> ChatResult:
+    """单次对话补全，返回内容与可观测性元数据。
+
+    SDK 响应形状只在这个文件里出现：调用方拿到的是 ChatResult，不是 SDK 对象。
+    `usage` / `finish_reason` 在兼容端点或测试桩里可能不存在，按 None 处理。
 
     之所以是 async 却又用 to_thread：get_llm() 返回的是同步 OpenAI 客户端，
     在 async 节点里直接同步调用会阻塞事件循环。把阻塞点收在这一处，节点只管 await；
@@ -72,6 +99,7 @@ async def chat(client: Any, *, system: str, user: str, model: str) -> str:
     content 非字符串（推理模型可能只给 reasoning）时返回空串，由调用方判失败——
     这里不做重试，也不替业务层决定怎么解释模型输出。
     """
+    started = perf_counter()
     response = await asyncio.to_thread(
         client.chat.completions.create,
         model=model,
@@ -80,8 +108,24 @@ async def chat(client: Any, *, system: str, user: str, model: str) -> str:
             {"role": "user", "content": user},
         ],
     )
-    content = response.choices[0].message.content
-    return content if isinstance(content, str) else ""
+    elapsed_ms = (perf_counter() - started) * 1000
+    choice = response.choices[0]
+    content = choice.message.content
+    prompt_tokens, completion_tokens = _usage_counts(response)
+    return ChatResult(
+        content=content if isinstance(content, str) else "",
+        latency_ms=elapsed_ms,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        finish_reason=getattr(choice, "finish_reason", None),
+        model=model,
+    )
+
+
+async def chat(client: Any, *, system: str, user: str, model: str) -> str:
+    """单次对话补全的字符串视图：保留原签名/行为，内部走 chat_meta。"""
+    result = await chat_meta(client, system=system, user=user, model=model)
+    return result.content
 
 
 @dataclass(frozen=True)
@@ -98,8 +142,11 @@ class ToolCallResult:
     content: str
     tool_calls: tuple[ToolCall, ...]
     # 这一次模型调用的墙钟耗时。带默认值，所以只关心工具形状的老调用点不用改。
-    # 刻意不含 usage / finish_reason：那属于可观测性 Event 设计（Day 8 Step 3）。
     latency_ms: float = 0.0
+    # 可观测性元数据：与 ChatResult 同口径，缺失时为 None（桩客户端通常不提供 usage）。
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    finish_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -176,8 +223,10 @@ async def chat_with_tools(
         tool_choice="auto",
     )
     elapsed_ms = (perf_counter() - started) * 1000
-    message = response.choices[0].message
+    choice = response.choices[0]
+    message = choice.message
     raw_calls = getattr(message, "tool_calls", None) or []
+    prompt_tokens, completion_tokens = _usage_counts(response)
     return ToolCallResult(
         content=message.content if isinstance(message.content, str) else "",
         tool_calls=tuple(
@@ -189,4 +238,7 @@ async def chat_with_tools(
             for call in raw_calls
         ),
         latency_ms=elapsed_ms,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        finish_reason=getattr(choice, "finish_reason", None),
     )
