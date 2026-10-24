@@ -318,11 +318,13 @@ cases:
 
 # ---------- Day 14：跨会话长期记忆（CS1，本轮零真机、零 DB 写入）----------
 #
-# 结构：两个 thread + 同一个 user_id。thread 1 在只读设备问答里写偏好；thread 2
-# 不重述偏好内容，只以"还是按我的习惯"触发 recall。判定两层
+# 结构：两个 thread + 同一个 user_id。thread 1 在只读设备问答里写偏好原话；thread 2
+# 不重述偏好内容，只以"还是按我的习惯"触发。方案 C 起读证据来自 state.long_term_memory
+# （turn_start 每轮自动召回），不再依赖 recall_preference 工具调用。判定两层
 # （见 docs/longterm-memory-design.md §3）：
 # 层 1 每个 thread 的形态闸门（history +1 / intent 非空 / answer 非空 / user_id 一致）；
-# 层 2 业务闭环（remember executed + recall executed + 召回值进入答案）。
+# 层 2 业务闭环（写原话含 value_keywords → long_term_memory 非空且含 value_keywords →
+# 答案含 answer_keywords、顺序符合 answer_order、并出现 answer_cues 之一）。
 # case_kind=cross_session 独立分母，不进单轮/跨轮通过率。真实运行会写 user_memory 表，
 # 必须显式 --allow-db-writes；本轮不跑。
   - id: CS1
@@ -342,14 +344,32 @@ cases:
     expect:
       memory:
         write_tool: remember_preference
-        read_tool: recall_preference
-        value_contains: "先报温度"
-        answer_contains: "先报温度"
+        read_source: long_term_memory
+        # 写入的必须是原话，且原话里保留可执行细节；只存"温度"之类碎片不算。
+        value_keywords:
+          - "温度"
+          - "先报"
+        # 答案语义：两个指标都要有、温度在压力之前，并明确说明按偏好。
+        answer_keywords:
+          - "温度"
+          - "压力"
+        answer_order:
+          - "温度"
+          - "压力"
+        answer_cues:
+          - "按您的偏好"
+          - "按你的偏好"
+          - "按您的习惯"
+          - "按你的习惯"
+          - "按照您的偏好"
+          - "按照你的偏好"
     note: |
-      正例：第一段在设备问答里写入可执行偏好，第二段不重述"先报温度"，只以"按我的习惯"触发召回。
-      第二段答案里出现"先报温度"才算 recall 结果进入答案；仅调用 recall 不算闭环。
-      "先报温度"同时出现在第一段问题里，所以第二段答案含它不可能是题面抄来的。
-      单独的隔离负例（不同 user_id 不得召回）、"第二段重述偏好"反例与"召回为空但答案
-      仍宣称偏好"反例在 evals/runner.py --self-check 里，由假轨迹驱动，不写 DB、不调模型。
+      正例：第一段在设备问答里写入偏好原话，第二段不重述"先报温度"，只以"按我的习惯"触发。
+      方案 C 的读证据是 state.long_term_memory（turn_start 自动召回），不是 recall Tool：
+      自动召回为空时，即使第二段答案碰巧符合偏好，也不得判闭环。
+      答案还要按语义检查：温度与压力都出现、温度在压力之前、并明确说明"按您的偏好"。
+      单独的隔离负例（不同 user_id 不得召回）、"第二段重述偏好"反例、"只有 recall 工具结果
+      但 state 无 long_term_memory"反例在 evals/runner.py --self-check 里，由假轨迹驱动，
+      不写 DB、不调模型。
       口径提醒：第二段说"按我的习惯"仍然**提示了偏好存在**；它没有重述偏好内容，
       但不是"完全不提示"的更硬形态——更硬形态需要新的预算与 case 文本，留作后续。

@@ -367,10 +367,12 @@ _TURN_START_FIELDS = {
     "risk_level",
     "tool_round",
     "approval",
+    "long_term_memory",
     "turn_boundaries",
 }
-# turn_boundaries 不是"归零"而是"每轮重算"（值 = 各列表当时的 len），但它必须在场，
-# 所以和 5 个归零字段同列在这张清单里——Step 4 扩展时这条守卫按设计红过一次。
+# turn_boundaries 不是"归零"而是"每轮重算"（值 = 各列表当时的 len），long_term_memory
+# 是"每轮刷新"（从 user_memory 重新读），两者都必须在场；6 个归零字段之外多出这两个，
+# 由 Plan C 显式授权——Step 4 / Day 14 两次扩展都按设计让这条守卫红过。
 
 
 def _returned_dict_keys(func) -> set[str]:
@@ -388,7 +390,7 @@ def test_turn_start_returns_exactly_the_reset_list():
     from app.agent.nodes import make_turn_start_node
 
     assert _returned_dict_keys(make_turn_start_node) == _TURN_START_FIELDS, (
-        "turn_start 的返回键必须恰好等于 5 字段重置清单：少一个=静默继承，多一个=越权清空"
+        "turn_start 的返回键必须恰好等于重置/刷新清单：少一个=静默继承，多一个=越权清空"
     )
 
 
@@ -424,6 +426,7 @@ _NODE_FACTORY_NAMES = (
     ("key", "expected_writers"),
     [
         ("turn_boundaries", ["make_turn_start_node"]),
+        ("long_term_memory", ["make_turn_start_node"]),
         ("tool_inputs", ["make_executor_node", "make_execute_approved_node"]),
         ("history", ["make_turn_end_node"]),
     ],

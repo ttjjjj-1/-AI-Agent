@@ -142,23 +142,33 @@ def _parse_device_id(value: Any) -> int | None:
     return None
 
 
-def make_turn_start_node() -> NodeFn:
-    """每轮入口：把 6 个"改变这一轮行为"的字段无条件归零，并重算回合边界。
+def make_turn_start_node(
+    recall_long_term: Callable[[str], Awaitable[list[dict]]] | None = None,
+) -> NodeFn:
+    """每轮入口：归零单轮字段、刷新长期记忆、重算回合边界。
 
     为什么是独立节点而不是调用方自己重置（Day 9 Step 2 选案 B）：重置规则收进图内
     才能单点维护、被测试钉住（拓扑测试 + 返回键守卫见 tests/）；为什么不是并进
     intent：intent 有三个返回点，重置合并进去后"哪些键归谁"会变成静默约定。
 
-    只重置 intent / device_id / plan / risk_level / tool_round / approval。四个累积
-    list（tool_calls / tool_inputs / observations / errors）刻意不重置——截取由
-    turn_boundaries 完成：三个列表在入口处的长度就是本轮的切片起点，之后
-    所有"本轮"判定与回喂都走 this_turn（缺口 1 轮号撞车、缺口 2 意外喂历史
-    的共同修法，见 docs/memory-design.md §4）。注意这两个键不同性质：
-    前六个是"归零"，turn_boundaries 是"重算"——但它读旧值只为量长度，不写回。
-    `approval` 是每轮一次的确认记录，不能跨轮继承（Day 13）。
+    归零 intent / device_id / plan / risk_level / tool_round / approval；刷新
+    long_term_memory（会话级，不是归零：由注入的 `recall_long_term` 从 user_memory
+    读该用户全部记忆；读取失败时 fail-open 为空列表，不让记忆故障拖垮整轮）。
+    四个累积 list（tool_calls / tool_inputs / observations / errors）刻意不重置——
+    截取由 turn_boundaries 完成。前六个是"归零"，long_term_memory 是"刷新"，
+    turn_boundaries 是"重算"；三者性质不同，不能混写。
     """
 
     async def turn_start_node(state: AgentState) -> dict[str, Any]:
+        long_term_memory: list[dict] = []
+        user_id = state.get("user_id")
+        if user_id and recall_long_term is not None:
+            try:
+                long_term_memory = await recall_long_term(user_id)
+            except Exception:
+                # 记忆不是本轮主流程的硬依赖；读取失败时按"没有记忆"继续，
+                # 由 analysis 如实说明，而不是让整轮失败。
+                long_term_memory = []
         return {
             "intent": None,
             "device_id": None,
@@ -166,6 +176,7 @@ def make_turn_start_node() -> NodeFn:
             "risk_level": None,
             "tool_round": 0,
             "approval": None,
+            "long_term_memory": long_term_memory,
             "turn_boundaries": {key: len(state.get(key, [])) for key in TURN_BOUNDARY_KEYS},
         }
 
@@ -398,6 +409,7 @@ def _task_brief(state: AgentState) -> str:
         {
             "user_input": state["user_input"],
             "user_id": state.get("user_id"),
+            "long_term_memory": state.get("long_term_memory", []),
             "intent": state.get("intent"),
             "device_id": state.get("device_id"),
         },
@@ -758,12 +770,14 @@ def make_execute_approved_node(
 
 def make_analysis_node(llm: Any, model: str) -> NodeFn:
     async def analysis_node(state: AgentState) -> dict[str, Any]:
-        # 记忆的消费点 2：喂给模型的是"本轮切片 + 最近历史"——旧 observations/errors
-        # 是全量审计，不属于本轮认知（读全量会把上一轮的结果与失败混进这轮的回答）。
+        # 记忆的消费点 2：喂给模型的是"本轮切片 + 最近历史 + 自动召回快照"——旧
+        # observations/errors 是全量审计，不属于本轮认知（读全量会把上一轮的结果与
+        # 失败混进这轮的回答）。long_term_memory 由 turn_start 每轮刷新，值保持用户原话。
         facts: dict[str, Any] = {
             "user_input": state["user_input"],
             "intent": state.get("intent"),
             "risk_level": state.get("risk_level"),
+            "long_term_memory": state.get("long_term_memory", []),
             "observations": this_turn(state, "observations"),
             "errors": this_turn(state, "errors"),
         }

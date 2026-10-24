@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing import Any
-
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,7 +8,7 @@ from app.models.user_memory import UserMemory
 
 
 async def upsert(
-    db: AsyncSession, user_id: str, key: str, value: dict[str, Any]
+    db: AsyncSession, user_id: str, key: str, value: str
 ) -> UserMemory:
     # 用数据库唯一约束做原子 upsert，避免"先查再插"在并发下产生重复行。
     stmt = (

@@ -1,5 +1,3 @@
-from typing import Any
-
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.user_memory import UserMemory
@@ -13,7 +11,7 @@ def _require_user_id(user_id: str) -> None:
 
 
 async def remember_preference(
-    db: AsyncSession, user_id: str, key: str, value: dict[str, Any]
+    db: AsyncSession, user_id: str, key: str, value: str
 ) -> UserMemory:
     _require_user_id(user_id)
     try:

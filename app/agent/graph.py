@@ -46,6 +46,8 @@ from app.agent.nodes import (
 )
 from app.agent.state import MAX_TOOL_ROUNDS, AgentState
 from app.core.config import get_settings
+from app.services import memory_service
+from app.tools.memory_tools import memory_payload
 
 # recursion_limit 只是最后保险：LangGraph 1.2.15 的默认值是 10007，等于不设防。
 # 真正的上限是 MAX_TOOL_ROUNDS（在 route_after_executor 里判）。这里按"每轮 executor
@@ -95,8 +97,19 @@ def build_agent_graph(
 
     resolved_model = model or get_settings().llm_model
 
+    async def recall_long_term(user_id: str) -> list[dict[str, Any]]:
+        """turn_start 的长期记忆读取入口：经 Service 读该用户全部记忆。
+
+        放在组合根而不是节点里：节点只接收可注入的 `recall_long_term`，测试能替换它、
+        也不必在 nodes.py import Service/DB。读取失败由 turn_start fail-open（空列表），
+        不把记忆故障升级成整轮失败。
+        """
+        async with session_factory() as session:
+            memories = await memory_service.recall_preference(session, user_id)
+        return [memory_payload(memory) for memory in memories]
+
     graph: StateGraph[AgentState, Any, Any, AgentState] = StateGraph(AgentState)
-    graph.add_node("turn_start", make_turn_start_node())
+    graph.add_node("turn_start", make_turn_start_node(recall_long_term))
     graph.add_node("intent", make_intent_node(llm, resolved_model))
     graph.add_node("planner", make_planner_node())
     graph.add_node("risk_check", make_risk_check_node())

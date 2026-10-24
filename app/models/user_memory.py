@@ -1,5 +1,4 @@
 from datetime import datetime
-from typing import Any
 
 from sqlalchemy import DateTime, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB
@@ -9,7 +8,11 @@ from app.core.database import Base
 
 
 class UserMemory(Base):
-    """用户长期偏好：按 (user_id, memory_key) 唯一保存一份 JSON 值。"""
+    """用户长期偏好：按 (user_id, memory_key) 唯一保存一份用户原话。
+
+    列仍用 JSONB（迁移不变）；Plan C 起值固定是字符串——只存用户原话/完整偏好描述，
+    不再让模型拆成键值对象。
+    """
 
     __tablename__ = "user_memory"
     __table_args__ = (
@@ -19,7 +22,7 @@ class UserMemory(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     memory_key: Mapped[str] = mapped_column(String(100), nullable=False)
-    memory_value: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    memory_value: Mapped[str] = mapped_column(JSONB, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

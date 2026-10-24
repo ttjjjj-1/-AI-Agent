@@ -40,6 +40,9 @@ class AgentState(TypedDict):
     user_input: 用户原始诉求，节点不得改写
     user_id: 会话级用户标识（Day 14）：客户端自报，None = 匿名。turn_start 不重置；
         None 时记忆 Tool no-op，不建 anonymous 共享桶。未鉴权（G-13）
+    long_term_memory: 会话级长期记忆快照（Day 14 方案 C）：每轮由 turn_start 从
+        user_memory 自动读取该用户全部记忆，元素为 {"key","value","updated_at"}；
+        value 是用户原话字符串。它不是审计字段，不参与风险判定；匿名时为空列表
     intent: 意图识别结果，未识别时为 None
     device_id: 从 user_input 解析出的目标设备数字 ID，未解析出时为 None
     plan: Planner 给出的**执行许可**（Day 6 起语义收窄）。executor 不再按它逐步执行，
@@ -74,6 +77,7 @@ class AgentState(TypedDict):
 
     user_input: str
     user_id: str | None
+    long_term_memory: list[dict]
     intent: str | None
     device_id: int | None
     plan: list[str]
@@ -102,6 +106,7 @@ def new_agent_state(user_input: str, *, user_id: str | None = None) -> AgentStat
     return AgentState(
         user_input=user_input,
         user_id=user_id,
+        long_term_memory=[],
         intent=None,
         device_id=None,
         plan=[],

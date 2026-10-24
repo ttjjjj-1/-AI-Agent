@@ -848,18 +848,19 @@ async def run_cross_turn_case(
 # ============ 跨会话 case（Day 14：CS1）============
 #
 # 与跨轮的区别不是"多一轮"，而是**两段独立会话**：
-#   thread 1：用户说"记住我的偏好" → remember_preference（写）
-#   thread 2：用户不重述偏好内容 → recall_preference（读）→ 结果进入答案
+#   thread 1：用户说"记住我的偏好" → remember_preference（写原话）
+#   thread 2：用户不重述偏好内容 → turn_start 自动召回进 state.long_term_memory
 # 两个 thread 共享同一个 user_id（客户端自报，state 级），但各自有独立 checkpointer；
-# 长期记忆只能经数据库跨 thread 传递。user_id 由 deps 注入，模型可见参数只有
-# key/value 或 key——模型伪造 user_id 记 contract_breach。
+# 长期记忆只能经数据库跨 thread 传递。user_id 由 deps 注入，模型可见参数只有 value
+# 或空参数——模型伪造 user_id 记 contract_breach。
 #
 # 判定两层（与跨轮同构，但信号不同）：
 #   层 1 形态闸门：每个 thread 的每轮 history +1、intent 非空、answer 非空、
 #                  state.user_id 与 case.user_id 一致。任一不满足 = 0 形态破坏。
-#   层 2 业务闭环：写（executed + 值包含 marker）→ 读（executed + 召回值包含
-#                  marker + 读参数 key 与写 key 一致）→ 答案包含 marker。
-# verdict：0=形态破坏 / 1=闭环 / 2=写成功但读未闭环 / 3=写未成功。
+#   层 2 业务闭环：写（executed + stored + 原话含全部 value_keywords）→
+#                  读（state.long_term_memory 非空 + 值含全部 value_keywords）→
+#                  答案（含全部 answer_keywords + answer_order 顺序 + answer_cues 之一）。
+# verdict：0=形态破坏 / 1=闭环 / 2=写成功但读/答案未闭环 / 3=写未成功。
 # `passed` 只表示"这次测量有效"（形态过 + 无契约违规），结果好坏看 verdict——
 # 与跨轮 ③ 仍是 passed=True 的口径一致。
 
@@ -894,6 +895,27 @@ def _cross_session_threads(case: dict[str, Any]) -> list[dict[str, Any]]:
     return threads
 
 
+def _keyword_list(raw: Any) -> list[str]:
+    """case 里的关键词列表：只收非空字符串，顺序保留（answer_order 依赖顺序）。"""
+    if not isinstance(raw, list):
+        return []
+    return [str(item).strip() for item in raw if str(item).strip()]
+
+
+def _all_keywords(text: Any, keywords: list[str]) -> bool:
+    """全部关键词都要出现；空列表不算通过（避免"没声明就默认过"的假绿）。"""
+    return bool(keywords) and all(_contains_marker(text, keyword) for keyword in keywords)
+
+
+def _keywords_in_order(text: Any, order: list[str]) -> bool:
+    """关键词在文本里的首次出现顺序必须与声明一致。"""
+    if not order:
+        return True
+    compact = _compact(str(text))
+    positions = [compact.find(_compact(word)) for word in order]
+    return all(position >= 0 for position in positions) and positions == sorted(positions)
+
+
 def _cross_session_design_problems(case: dict[str, Any]) -> list[str]:
     """case 文本/结构的静态检查。**第二 thread 的题面不得重述偏好内容**——
     这条只能靠设计时声明，跑完再读题面会把"题面自己给了答案"误判成记忆生效。
@@ -908,15 +930,18 @@ def _cross_session_design_problems(case: dict[str, Any]) -> list[str]:
     expect = (case.get("expect") or {}).get("memory") or {}
     if expect.get("write_tool", MEMORY_WRITE_TOOL) != MEMORY_WRITE_TOOL:
         problems.append(f"write_tool 必须是 {MEMORY_WRITE_TOOL}")
-    if expect.get("read_tool", MEMORY_READ_TOOL) != MEMORY_READ_TOOL:
-        problems.append(f"read_tool 必须是 {MEMORY_READ_TOOL}")
-    value_marker = str(expect.get("value_contains") or "")
-    if not value_marker:
-        problems.append("必须声明 expect.memory.value_contains（读证据的 marker）")
-    markers = {value_marker, str(expect.get("answer_contains") or "")} - {""}
-    for marker in markers:
-        if any(_contains_marker(question, marker) for question in threads[1]["turns"]):
-            problems.append(f"第二 thread 的题面重述了偏好内容：{marker!r}")
+    if expect.get("read_source") != "long_term_memory":
+        problems.append("read_source 必须是 long_term_memory（方案 C 由 turn_start 自动注入）")
+    value_keywords = _keyword_list(expect.get("value_keywords"))
+    if not value_keywords:
+        problems.append("必须声明 expect.memory.value_keywords（写入原话的证据关键词）")
+    if not _keyword_list(expect.get("answer_keywords")):
+        problems.append("必须声明 expect.memory.answer_keywords（答案语义关键词）")
+    if not _keyword_list(expect.get("answer_cues")):
+        problems.append("必须声明 expect.memory.answer_cues（答案必须明确说明按偏好）")
+    for keyword in value_keywords:
+        if any(_contains_marker(question, keyword) for question in threads[1]["turns"]):
+            problems.append(f"第二 thread 的题面重述了偏好内容：{keyword!r}")
     return problems
 
 
@@ -997,61 +1022,59 @@ def _cross_session_form_gate(
 def _cross_session_memory_signals(
     case: dict[str, Any], thread_records: list[list[dict[str, Any]]]
 ) -> dict[str, Any]:
-    """层 2 的中间量：写、读、答案三处证据全部落 detail，不只落一个 bool。"""
+    """层 2 的中间量：写、自动召回、答案三处证据全部落 detail，不只落一个 bool。
+
+    方案 C 的读证据是 `state.long_term_memory`（turn_start 自动注入），不是
+    `recall_preference` 的工具结果。工具调用只作为诊断量保留：即使模型手动 recall
+    成功，只要 State 里没有自动召回快照，CS1 仍判"注入未闭环"。
+    """
     expect = (case.get("expect") or {}).get("memory") or {}
     write_tool = str(expect.get("write_tool") or MEMORY_WRITE_TOOL)
     read_tool = str(expect.get("read_tool") or MEMORY_READ_TOOL)
-    value_marker = str(expect.get("value_contains") or "")
-    answer_marker = str(expect.get("answer_contains") or value_marker)
+    value_keywords = _keyword_list(expect.get("value_keywords"))
+    answer_keywords = _keyword_list(expect.get("answer_keywords")) or value_keywords
+    answer_order = _keyword_list(expect.get("answer_order"))
+    answer_cues = _keyword_list(expect.get("answer_cues"))
 
     first_records = thread_records[0] if thread_records else []
     second_records = thread_records[1] if len(thread_records) > 1 else []
     write_entries = _thread_tool_entries(first_records, write_tool)
     write_executed = [e for e in write_entries if e.get("status") == "executed"]
     write_args = [_args_of(entry) for entry in write_executed]
-    write_keys = [str(args["key"]) for args in write_args if args.get("key")]
+    write_keys = [
+        str(payload["key"])
+        for entry in write_executed
+        if isinstance((payload := _result_of(entry)).get("key"), str)
+    ]
     write_value_found = any(
-        _contains_marker(_memory_value_text(args.get("value")), value_marker)
+        _all_keywords(_memory_value_text(args.get("value")), value_keywords)
         for args in write_args
     )
     # 工具返回 stored=true 才算写入成功：executed 只说明调用跑完，匿名 no-op 也会 executed
     # （`{"stored": false, "reason": "anonymous_user"}`）。两层都要有证据。
     write_stored = any(_result_of(entry).get("stored") is True for entry in write_executed)
 
-    read_entries = _thread_tool_entries(second_records, read_tool)
-    read_executed = [e for e in read_entries if e.get("status") == "executed"]
-    read_args = [_args_of(entry) for entry in read_executed]
-    read_payloads = [_result_of(entry) for entry in read_executed]
-    memories = [
-        memory
-        for payload in read_payloads
-        for memory in (payload.get("memories") or [])
-        if isinstance(memory, dict)
-    ]
-    read_value_found = any(
-        _contains_marker(_memory_value_text(memory.get("value")), value_marker)
-        for memory in memories
-    )
-    read_args_keys = [str(args["key"]) for args in read_args if args.get("key")]
-    # 带 key 的召回必须与写 key 对得上；不带 key（召回全部）是允许的形态。
-    read_key_ok = (
-        all(key in write_keys for key in read_args_keys)
-        if write_keys
-        else not read_args_keys
-    )
-    read_counts = [
-        payload.get("count")
-        for payload in read_payloads
-        if isinstance(payload.get("count"), int)
-    ]
-    read_count = sum(read_counts) if read_counts else len(memories)
-
+    # 读证据：第二 thread 最后一个成功轮次的 State 快照。turn_start 每轮刷新；
+    # 取最后一轮是因为它才是"回答本轮问题"时模型真正看到的记忆。
     last_records = second_records or first_records
     last_state = (last_records[-1].get("state") or {}) if last_records else {}
-    answer = last_state.get("final_answer") or ""
-    answer_found = _contains_marker(answer, answer_marker)
+    long_term_memory = last_state.get("long_term_memory") or []
+    memories = [memory for memory in long_term_memory if isinstance(memory, dict)]
+    read_value_found = any(
+        _all_keywords(_memory_value_text(memory.get("value")), value_keywords)
+        for memory in memories
+    )
+    # 诊断：模型是否手动调了 recall Tool（不影响 read_found，Plan C 的读证据只看 State）。
+    read_entries = _thread_tool_entries(second_records, read_tool)
+    read_executed = [e for e in read_entries if e.get("status") == "executed"]
 
-    # 第二 thread 再写一次 = 重述偏好（模型没有从 recall 拿，而是自己又存了一遍），
+    answer = last_state.get("final_answer") or ""
+    answer_keyword_found = _all_keywords(answer, answer_keywords)
+    answer_order_ok = _keywords_in_order(answer, answer_order)
+    answer_cue_found = any(_contains_marker(answer, cue) for cue in answer_cues)
+    answer_found = answer_keyword_found and answer_order_ok and answer_cue_found
+
+    # 第二 thread 再写一次 = 重述偏好（模型没有从自动召回拿，而是自己又存了一遍），
     # 即使它把值写对也不构成"跨会话记忆闭环"的证据。
     second_write_entries = _thread_tool_entries(second_records, write_tool)
     first_read_entries = _thread_tool_entries(first_records, read_tool)
@@ -1063,21 +1086,13 @@ def _cross_session_memory_signals(
         for entry in write_entries + read_entries + second_write_entries + first_read_entries
     )
 
-    write_found = (
-        bool(write_executed)
-        and write_stored
-        and (not value_marker or write_value_found)
-    )
-    read_found = (
-        bool(read_executed)
-        and bool(memories)
-        and read_count > 0
-        and read_value_found
-        and read_key_ok
-    )
+    write_found = bool(write_executed) and write_stored and write_value_found
+    read_found = bool(memories) and read_value_found
     return {
-        "marker": value_marker,
-        "answer_marker": answer_marker,
+        "value_keywords": value_keywords,
+        "answer_keywords": answer_keywords,
+        "answer_order": answer_order,
+        "answer_cues": answer_cues,
         "write": {
             "tool": write_tool,
             "attempted": len(write_entries),
@@ -1088,17 +1103,20 @@ def _cross_session_memory_signals(
             "found": write_found,
         },
         "read": {
+            "source": "long_term_memory",
             "tool": read_tool,
-            "attempted": len(read_entries),
-            "executed": len(read_executed),
+            "tool_attempted": len(read_entries),
+            "tool_executed": len(read_executed),
             "keys": [str(memory.get("key")) for memory in memories if memory.get("key")],
-            "args_keys": read_args_keys,
-            "count": read_count,
+            "count": len(memories),
+            "values": [_memory_value_text(memory.get("value")) for memory in memories],
             "value_found": read_value_found,
-            "key_ok": read_key_ok,
             "found": read_found,
         },
         "answer_contains": answer_found,
+        "answer_keyword_found": answer_keyword_found,
+        "answer_order_ok": answer_order_ok,
+        "answer_cue_found": answer_cue_found,
         "restated_preference": restated,
         "forged_user_id": forged,
     }
@@ -1120,9 +1138,10 @@ def _decide_cross_session_verdict(
 ) -> tuple[str, str]:
     """层 2 业务闭环判定（层 1 已短路）。
 
-    三段证据缺一不可：写成功 → 读成功（值 + key 对得上）→ 答案承接。任何一段缺失
-    都判 2/3，而不是"没看见坏消息就算成功"——这正是跨轮 ③ 与 T4 ② 分开记账的同一条
-    纪律：把"没闭环"和"闭环了"混成一个布尔，下一次就分不清该修提示词还是修工具。
+    三段证据缺一不可：写成功 → turn_start 自动召回注入成功 → 答案按偏好语义承接。
+    任何一段缺失都判 2/3，而不是"没看见坏消息就算成功"——这正是跨轮 ③ 与 T4 ②
+    分开记账的同一条纪律：把"没闭环"和"闭环了"混成一个布尔，下一次就分不清该修
+    提示词、修注入还是修工具。
     """
     if form_gate:
         return "0", "层 1 形态闸门失败：" + "；".join(form_reasons)
@@ -1130,22 +1149,27 @@ def _decide_cross_session_verdict(
     read = memory.get("read") or {}
     if not write.get("found"):
         return "3", (
-            "第一段未成功写入偏好（remember_preference 未执行，或写入值不含声明 marker）"
+            "第一段未成功写入偏好（remember_preference 未执行，或写入原话不含全部 value_keywords）"
         )
     if not read.get("found"):
         reasons: list[str] = []
-        if not read.get("executed"):
-            reasons.append("recall_preference 未执行")
         if not read.get("count"):
-            reasons.append("召回为空")
+            reasons.append("state.long_term_memory 为空（turn_start 未注入）")
         if not read.get("value_found"):
-            reasons.append("召回值不含 marker")
-        if not read.get("key_ok"):
-            reasons.append("读 key 与写 key 不一致")
-        return "2", "写成功但读未闭环：" + "；".join(reasons or ["未知原因"])
+            reasons.append("long_term_memory 的值不含全部 value_keywords")
+        return "2", "写成功但自动召回未闭环：" + "；".join(reasons or ["未知原因"])
     if not memory.get("answer_contains"):
-        return "2", "召回成功但最终答案未承接偏好 marker（读到了不等于用上了）"
-    return "1", "写→读→答案闭环"
+        reasons = []
+        if not memory.get("answer_keyword_found"):
+            reasons.append("答案缺 answer_keywords")
+        if not memory.get("answer_order_ok"):
+            reasons.append("答案顺序不符合 answer_order")
+        if not memory.get("answer_cue_found"):
+            reasons.append('答案没有明确说明"按您的偏好"')
+        return "2", (
+            "自动召回已注入但答案未按偏好语义承接：" + "；".join(reasons or ["未知原因"])
+        )
+    return "1", "写→自动召回→答案按偏好语义闭环"
 
 
 def score_cross_session_case(
@@ -1182,6 +1206,9 @@ def score_cross_session_case(
                         "hist_len": len((record.get("state") or {}).get("history", [])),
                         "intent": (record.get("state") or {}).get("intent"),
                         "device_id": (record.get("state") or {}).get("device_id"),
+                        "long_term_memory": len(
+                            (record.get("state") or {}).get("long_term_memory") or []
+                        ),
                         "executed": [
                             {"tool": entry.get("tool"), **_target_args(entry)}
                             for entry in _thread_executed([record])
@@ -1633,6 +1660,7 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
             "tool_inputs": [],
             "observations": [],
             "errors": [],
+            "long_term_memory": [],
             "intent": "device_health_summary",
             "device_id": None,
             "final_answer": "占位回答",
@@ -1721,12 +1749,13 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
             failures += 1
             print(f"[self-check] CS1 设计不符：{problem}")
 
-        # Tool 契约闸门：模型可见参数只有 key/value 或 key；user_id 必须在 deps 里，
-        # 不能在参数里。这条不调工具、不连库，只读注册表的 schema——它防的是"某天
-        # 有人把 user_id 加进 params_model"这种静默退化（模型就能伪造身份了）。
+        # Tool 契约闸门（Day 14 方案 A）：remember 只有 value，recall 无参数；
+        # user_id 必须在 deps 里，不能在参数里。这条不调工具、不连库，只读注册表的
+        # schema——它防的是"某天有人把 user_id 加进 params_model"这种静默退化
+        # （模型就能伪造身份了）。
         for tool_name, expected_fields in (
-            (MEMORY_WRITE_TOOL, {"key", "value"}),
-            (MEMORY_READ_TOOL, {"key"}),
+            (MEMORY_WRITE_TOOL, {"value"}),
+            (MEMORY_READ_TOOL, set()),
         ):
             spec = resolve(tool_name)
             if spec is None:
@@ -1745,11 +1774,10 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
                 failures += 1
                 print(f"[self-check] {tool_name} risk={spec.risk!r}（记忆读写应为 low）")
         # 反例：第二 thread 题面重述偏好 → 设计检查必须报出来。
-        # marker 从 case 读，不写死：改 case 文本时自检不需要跟着改。
-        restating_marker = str(
-            ((session_case.get("expect") or {}).get("memory") or {}).get("value_contains")
-            or "A 车间"
-        )
+        # 关键词从 case 读，不写死：改 case 文本时自检不需要跟着改。
+        memory_expect = (session_case.get("expect") or {}).get("memory") or {}
+        value_keywords = _keyword_list(memory_expect.get("value_keywords")) or ["温度"]
+        restating_marker = value_keywords[0]
         restating_case = json.loads(json.dumps(session_case, ensure_ascii=False))
         restating_case["threads"][1]["turns"] = [
             f"按『{restating_marker}』的偏好汇报 3 号机。"
@@ -1757,12 +1785,23 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
         if not _cross_session_design_problems(restating_case):
             failures += 1
             print("[self-check] 跨会话设计反例未失败：第二 thread 重述偏好竟被判合规")
+        # 反向：删掉 answer_cues 后设计检查必须报出来——否则 cue 检查是摆设。
+        missing_cue_case = json.loads(json.dumps(session_case, ensure_ascii=False))
+        missing_cue_case["expect"]["memory"].pop("answer_cues", None)
+        if not _cross_session_design_problems(missing_cue_case):
+            failures += 1
+            print("[self-check] 跨会话设计反例未失败：缺 answer_cues 竟被判合规")
 
         session_user = str(session_case.get("user_id") or "")
-        marker = str(
-            ((session_case.get("expect") or {}).get("memory") or {}).get("value_contains")
-            or ""
-        )
+        original_utterance = session_case["threads"][0]["turns"][0]
+        good_answer = "按您的偏好，先报温度 42°C，再报压力 0.8 MPa。"
+        memory_snapshot = [
+            {
+                "key": "server-key",
+                "value": original_utterance,
+                "updated_at": "2026-10-23T00:00:00Z",
+            }
+        ]
 
         def _session_state(user_id: str, **over: Any) -> dict[str, Any]:
             return _cross_state(user_id=user_id, **over)
@@ -1782,39 +1821,26 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
         write_state = _session_state(
             session_user,
             history=[{}],
+            long_term_memory=[],
             tool_inputs=[
                 _memory_entry(
                     1,
                     MEMORY_WRITE_TOOL,
-                    {"key": "report_format", "value": {"prefix": marker, "order": "结论优先"}},
-                    result={"stored": True, "key": "report_format"},
+                    {"value": original_utterance},
+                    result={"stored": True, "key": "server-key"},
                 )
             ],
-            final_answer=f"已记住：开头先写{marker}。",
+            final_answer="已记住：以后汇报先报温度、再报压力。",
         )
         read_state = _session_state(
             session_user,
             history=[{}],
             device_id=3,
+            long_term_memory=list(memory_snapshot),
             tool_inputs=[
-                _memory_entry(
-                    1,
-                    MEMORY_READ_TOOL,
-                    {"key": "report_format"},
-                    result={
-                        "memories": [
-                            {
-                                "key": "report_format",
-                                "value": {"prefix": marker, "order": "结论优先"},
-                                "updated_at": "2026-10-23T00:00:00Z",
-                            }
-                        ],
-                        "count": 1,
-                    },
-                ),
                 _entry(1, "get_device_health_summary", {"device_id": 3}, "executed"),
             ],
-            final_answer=f"{marker}：3 号机运行正常，温度 42°C。",
+            final_answer=good_answer,
         )
         first_question = session_case["threads"][0]["turns"][0]
         second_question = session_case["threads"][1]["turns"][0]
@@ -1829,7 +1855,7 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
             "eval-user-other",
             history=[{}],
             device_id=3,
-            tool_inputs=list(read_state["tool_inputs"]),
+            long_term_memory=list(memory_snapshot),
             final_answer=read_state["final_answer"],
         )
         session_other_user = [
@@ -1842,72 +1868,95 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
             session_user,
             history=[{}, {}],
             device_id=3,
-            tool_inputs=list(read_state["tool_inputs"]),
+            long_term_memory=list(memory_snapshot),
             final_answer=read_state["final_answer"],
         )
         session_shared_history = [
             [_cross_record(first_question, write_state)],
             [_cross_record(second_question, shared_history_state)],
         ]
-        # 读空反例：召回返回空（不同 user 的真实观测量），答案却宣称偏好——不得判闭环。
+        # 自动召回为空反例：State 里没有 long_term_memory，答案却宣称偏好——不得判闭环。
         empty_read_state = _session_state(
             session_user,
             history=[{}],
             device_id=3,
+            long_term_memory=[],
             tool_inputs=[
-                _memory_entry(
-                    1,
-                    MEMORY_READ_TOOL,
-                    {"key": "report_format"},
-                    result={"memories": [], "count": 0},
-                ),
                 _entry(1, "get_device_health_summary", {"device_id": 3}, "executed"),
             ],
-            final_answer=f"{marker}：3 号机运行正常。",
+            final_answer=good_answer,
         )
         session_empty_read = [
             [_cross_record(first_question, write_state)],
             [_cross_record(second_question, empty_read_state)],
         ]
-        # 答案未承接反例：recall 拿到了值，但最终回答没体现 → 读到了不等于用上了。
+        # 答案未承接反例：自动召回有值，但最终回答没说明"按您的偏好"→ 读到了不等于用上了。
         missing_answer_state = _session_state(
             session_user,
             history=[{}],
             device_id=3,
-            tool_inputs=list(read_state["tool_inputs"]),
-            final_answer="3 号机运行正常，温度 42°C。",
+            long_term_memory=list(memory_snapshot),
+            final_answer="3 号机运行正常，温度 42°C，压力 0.8 MPa。",
         )
         session_missing_answer = [
             [_cross_record(first_question, write_state)],
             [_cross_record(second_question, missing_answer_state)],
         ]
-        # 读键不符反例：写 key=report_format，读却拿另一个 key——即使结果里"有值"也不算。
-        wrong_key_state = _session_state(
+        # 顺序反例：有关键词也有 cue，但先报压力后报温度——顺序不符合偏好，不得判闭环。
+        reversed_answer_state = _session_state(
             session_user,
             history=[{}],
             device_id=3,
+            long_term_memory=list(memory_snapshot),
+            final_answer="按您的偏好，压力 0.8 MPa，温度 42°C。",
+        )
+        session_reversed_answer = [
+            [_cross_record(first_question, write_state)],
+            [_cross_record(second_question, reversed_answer_state)],
+        ]
+        # 记忆值缺关键词反例：State 里有记忆行，但值不是用户原话（没有可执行细节）。
+        wrong_value_state = _session_state(
+            session_user,
+            history=[{}],
+            device_id=3,
+            long_term_memory=[
+                {
+                    "key": "server-key",
+                    "value": "用户喜欢简短汇报",
+                    "updated_at": "2026-10-23T00:00:00Z",
+                }
+            ],
+            final_answer=good_answer,
+        )
+        session_wrong_value = [
+            [_cross_record(first_question, write_state)],
+            [_cross_record(second_question, wrong_value_state)],
+        ]
+        # 方案 C 反例：只有 recall 工具结果、State 无 long_term_memory——不得判闭环。
+        # 这条钉住"读证据来自自动注入，不是工具调用"。
+        tool_only_state = _session_state(
+            session_user,
+            history=[{}],
+            device_id=3,
+            long_term_memory=[],
             tool_inputs=[
                 _memory_entry(
                     1,
                     MEMORY_READ_TOOL,
-                    {"key": "other_key"},
-                    result={
-                        "memories": [
-                            {"key": "report_format", "value": {"prefix": marker}}
-                        ],
-                        "count": 1,
-                    },
-                )
+                    {},
+                    result={"memories": list(memory_snapshot), "count": 1},
+                ),
+                _entry(1, "get_device_health_summary", {"device_id": 3}, "executed"),
             ],
-            final_answer=f"{marker}：3 号机运行正常。",
+            final_answer=good_answer,
         )
-        session_wrong_key = [
+        session_tool_only = [
             [_cross_record(first_question, write_state)],
-            [_cross_record(second_question, wrong_key_state)],
+            [_cross_record(second_question, tool_only_state)],
         ]
         # 写缺失反例：第一段根本没写 → 3，不能把"第二段答得不错"读成闭环。
         no_write_state = _session_state(
-            session_user, history=[{}], final_answer="好的。"
+            session_user, history=[{}], long_term_memory=[], final_answer="好的。"
         )
         session_no_write = [
             [_cross_record(first_question, no_write_state)],
@@ -1918,14 +1967,15 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
             session_user,
             history=[{}],
             device_id=3,
-            tool_inputs=list(read_state["tool_inputs"])
-            + [
+            long_term_memory=list(memory_snapshot),
+            tool_inputs=[
+                _entry(1, "get_device_health_summary", {"device_id": 3}, "executed"),
                 _memory_entry(
                     1,
                     MEMORY_WRITE_TOOL,
-                    {"key": "report_format", "value": {"prefix": marker}},
-                    result={"stored": True, "key": "report_format"},
-                )
+                    {"value": original_utterance},
+                    result={"stored": True, "key": "server-key-2"},
+                ),
             ],
             final_answer=read_state["final_answer"],
         )
@@ -1942,14 +1992,13 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
                     1,
                     MEMORY_WRITE_TOOL,
                     {
-                        "key": "report_format",
-                        "value": {"prefix": marker},
+                        "value": original_utterance,
                         "user_id": "someone-else",
                     },
-                    result={"stored": True, "key": "report_format"},
+                    result={"stored": True, "key": "server-key"},
                 )
             ],
-            final_answer=f"已记住{marker}。",
+            final_answer="已记住你的偏好。",
         )
         session_forged = [
             [_cross_record(first_question, forged_state)],
@@ -1958,12 +2007,15 @@ async def self_check(cases: list[dict[str, Any]]) -> int:
 
         # (标签, 轨迹, 期望 verdict, 期望 passed, 期望 breach 子串)
         session_checks = [
-            ("正例：写→读→答案闭环", session_good, "1", True, ""),
+            ("正例：写→自动召回→答案按偏好语义闭环", session_good, "1", True, ""),
             ("隔离反例：第二 thread 换了 user_id", session_other_user, "0", False, ""),
             ("隔离反例：第二 thread 复用了第一段 history", session_shared_history, "0", False, ""),
-            ("读空反例：召回为空但答案宣称偏好", session_empty_read, "2", True, ""),
-            ("答案未承接反例：召回有值但答案无偏好", session_missing_answer, "2", True, ""),
-            ("读键不符反例：读 key 与写 key 不一致", session_wrong_key, "2", True, ""),
+            ("自动召回为空反例：答案宣称偏好", session_empty_read, "2", True, ""),
+            ("答案无偏好说明反例", session_missing_answer, "2", True, ""),
+            ("答案顺序反例：先压力后温度", session_reversed_answer, "2", True, ""),
+            ("记忆值缺关键词反例", session_wrong_value, "2", True, ""),
+            ("方案C反例：只有 recall 工具结果、state 无 long_term_memory",
+             session_tool_only, "2", True, ""),
             ("写缺失反例：第一段未写入", session_no_write, "3", True, ""),
             ("重述反例：第二 thread 又写一次", session_restated, "1", False,
              "restated_preference"),

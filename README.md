@@ -3,7 +3,7 @@ An enterprise-grade AI Agent for intelligent device operations and maintenance, 
 基于 LangGraph 构建面向智能设备运维场景的企业级 AI Agent，通过 RAG、Tool Calling、Memory 和 Human-in-the-loop 实现设备查询、故障诊断、SOP 检索、工单管理、运维报告及高风险设备控制，并结合 PostgreSQL、Redis、Milvus 和 Prometheus/Grafana 构建完整的数据与可观测性体系。
 
 > **⚠️ 上面和下面那张图是目标蓝图，范围大于当前实现。**
-> 截至 Day 14，仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、**Agent 聊天端点（`POST /api/v1/agent/chat`，带 `thread_id` 的多轮会话）**、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，**LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**多轮记忆**）、**跨轮记忆真机评测**（`evals/`，T1–T4 两轮对照，默认不进 pytest），以及 **RAG 的第一段落地**：`app/rag/`（A 案按 `##` 切块 + 智谱 embedding-3 + 内存余弦检索 + 元数据过滤下推）、8 份合成知识文档（48 块）与 59 条问答对、层 1 检索评测 harness，以及第 4 个只读工具 **`search_knowledge`**（已接进 Agent，`device_type` 过滤由代码查库得到）。**Day 13 再往前一步：工具级 HITL**——第 5 个工具 **`simulated_device_control`**（明确标注的模拟高风险工具）+ `confirm_gate` 的 `interrupt()/Command(resume)` + `POST /api/v1/agent/confirm` / `POST /api/v1/agent/cancel`；**注意它只覆盖工具级闸门，不是意图级 `device_control` 主场景**（见「Day 13」一节的 D-3/G-6）；以及 **长期记忆最小版（Day 14）**：`user_memory` 表（Alembic）+ `remember_preference` / `recall_preference` 两个 low-risk Tool（`user_id` 从 `AgentState` 的 deps 注入，模型不可伪造）+ `AgentChatRequest.user_id`（会话级；省略继承、显式不同 409；匿名 no-op）。
+> 截至 Day 14，仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、**Agent 聊天端点（`POST /api/v1/agent/chat`，带 `thread_id` 的多轮会话）**、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，**LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**多轮记忆**）、**跨轮记忆真机评测**（`evals/`，T1–T4 两轮对照，默认不进 pytest），以及 **RAG 的第一段落地**：`app/rag/`（A 案按 `##` 切块 + 智谱 embedding-3 + 内存余弦检索 + 元数据过滤下推）、8 份合成知识文档（48 块）与 59 条问答对、层 1 检索评测 harness，以及第 4 个只读工具 **`search_knowledge`**（已接进 Agent，`device_type` 过滤由代码查库得到）。**Day 13 再往前一步：工具级 HITL**——第 5 个工具 **`simulated_device_control`**（明确标注的模拟高风险工具）+ `confirm_gate` 的 `interrupt()/Command(resume)` + `POST /api/v1/agent/confirm` / `POST /api/v1/agent/cancel`；**注意它只覆盖工具级闸门，不是意图级 `device_control` 主场景**（见「Day 13」一节的 D-3/G-6）；以及 **长期记忆最小版（Day 14）**：`user_memory` 表（Alembic）+ `remember_preference` / `recall_preference` 两个 low-risk Tool（只存用户原话；`user_id` 从 `AgentState` 的 deps 注入，模型不可伪造；`turn_start` 每轮自动召回进 `long_term_memory` 并结构化注入 analysis）+ `AgentChatRequest.user_id`（会话级；省略继承、显式不同 409；匿名 no-op）。
 > **尚未实现**：Milvus（检索现在是进程内 `InMemoryRetriever`，接口 `Retriever` 已为替换留好边界）、Reranker、Query Rewrite、磁盘向量缓存、按文档种类拆分的检索工具（`doc_kind` 元数据）、C 案 `###` 级切块（已正式放弃）、Redis（跨会话/跨进程记忆）、**真实设备的高风险执行闭环**（Day 13 只做到模拟工具的工具级确认；意图级 `device_control` 仍只拦停，见 Day 13 节）、Prometheus/Grafana。图中的 `Tool[6 个工具函数]` 目前有 **4 个只读工具 + 1 个高风险模拟控制工具 + 2 个用户偏好工具**（健康摘要、按编号定位设备、按 ID 取档案、知识库检索、模拟启停、记住/召回偏好）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint（进程内 `MemorySaver`）**——图里的 `MemorySaver / Redis` 只实现了前者，Day 11 起由 HTTP 端点作为生产调用方（记忆在请求间存续，进程重启即丢）。Day 14 的长期记忆只做**用户偏好最小版**：`user_memory` 是 PostgreSQL 表，不是 Redis；匿名 no-op；无 TTL/删除端点、无鉴权（G-13/G-15/G-16）。
 > 请按"规划中"阅读该图，实现进度以下方各 Day 小节为准。
 
@@ -911,29 +911,32 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **测试**：`tests/test_hitl.py` 36 条（N-9 语义、mock 契约、未确认/批准/拒绝/取消/无效、approval_id 绑定、自动构图、边集、AST 守卫、HTTP，以及 `_execute_tool_call` 两条路径产出形状、`answer_status` 精确键、route/auto-mode 分支守卫），零真机；2026-10-23 PostgreSQL 恢复后全量 **432 passed, 0 failed, 0 skipped**。恢复前的环境受限阶段是 295 passed / 133 errors（全是 PG fixture）；恢复后 133 个 DB 用例全部通过，四条核心断言单列通过：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（条目六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（8 条路由逐条）。设计与全部裁定见 [docs/hitl-design.md](docs/hitl-design.md)。
 
-### 长期记忆最小版（Day 14：用户偏好 + 会话级 user_id）
+### 长期记忆最小版（Day 14：用户偏好 + 会话级 user_id + 结构化注入）
 
 **上一轮 Step 0 的“不做”结论被推翻**：`user_id` 缺失不是“不该做”的理由，而是这次要补的入口。Day 14 只做 **用户偏好（A 形态）** 的最小闭环，不碰用户身份鉴权、历史工单、跨会话摘要。
 
 **契约（见 [docs/longterm-memory-design.md](docs/longterm-memory-design.md)）**：
-- `user_memory` 表：`id / user_id(String64) / memory_key(String100) / memory_value(JSONB) / created_at / updated_at`，唯一 `(user_id, memory_key)`；Alembic revision `c7a4e2f91b03`，`down_revision=6de0ed8a7bba`，已在验证库 `smartops_migrate_test` 实际 upgrade 并核对 6 列、唯一约束与 `user_id` 索引。
-- 两个 Tool：`remember_preference(key, value)` / `recall_preference(key=None)`，**risk=low**，`deps=("session_factory","user_id")`。`user_id` **不在 params_model 里**，由 executor 从 `AgentState.user_id` 注入；模型不能通过参数伪造身份。匿名（`None`）两个 Tool 都 no-op，不建 anonymous 共享桶。
-- State：`user_id` 会话级；`turn_start` **不重置**；`_task_brief` 带上它。API：`AgentChatRequest.user_id` 可选；新会话写入，续会话省略继承、显式相同放行、显式不同（含 stored `None` + 显式值）→ `409 user_id_mismatch` 且不调用图。响应仍五项，不回显 `user_id`。
-- 记忆不参与高风险审批（G-14）：`recall_preference` 只作分析上下文，不进入 `risk_check` / `confirm_gate`。
+- `user_memory` 表：`id / user_id(String64) / memory_key(String100) / memory_value(JSONB) / created_at / updated_at`，唯一 `(user_id, memory_key)`；Alembic revision `c7a4e2f91b03`，`down_revision=6de0ed8a7bba`，已在验证库 `smartops_migrate_test` 实际 upgrade 并核对 6 列、唯一约束与 `user_id` 索引。方案 C 起 `memory_value` 固定存**用户原话字符串**（列仍是 JSONB，迁移不变）。
+- 两个 Tool：`remember_preference(value: str)` / `recall_preference()`，**risk=low**，`deps=("session_factory","user_id")`。模型只给 value（用户原话），key 由服务端 `sha256(user_id:time_ns)[:32]` 生成；recall **无参数**读全部。`user_id` **不在 params_model 里**，由 executor 从 `AgentState.user_id` 注入；模型不能通过参数伪造身份。匿名（`None`）两个 Tool 都 no-op，不建 anonymous 共享桶。
+- State：`user_id` 会话级，`turn_start` **不重置**；新增 **`long_term_memory: list[dict]`** 会话级快照，每轮由 `turn_start` 从 `user_memory` 自动读取并刷新（匿名为空），元素为 `{"key","value","updated_at"}`，value 是用户原话。`_task_brief` 与 analysis 的 facts 都带它；analysis 提示词要求按偏好组织答案并明确说明“按您的偏好”。读取失败 fail-open 为空，不把记忆故障升级成整轮失败。
+- API：`AgentChatRequest.user_id` 可选；新会话写入，续会话省略继承、显式相同放行、显式不同（含 stored `None` + 显式值）→ `409 user_id_mismatch` 且不调用图。响应仍五项，不回显 `user_id`。
+- 记忆不参与高风险审批（G-14）：`long_term_memory` / `recall_preference` 只作分析上下文，不进入 `risk_check` / `confirm_gate`。
 
 **实现与验证**：
-- 合并级测试 `test_graph_injects_state_user_id_into_memory_tool` 证明“模型参数无 user_id → executor deps 注入 → Service 落库 → 召回”闭环；不是只测 Tool 单函数。
-- 全量 **475 passed, 0 failed, 0 skipped**：Day 12 的 392 + Day 13 的 40 + Day 14 的 43（A 8 / B 16 / C 19）。
-- 合并时唯一红 `test_registry_generates_openai_tool_schemas`：`recall_preference(key=None)` 是合法的全可选参数工具，Pydantic 省略 `required`；主 agent 翻新守卫，只允许该工具无 required，其余工具仍必须有必填参数。
-- 评测侧新增跨会话 CS1（两个 thread + 同一 user_id，第二段不重述偏好），独立 `cross_session_verdict` 列与 `--allow-db-writes` 闸门；CSV 34 列。主 agent 独立跑 `--self-check` **exit 0**（正例/反例/跨会话/列审计全过）。
-- **CS1 对照结论（2026-10-24）：两个模型均未闭环。**
-  - `glm-4.6v`：`0300` 写成功、读 key 不一致；`0404` 读成功但答案未用；`0735` 写入值不含 marker、读又带 key。
-  - `glm-5.3`（有效对照）：`form_gate=0`、`passed=True`，`write=1`（值含 marker），但 `recall_preference` 收到字面字符串 `key="null"`，`count=0`，答案不含“先报温度”；8 次调用。
-  - 另有一次错误模型名 `glm5.3` 的 `BadRequestError` 对照（`0739`，form_gate=1），不计入模型结论。
-  - **根因：不是单一模型能力问题**；模型不会稳定地“省略 key”，写入值与读 key 都可能漂移。需要固定 key 策略/结构化注入，登记 **G-17**。
-- `LLM_MODEL` 默认值改为 `glm-4.6v`；本轮对照用 `LLM_MODEL=glm-5.3` 环境变量，未改默认值。
+- 合并级测试 `test_graph_injects_state_user_id_into_memory_tool` 证明“模型参数无 user_id → executor deps 注入 → Service 落库 → 召回”闭环；`test_graph_自动召回并注入_analysis` 进一步证明**不调 recall Tool**，`turn_start` 自动读取的记忆也进入了 analysis 的结构化输入。
+- 全量 **481 passed, 0 failed, 0 skipped**；Day 14 相关 48 条（A 8 / B 16 / C 24）。
+- 评测侧 CS1 改为方案 C 语义判分：读证据来自 `state.long_term_memory`，答案判据是“`answer_keywords` 齐全 + `answer_order` 顺序正确 + `answer_cues` 明确说明按偏好”；自检 11 条正反例 **exit 0**，`--audit-columns` **34 列通过**。
+- **CS1 对照结论（2026-10-24）**：
+  - 方案 A 及之前两个模型均未闭环：`glm-4.6v` 分别出现 key 不一致 / 答案未用 / 写入值不含 marker；`glm-5.3` 有效对照下把 key 传成字面 `"null"`，召回为空。根因不是单一模型能力问题。
+  - **方案 C（结构化注入）一次通过**：`glm-4.6v`，CSV `baseline-20261024-0826.csv`，`form_gate=0`、`cross_session_verdict=1`、`write=1`、`long_term_memory count=1`、`answer_keywords/order/cue` 全真，**9 次调用**；DB 行值 `以后汇报时先报温度、再报压力`。这是**单样本**，不是统计结论。
+- `LLM_MODEL` 默认值改为 `glm-4.6v`；方案 C 运行未改默认值。
 
-**已知缺口**：G-13（`user_id` 客户端自报，未鉴权；与 G-1 同类）、G-14（记忆不参与高风险审批）、G-15（无 TTL/删除 HTTP 端点）、G-16（匿名无长期记忆，no-op 是设计决定）、**G-17（记忆应用环节不稳定：写入 marker/读取 key 可能漂移；两个模型均未闭环，需固定 key schema 或结构化注入）**。CS1 是失败基线，不是“长期记忆已生效”。本批 commit、**不 push**。
+**三层状态（方案 C 后）**：
+- **存储：✅** `remember_preference` executed + `stored=true` + 原话含 `value_keywords`；开发库实测 1 行，值为用户原话。
+- **检索：✅** 第二段会话 `turn_start` 自动读取，`state.long_term_memory` `count=1`、值含关键词；`recall_preference` 工具调用次数为 0，说明不是靠模型手动召回。
+- **应用：✅（单样本、非生产级）** 第二段答案 `按您的偏好，…温度…压力…`，关键词、顺序、cue 三项全真；仍依赖具体模型，且只有一个样本，不能推成“长期记忆稳定可用”。
+
+**已知缺口**：G-13（`user_id` 客户端自报，未鉴权；与 G-1 同类）、G-14（记忆不参与高风险审批）、G-15（无 TTL/删除 HTTP 端点）、G-16（匿名无长期记忆，no-op 是设计决定）、**G-17（已缓解，非生产级）**：记忆的应用环节不稳定。存储和检索已通（方案 A 修复了 key 管理），但模型在 analysis 阶段不一定主动召回，且写入值不一定是原话。已用 glm-4.6v / glm-5.3 两个模型对照，确认不是单一模型能力问题。下一步方向：结构化注入（把召回记忆作为结构化事实直接注入 analysis 输入），而非靠 prompt 劝模型主动召回。触发条件：真实用户反馈“它记住了但没按我说的做”时。**2026-10-24 方案 C 已按该方向落地**：`turn_start` 自动召回进 `long_term_memory`，analysis 结构化输入；CS1 `0826` 一次通过（9 次调用）。仍为单样本、模型依赖，非生产级。本批 commit、**不 push**。
 
 ### 开发约定（两条，人与 AI 都守）
 
@@ -954,11 +957,11 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 python -m pytest -v
 ```
 
-最近一次**全绿**全量运行（2026-10-23，PostgreSQL 可用）：**475 passed, 0 failed, 0 skipped**。构成：Day 12 的 392 + Day 13 的 40（HITL 36 + state contract 4）+ Day 14 的 43（A 数据层 8 + B API 16 + C 工具 19）= 475。（Day 12 时各文件实测：业务/API 基线 99、Day 4 地基 20、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 34、Day 8 超时 6、Day 9 跨轮记忆 8、Day 10 跨轮隔离 2、Day 10 意图提示词守卫 3、Day 11 API 端点 19、**Day 12 RAG 95**；该结果已实际验证，仅代表本次运行。）
+最近一次**全绿**全量运行（2026-10-24，PostgreSQL 可用）：**481 passed, 0 failed, 0 skipped**。其中 Day 14 相关 48 条（A 数据层 8 + B API 16 + C 工具 24）；其余为既有回归（Day 12 的 392 + Day 13 的 40 的基线不变，Plan C 另新增自动召回/结构化注入用例）。（Day 12 时各文件实测：业务/API 基线 99、Day 4 地基 20、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 34、Day 8 超时 6、Day 9 跨轮记忆 8、Day 10 跨轮隔离 2、Day 10 意图提示词守卫 3、Day 11 API 端点 19、**Day 12 RAG 95**；该结果已实际验证，仅代表本次运行。）
 
 环境受限阶段（PostgreSQL 未启动）的过程记录：改前 259 passed / 133 errors → 改后 295 passed / 133 errors；133 个 error 全部是 `test_engine` fixture 连不上本地 PG，不是断言失败。恢复 PG 后 133 个 DB 用例全部通过；Day 13 最终 432 全绿，Day 14 加 43 条后 **475 全绿**。**Day 13 四条核心断言单列**：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（`_execute_tool_call` 六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（8 条 OpenAPI 路由逐条）。Day 14 另加：`test_turn_start_resets_...` 的 `user_id` 不重置断言、`test_high_risk_intents_...` 的 7 工具精确集、`test_registry_generates_openai_tool_schemas` 对 `recall_preference` 全可选参数的显式例外，以及合并级 `test_graph_injects_state_user_id_into_memory_tool`。
 
-`evals/`（真机评测）**不在 pytest 计数里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——该计数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。**Day 13 新增高风险模拟工具、Day 14 又新增两个记忆 Tool，按 R8 旧 CSVs 不能再直接当基线。** Day 14 的跨会话 CS1 已加入 `cases.yaml`，真实运行会写 `user_memory`，必须显式 `--allow-db-writes` 并清理/更换运行级 user。CSV 现在 **34 列**（新增 `cross_session_verdict/cross_session_detail`）；主 agent 独立 `--self-check` exit 0，`--audit-columns` 通过。CS1 对照（glm-4.6v 三次 + glm-5.3 一次）**均未闭环**：`glm-5.3` 形态有效但把 key 传成字面 `"null"`，召回为空；`glm-4.6v` 分别是 key 不一致/答案未用/写入值不含 marker。结论是 **G-17（记忆应用环节不稳定）**，不是“长期记忆生效”；失败基线 CSV 见 `evals/results/baseline-2026102*.csv`，未 push。
+`evals/`（真机评测）**不在 pytest 计数里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——该计数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。**Day 13 新增高风险模拟工具、Day 14 又新增两个记忆 Tool，按 R8 旧 CSVs 不能再直接当基线。** Day 14 的跨会话 CS1 已加入 `cases.yaml`，真实运行会写 `user_memory`，必须显式 `--allow-db-writes` 并清理/更换运行级 user。CSV 现在 **34 列**（新增 `cross_session_verdict/cross_session_detail`）；主 agent 独立 `--self-check` exit 0，`--audit-columns` 通过。CS1 对照：方案 A 及之前（glm-4.6v 三次 + glm-5.3 一次）**均未闭环**；**方案 C（结构化注入）`0826` 一次通过**——`glm-4.6v`、`form_gate=0`、`verdict=1`、`long_term_memory count=1`、答案关键词/顺序/cue 全真、9 次调用。结论是 **G-17 已缓解（仍为单样本、非生产级）**；失败与成功基线 CSV 见 `evals/results/baseline-2026102*.csv`，未 push。
 
 夹具分两种会话语义，写新测试前先确认自己需要哪一种：
 
@@ -979,15 +982,15 @@ app/
 │       ├── devices.py   # 4 个设备查询端点（薄，只调 Service）
 │       └── agent.py     # POST /agent/chat + /confirm + /cancel：user_id 归属 / pending 检查 / 本轮 errors 切片 / resume 组装（薄，业务判定在图与 Service）
 ├── agent/
-│   ├── state.py         # AgentState（TypedDict）+ new_agent_state + this_turn/turn_start_index；Day 14 加会话级 user_id（15 字段）
-│   ├── prompts.py       # INTENT_/TOOL_/ANALYSIS_ 三个专用提示词（Day 14 加记忆 Tool 规则；SYSTEM_PROMPT 已于 Day 8 删除）
-│   ├── nodes.py         # 10 个节点工厂 + 5 个路由函数；HITL gate 的 interrupt() 恰好一处；executor/execute_approved 共用 _execute_tool_call；_resolve_deps 注入 user_id
-│   └── graph.py         # build_agent_graph()：StateGraph 装配与条件边；hitl=None 自动（有 saver 启用 HITL）；resume_agent() 封装 Command(resume)
+│   ├── state.py         # AgentState（TypedDict）+ new_agent_state + this_turn/turn_start_index；Day 14 加会话级 user_id + long_term_memory（16 字段）
+│   ├── prompts.py       # INTENT_/TOOL_/ANALYSIS_ 三个专用提示词（Day 14 加记忆 Tool 规则与 long_term_memory 结构化注入；SYSTEM_PROMPT 已于 Day 8 删除）
+│   ├── nodes.py         # 10 个节点工厂 + 5 个路由函数；turn_start 每轮自动召回 long_term_memory；HITL gate 的 interrupt() 恰好一处；_resolve_deps 注入 user_id
+│   └── graph.py         # build_agent_graph()：StateGraph 装配与条件边；组合根注入 recall_long_term；hitl=None 自动（有 saver 启用 HITL）；resume_agent() 封装 Command(resume)
 ├── tools/
 │   ├── device_tools.py  # 3 个只读设备 Tool：只调 Service、返回 dict、session_factory 必填
 │   ├── knowledge_tools.py # 第 4 个只读 Tool（Day 12 1C）：检索 app/rag，机型经 device_service 查库得到
 │   ├── control_tools.py # 第 5 个工具（Day 13）：明确标注的模拟控制工具，risk=high、只读设备档案、不操作真实设备
-│   ├── memory_tools.py  # Day 14：remember_preference / recall_preference；params 无 user_id，身份由 deps 注入；匿名 no-op
+│   ├── memory_tools.py  # Day 14：remember_preference / recall_preference；只存用户原话，key 服务端生成；params 无 user_id，身份由 deps 注入；匿名 no-op
 │   └── registry.py      # ToolSpec + TOOL_SPECS + TOOL_SCHEMAS：7 个工具；授权、风险与依赖声明的唯一来源
 ├── rag/                 # Day 12：RAG 独立模块（AGENTS.md §4 第 7 条）——不 import app.core/services/agent/tools
 │   ├── types.py         # Chunk 七字段值对象（KNOWLEDGE_DIR 也在这里，与 .gitignore 白名单同一处约定）
@@ -1006,7 +1009,7 @@ app/
 │   ├── device_history.py # 设备历史数据模型
 │   ├── alarm.py         # 报警模型
 │   ├── work_order.py    # 工单模型
-│   └── user_memory.py   # Day 14：用户偏好表 UserMemory（JSONB + 唯一 user_id/memory_key）
+│   └── user_memory.py   # Day 14：用户偏好表 UserMemory（JSONB 存原话字符串 + 唯一 user_id/memory_key）
 ├── schemas/
 │   ├── __init__.py
 │   ├── device.py        # 设备请求/响应 Schema（含 DeviceListResponse、DeviceHealthSummary）
@@ -1068,7 +1071,7 @@ tests/
 ├── test_knowledge_tools.py       # Day 12 1C：search_knowledge 参数契约 / 过滤来源 / fail-closed / provider 注入时机（19 例）
 ├── test_hitl.py                  # Day 13：N-9 语义 / 模拟工具 / 未确认-批准-拒绝-取消 / 自动构图 / AST / HTTP（36 例，DB-free）
 ├── test_memory_service.py        # Day 14：user_memory upsert / 唯一约束 / 用户隔离 / 事务回滚（8 例）
-├── test_memory_tools.py          # Day 14：两个偏好 Tool 的 params/deps/risk / 匿名 no-op / 图→deps→DB 合并级（19 例）
+├── test_memory_tools.py          # Day 14：两个偏好 Tool 的 params/deps/risk / 匿名 no-op / 图→deps→DB 合并级 / 自动召回注入（24 例）
 ├── test_api_user_id.py           # Day 14：新会话写入 / 续会话继承 / 显式相同 / 显式不同 409（16 例，DB-free）
 ├── test_llm_timeout.py           # Day 8：本地慢服务器证超时与重试次数（6 例）
 └── test_error_handlers.py        # 异常翻译与凭据不泄露（7 例）
@@ -1088,7 +1091,7 @@ docs/                             # 设计文档（各份的"设计 / 实测回�
 │                                 # Q6 裁定 B（answer_status 与 history_status 改名区分）；Step 2 已按清单落地
 ├── rag-design.md                 # Day 12：语料与问答对 / A 案切块 / 嵌入与检索接口 / 层 1 评测与两口径 / §12 十一轮裁定 / §14 1C 设计与冒烟
 ├── hitl-design.md                # Day 13：N-9 证伪 / 模拟工具契约 / payload / resume / 状态机 / HTTP / answer_status / N-7 三案 / 裁定与实现记录
-└── longterm-memory-design.md     # Day 14：user_id 数据流 / user_memory 契约 / 两个偏好 Tool / 跨会话评测 / 已知缺口
+└── longterm-memory-design.md     # Day 14：user_id 数据流 / user_memory 契约 / 两个偏好 Tool / 方案 C 自动召回与结构化注入 / 跨会话评测 / 已知缺口
                                   # 八份之间按小节互相引用，改编号必须同步改其余七份
 
 evals/                            # 真机评测：**默认不进 pytest**，跑一次要花几十次模型调用

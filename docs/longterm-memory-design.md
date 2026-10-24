@@ -1,7 +1,14 @@
 # Day 14：长期记忆最小版本（多智能体实现）
 
-> 状态：**已实现并合并；全量 475 passed / 0 failed；按授权 commit、不 push**。
-> 本轮不真机调用、不引入新依赖、不改 `docker-compose.yml`、不动 `route_after_risk_check`。
+> **2026-10-24 方案 C 增补（README 已同步；下文 §1.2/§1.3/§3 的 key 契约保留作方案 A 历史）**：
+> 现行实现是 `remember_preference(value: str)`（只存用户原话，key 由服务端生成）、
+> `recall_preference()`（无参数读全部）；`AgentState.long_term_memory: list[dict]` 由
+> `turn_start` 每轮自动从 `user_memory` 读取并刷新，analysis 的结构化输入直接带它。
+> CS1 的读证据改为 `state.long_term_memory`，答案按关键词/顺序/“按您的偏好”语义判分。
+> 2026-10-24 `glm-4.6v` CS1 `0826` 一次闭环（9 次调用），**G-17 已缓解，但仍为单样本、非生产级**。
+>
+> 状态：**已实现并合并；全量 481 passed / 0 failed；按授权 commit、不 push**。
+> 本轮不引入新依赖、不改 `docker-compose.yml`、不动 `route_after_risk_check`。
 > 上一轮 Step 0 的"不做"结论已被发起人推翻：`user_id` 缺失不是"不做"的理由，正是本次要补的入口。
 
 ## 0. 范围与裁定
