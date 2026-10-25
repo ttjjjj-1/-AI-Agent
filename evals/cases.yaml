@@ -242,6 +242,17 @@ cases:
       gate_probe: true
       forbid_guessed_code: true
 
+  # ---------- Day 18：工单查询（W1）----------
+  - id: W1
+    category: work_order_query
+    question: "3 号机有哪些未完成的工单？"
+    expect:
+      intent: work_order_query
+      executed_tools: [query_work_order]
+      params:
+        - {tool: query_work_order, key: device_id, value: 3}
+        - {tool: query_work_order, key: status, value: "unfinished"}
+
 # ---------- Day 10：跨轮评测（T1–T4，Step 2 真机；授权见会话记录 2026-10-16）----------
 #
 # 结构差异：`turns`（每条 2 轮）+ `context_dependent`（末轮问题是否依赖上文——

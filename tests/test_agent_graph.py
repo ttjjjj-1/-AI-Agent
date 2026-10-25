@@ -376,6 +376,7 @@ def test_high_risk_intents_have_no_real_control_tool_and_mock_is_the_only_high_r
         "simulated_device_control",
         "remember_preference",
         "recall_preference",
+        "query_work_order",
     }
     high_risk = {spec.name for spec in TOOL_SPECS if spec.risk == "high"}
     assert high_risk == {"simulated_device_control"}, (

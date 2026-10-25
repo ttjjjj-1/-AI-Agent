@@ -32,11 +32,13 @@ from app.core.llm import ToolTurn, chat_meta, chat_with_tools
 from app.observability.trace_store import TraceEvent, TraceStore, current_trace
 from app.tools.registry import TOOL_SCHEMAS, ToolSpec, resolve
 
-# `knowledge_query` 必须进只读集合，只加进 KNOWN_INTENTS 没有用：planner 对不在
-# READ_ONLY_INTENTS / HIGH_RISK_INTENTS 里的意图一律走 `{"plan": []}` 那条出口
-# （"没有可执行的意图"），executor 根本不会被调用——那等于加了一个"能被识别、但识别完
-# 就死"的枚举值（docs/rag-design.md §14.2）。
-READ_ONLY_INTENTS = frozenset({"device_health_summary", "knowledge_query"})
+# `knowledge_query` / `work_order_query` 必须进只读集合，只加进 KNOWN_INTENTS 没有用：
+# planner 对不在 READ_ONLY_INTENTS / HIGH_RISK_INTENTS 里的意图一律走 `{"plan": []}`
+# 那条出口（"没有可执行的意图"），executor 根本不会被调用——那等于加了一个"能被识别、
+# 但识别完就死"的枚举值（docs/rag-design.md §14.2）。
+READ_ONLY_INTENTS = frozenset(
+    {"device_health_summary", "knowledge_query", "work_order_query"}
+)
 HIGH_RISK_INTENTS = frozenset({"device_control", "threshold_change"})
 KNOWN_INTENTS = READ_ONLY_INTENTS | HIGH_RISK_INTENTS | {"unknown"}
 

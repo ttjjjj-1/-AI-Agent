@@ -24,6 +24,7 @@ from app.tools.memory_tools import (
     recall_preference_tool,
     remember_preference_tool,
 )
+from app.tools.work_order_tools import QueryWorkOrderParams, query_work_order
 
 Risk = Literal["low", "high"]
 
@@ -110,6 +111,18 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         params_model=KnowledgeSearchParams,
         fn=search_knowledge_tool,
         deps=("session_factory", "retriever"),
+    ),
+    ToolSpec(
+        name="query_work_order",
+        description=(
+            "按数字设备 ID 查询该设备的工单明细（工单 ID、标题、状态、优先级、创建与完成时间）。"
+            "只读操作，不能创建、修改或关闭工单。status 可选 pending / in_progress / "
+            "completed / unfinished；unfinished 表示未完成。limit 默认 10、最多 50。"
+        ),
+        params_model=QueryWorkOrderParams,
+        fn=query_work_order,
+        risk="low",
+        deps=("session_factory",),
     ),
     ToolSpec(
         name="remember_preference",
