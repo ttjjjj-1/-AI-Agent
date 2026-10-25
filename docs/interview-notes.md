@@ -36,3 +36,10 @@
 - **发现**：State 是“驱动下一轮行为”的结构，事件是“事后归因/审计”的结构；混在一起会让每个节点多写字段、让状态契约和事件契约互相污染，而且 Memory 的 reducer/切片规则会被审计需求带偏。
 - **修法**：`TraceStore` 独立、事件不进 State；节点只 `record()`，API 请求结束后批量落 PG；用 ContextVar 按请求隔离；HITL 暂停/恢复记两条 run；记录失败 fail-open。
 - **证据**：`agent_runs/agent_events` 两表 + 查询端点；513 passed；真机 10 次冒烟里 D-3 的 `tool_gated(source=proposal)` 与 `tool_executed(execute_approved)` 都能查到。
+
+## 6. 两套存储后端为什么合理
+
+- **问题**：业务数据用 SQLAlchemy + asyncpg，checkpoint 又用 PostgresSaver + psycopg3；为什么不共用一套池、一套表？
+- **发现**：checkpoint 的 `checkpoints / checkpoint_writes / checkpoint_blobs`、序列化格式和 `checkpoint_migrations` 是 LangGraph 的内部契约；业务表（设备、告警、工单、run）是我们的领域契约。把 checkpoint 抄进 Alembic 等于维护第二份 schema，LangGraph 一升级就漂移；两个驱动只是同一个 PostgreSQL 的两种访问栈，不是两个数据库。
+- **修法**：生产用官方 `AsyncPostgresSaver`，lifespan 管 psycopg 池和 `setup()`；业务表继续 Alembic；测试默认 `MemorySaver`，只有 4 条专项测试连 checkpoint 库；不引入 Redis。
+- **证据**：517 passed；真实两进程 8 次调用，第二轮“那台机器”解析成 3 号机；HITL 真机 resume 因 8/8 预算未跑，桩测覆盖 pending。

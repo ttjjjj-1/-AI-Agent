@@ -1014,15 +1014,15 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **测试与证据**：`tests/test_postgres_checkpointer.py` 4 条（历史跨实例恢复、HITL pending 跨实例、lifespan 安装/恢复 holder、Windows Proactor 守卫），4 passed；全量 **517 passed**（M-9 前 513 + 4）。其中前两条用两个独立 saver 实例，第二条钉住 pending 的 `approval_id` / `call_id` 跨实例不变；第三条用假 saver 证明 deps 装配与退出恢复；第四条把“立即 RuntimeError”钉成测试。70+ 既有用例继续 `MemorySaver`。
 
-**真机两进程重启验证（2026-10-25，已通过）**：进程 A PID `5760` 写 thread `d8177be1c8a84916b71ead2eb1723933`，4 次调用；07:22:47（UTC）强制退出并确认 `still_running=false`。进程 B PID `24544` 用同一 thread 续问，4 次调用；07:23:29 退出。第二轮 HTTP **200**、答案含“3号机”、不是 404；两进程合计 **8 次**（目标 8 / 硬上限 10）。证据 `evals/results/m9-restart-20261025.json`。**HITL 跨重启真机未跑**：8 次预算已用满，跨实例 pending 由桩测第 2 条覆盖；真实 `Command(resume)` 仍待下一次预算。
+**真机两进程重启验证（2026-10-25，已通过）**：进程 A PID `5760` 写 thread `d8177be1c8a84916b71ead2eb1723933`，4 次调用；07:22:47（UTC）强制退出并确认 `still_running=false`。进程 B PID `24544` 用同一 thread 续问，4 次调用；07:23:29 退出。第二轮 HTTP **200**，并且把“**那台机器**”解析成 **3 号机**（答案含“3号机”）；**核心证据不是“没 404”，而是 history/指代恢复后仍指向同一设备**。两进程合计 **8 次**（目标 8 / 硬上限 10）。证据 `evals/results/m9-restart-20261025.json`。**HITL 跨重启真机未跑**：8 次预算已用满，跨实例 pending 由桩测第 2 条覆盖；真实 `Command(resume)` 仍待下一次预算。
 
-### 已知缺口汇总（G-1..G-17 + O-1 + M-9 风险）
+### 已知缺口汇总（G-1..G-17 + O-1 + O-2 + M-9 风险）
 
 | 编号 | 描述 | 触发条件 | 当前处置 |
 |---|---|---|---|
 | G-1 | 无鉴权，`thread_id` 就是会话/批准凭据 | 真实部署前 | 演示可接受，不声称生产安全 |
 | G-2 | 无“谁批的/什么时候”持久审计；`operator/comment` 客户端自报 | 审计/合规需求出现 | 不声称 HITL 有审计；审批事件未入可观测性 |
-| G-3 | 无会话级锁，并发 confirm 是竞态 | 多客户端同时确认 | 记录，未修；当前按单请求串行演示 |
+| G-3 | 无会话级锁，并发 confirm 是竞态；M-9 后 PostgresSaver 让多 worker 共享同一 checkpoint 库，但 409 仍不是互斥锁，并发 confirm 可能都通过 pending 检查 | 多客户端/多 worker 同时确认同一 thread | 记录，未修；当前单进程/单请求串行演示；多 worker 部署前必须加会话级锁、幂等或串行机制 |
 | G-4 | 生产 checkpointer 已由 `AsyncPostgresSaver` 持久化；测试默认仍 `MemorySaver`；真实两进程重启已验证（8 次调用，第二轮非 404） | 多进程/重启恢复 | **M-9 生产持久化已闭合（桩测 4 条 + 真实两进程验证）**；测试默认仍 `MemorySaver`；多 worker 并发仍见 G-3 |
 | G-5 | 非 exactly-once；执行后、checkpoint 前崩溃可能重复 | 接真实控制工具前 | 模拟工具无副作用；真实控制需 `approval_id` 幂等 |
 | G-6 | 意图级高风险主场景 | 要让“停机 3 号”走 HITL | Day 15 D-3 已闭合 `device_control`（模拟）；`threshold_change` 仍只拦停 |
@@ -1038,6 +1038,7 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 | G-16 | 匿名无长期记忆（no-op） | 匿名用户期望记忆 | 设计决定；不建 anonymous 共享桶 |
 | G-17 | 记忆应用层已缓解但非生产级 | 真实用户反馈“记住了但没按我说的做” | Plan C 结构化注入；CS1 `0826` 单样本、依赖模型 |
 | O-1 | 可观测性中等版：4 类事件；完整 8 类/审批事件/保留策略/查询鉴权未做 | 需要完整因果链/合规审计 | 4 类已实现；其余未做 |
+| O-2 | 存储层 404 覆盖缺口：`test_api_agent` 的 404 用例用 fake graph，不经过 PostgresSaver；真实两进程只覆盖“已存在 thread 重启后 200”，未测 checkpoint 表被清空 / DB 不可用 / 未知 thread 在真实存储层的 404 vs 5xx 矩阵 | 客户端或监控依赖 404 区分，或更换 checkpointer/schema 时 | 当前只验证“已存在 thread 重启后 200 + 指代恢复”；README/API 已写“从未写 checkpoint 才 404”；补真实存储层 404 矩阵前，不把 fake graph 的 404 当生产证明 |
 
 M-9 另登记十项实施风险（M9-1..M9-10：双驱动 DSN、Windows Proactor、setup/Alembic 双轨、池生命周期、404 语义、checkpoint 表增长、HITL 跨实例并发、序列化/升级、测试双轨、数据安全/运维），详见 [docs/postgres-checkpointer-design.md](docs/postgres-checkpointer-design.md) §10；其中与既有缺口重叠的是 G-3/G-4/G-5/G-8/G-9/G-12。
 

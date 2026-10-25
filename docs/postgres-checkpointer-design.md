@@ -311,7 +311,7 @@ Linux/macOS 默认事件循环是 Selector/Epoll，`uvicorn app.main:app --reloa
 
 ### 9.2 判定
 
-- 两轮均 HTTP 200；第二轮不是 404；答案含“3号机”（等价表述）。
+- 两轮均 HTTP 200；第二轮不是 404；答案含“3号机”（等价表述）。**核心证据不是“没 404”**：第二轮把“那台机器”解析成 3 号机，说明 history/指代恢复后仍指向同一设备。
 - 两进程合计 **8 次**，目标 8 / 硬上限 10，未超额。
 - 说明 history 从 PostgreSQL 恢复，不是从进程内存；Windows `run_server` 的真实启动路径也验证通过。
 - **HITL 跨重启真机未跑**：8 次预算已用满；跨实例 pending 由桩测第 2 条覆盖，真实 `Command(resume)` 待下一次预算。
@@ -335,6 +335,8 @@ Linux/macOS 默认事件循环是 Selector/Epoll，`uvicorn app.main:app --reloa
 | M9-8 | **序列化与版本耦合**：state 值必须可被 saver 序列化；LangGraph/checkpoint 包升级会改 schema/格式；迁移只向前 | 引入自定义对象、升级依赖、回滚包版本 | state 只放 JSON 友好值；升级前备份/测试；G-12 仍适用 |
 | M9-9 | **测试双轨漂移**：70+ 用例继续 `MemorySaver`，生产独有的 pool/setup/Proactor/HTTP 重启路径只有 4 条专项测试，且其中 HITL 真实跨进程 resume 未跑 | 没有 PostgreSQL 的 CI、只跑逻辑测试、误以为全绿等于生产可用 | 4 条专项测试需 PG；普通轮真实两进程已验证；HITL 真机 resume 待下一次预算；不把桩测写成 HITL 重启已验证 |
 | M9-10 | **数据安全/运维**：checkpoint 含用户原话、回答、工具参数与 pending 审批载荷；无加密、无 TTL、无访问控制；DSN 含凭据 | 合规、越权读取、备份泄露、DB 故障 | 与业务库同信任边界；不打印 DSN；鉴权/TTL/加密留待后续；备份与恢复演练包含四表 |
+
+**O-2（存储层 404 覆盖缺口）**：当前 404 证据分两层——`test_api_agent` 的 404 用 fake graph，不经过 PostgresSaver；真实两进程只证明“已存在 thread 重启后 200 + 指代恢复”。以下矩阵仍未测：未知 thread 在真实 PostgresSaver 下的 404、checkpoint 表被清空后的 404、DB 不可用时的 5xx/启动失败，以及这些响应的客户端可见差异。触发条件：客户端或监控把 404 当“从未存在/可重开”时，或更换 checkpointer/schema 时。当前处置：README/API 只声明“从未写 checkpoint 才 404”；补真实存储层 404 矩阵前，不把 fake graph 的 404 当生产证明。
 
 风险之间的关系：M9-3/M9-6/M9-10 是“持久化之后才显形”的运维问题；M9-4/M9-7 是“多进程/并发”问题；M9-1/M9-2/M9-9 是“本机与测试环境”问题；M9-5/M9-8 是“契约与升级”问题。
 
