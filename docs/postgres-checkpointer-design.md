@@ -1,6 +1,6 @@
 # M-9：生产 Checkpointer 持久化设计（PostgresSaver）
 
-**状态：Day 16 M-9 代码已落地；专项桩测 3 passed、全量 516 passed；真实两进程 uvicorn 重启验证未执行（未获额外预算）。**
+**状态：Day 16 M-9 代码已落地；专项桩测 4 passed、全量 517 passed；真实两进程 uvicorn 重启验证已于 2026-10-25 通过（8 次调用，PID 5760/24544；HITL 跨重启真机未跑，预算已用满）。**
 
 本文只回答一件事：**把 LangGraph 的 checkpoint 从进程内 `MemorySaver` 换成 PostgreSQL 持久化，同时不拖慢 70+ 既有测试。** 决策是方案 A：官方 `langgraph-checkpoint-postgres` + `psycopg3` + `AsyncPostgresSaver`。生产由 FastAPI lifespan 装配，测试默认仍是 `MemorySaver`。
 
@@ -16,10 +16,10 @@
 | 生产怎么装 | `app/main.py` 的 lifespan 打开 `AsyncConnectionPool` → `AsyncPostgresSaver` → `await setup()` |
 | 测试怎么跑 | 默认 `MemorySaver`；只有 `tests/test_postgres_checkpointer.py` 显式连测试库 |
 | 表谁建 | `setup()` 自建 `checkpoints` / `checkpoint_writes` / `checkpoint_blobs` / `checkpoint_migrations`，**不走 Alembic** |
-| 重启后旧 thread | 之前写入过 checkpoint 的 thread，设计上恢复 history 与 HITL pending，不再 404（桩测覆盖；真实两进程待预算） |
+| 重启后旧 thread | 之前写入过 checkpoint 的 thread，恢复 history 与 HITL pending，不再 404（桩测 + 2026-10-25 真实两进程验证） |
 | 什么时候还 404 | 该 `thread_id` **从未写入过 checkpoint**（含首次从 `MemorySaver` 切换过来、旧进程里的 thread） |
 | Windows 怎么启动 | `python scripts/run_server.py`；直接 `uvicorn app.main:app` 会在 lifespan 启动时被守卫拒绝（`RuntimeError`），绕过守卫才会超时 |
-| 真机重启验证 | **未跑**。桩测用两个独立 saver 实例；真实两进程 uvicorn + HITL pending/继续待预算 |
+| 真机重启验证 | **已通过（2026-10-25）**：两进程、8 次调用；第二轮 HTTP 200 且答案含“3号机”；HITL 跨重启真机未跑（8/8 预算），桩测覆盖 pending 跨实例 |
 
 **不在本文范围**：Redis、checkpoint TTL/归档、多 worker 会话锁、exactly-once、真实设备控制、鉴权。这些仍是 G-3/G-5/G-8/G-9 等既有缺口，M-9 没有顺手扩大范围。
 
@@ -33,7 +33,7 @@ Day 9 选 `MemorySaver` 时，边界写得很清楚：记忆在请求间存续�
 - HITL 的 pending 只活在内存里，进程重启后“人工确认”无法继续；
 - 多 worker 各自一份内存，同一 thread 落到不同 worker 会表现为“记忆时有时无”。
 
-M-9 设计上闭合**单进程重启后的 history 与 HITL pending 恢复**；桩测覆盖，真实两进程待预算。验收口径：
+M-9 设计上闭合**单进程重启后的 history 与 HITL pending 恢复**；桩测 + 真实两进程普通轮已验证，HITL 跨重启真机待下一次预算。验收口径：
 
 1. 生产路径不再用 `MemorySaver`；
 2. 已有 70+ 依赖 `MemorySaver` 的测试不连 checkpoint 库、不被拖慢；
@@ -194,14 +194,14 @@ if not snapshot.values:
 | 时点 | `MemorySaver`（Day 9–15） | `AsyncPostgresSaver`（M-9 起） |
 |---|---|---|
 | 进程内已跑过一轮 | 有 values，续轮正常 | 有 values，续轮正常 |
-| 进程重启后带旧 thread | values 为空 → **404** | 设计上从 PostgreSQL 读回 values → **不再 404**（桩测覆盖；真实两进程待预算） |
+| 进程重启后带旧 thread | values 为空 → **404** | 从 PostgreSQL 读回 values → **不再 404**（桩测 + 真实两进程验证） |
 | 从未写入过 checkpoint | 404 | 404 |
 | 首次从 MemorySaver 切换 | — | 旧内存 thread 无法迁移 → 404 |
 | checkpoint 表被清空/丢失 | — | 重启时 `setup()` 重建空表 → 该 thread 变成“从未写入” → 404；运行中丢表/数据库不可用则查询失败（5xx），不是 404 |
 
 因此 README 的 API 说明必须从“合法但不存在（含进程重启后）→ 404”改成：
 
-> `thread_id` 合法但**从未写入过 checkpoint** → 404；进程重启前已成功跑过的 thread 设计上会恢复，不再因重启而 404（桩测覆盖；真实两进程待预算）。
+> `thread_id` 合法但**从未写入过 checkpoint** → 404；进程重启前已成功跑过的 thread 会恢复，不再因重启而 404（桩测 + 真实两进程验证）。
 
 客户端不能再把 404 当成“进程重启了”的同义词。404 仍是一个枚举信号（G-9），不是鉴权边界；`thread_id` 在无鉴权阶段仍是访问凭据。
 
@@ -261,22 +261,23 @@ Linux/macOS 默认事件循环是 Selector/Epoll，`uvicorn app.main:app --reloa
 
 ## 8. 测试策略与证据
 
-### 8.1 三条专项桩测
+### 8.1 四条专项桩测
 
-`tests/test_postgres_checkpointer.py`，3 passed（2026-10-24 复跑，2.90s）：
+`tests/test_postgres_checkpointer.py`，4 passed（2026-10-25 复跑，2.94s）：
 
 | 用例 | 钉住什么 |
 |---|---|
 | `test_postgres_saver_restores_history_across_instances` | saver1 写入一轮后关闭池；saver2（新池、新实例）读回同一 `history` / `final_answer`，证明恢复源是数据库而不是进程内存 |
 | `test_postgres_saver_keeps_hitl_pending_across_instances` | HITL 提案停在 `interrupt()`；换 saver 实例后 `interrupts` 仍为 1，`tool` / `args` / `approval_id` / `call_id` 不变，证明 pending 随 checkpoint 持久化 |
 | `test_lifespan_installs_and_resets_checkpointer` | 真实 lifespan 用假 saver 验证：yield 期间 deps 持有 `PostgresSaver`；退出后恢复 `MemorySaver`，且不是同一个对象 |
+| `test_reject_proactor_loop_error_mentions_run_server` | Windows 上 mock Proactor loop，守卫立即抛 `RuntimeError`，消息含 `scripts/run_server.py` |
 
-前两条使用 `ForbiddenSessionFactory`：一旦暂停/恢复路径碰业务数据库，立即 `AssertionError`，避免“测试通过但其实调了业务库”。第二条只验证 pending 跨实例**可读**（`approval_id` / `call_id` 不变），没有在第二个实例上执行 `Command(resume)`；跨实例 resume 属于真实两进程验证的一部分。
+前两条使用 `ForbiddenSessionFactory`：一旦暂停/恢复路径碰业务数据库，立即 `AssertionError`，避免“测试通过但其实调了业务库”。第二条只验证 pending 跨实例**可读**（`approval_id` / `call_id` 不变），没有在第二个实例上执行 `Command(resume)`；跨实例 resume 属于真实两进程验证的一部分（本次真机预算用满，未跑）。
 
 ### 8.2 全量
 
 - M-9 前：513 passed；
-- 新增 3 条后：**516 passed, 0 failed, 0 skipped**（2026-10-24 文档线复跑，25.13s）；
+- 新增 4 条后：**517 passed, 0 failed, 0 skipped**（2026-10-25 复跑，24.96s）；
 - 70+ 既有用例继续 `MemorySaver`，不连 checkpoint 库；这是双轨的预期结果，不是遗漏。
 
 ### 8.3 桩测不能证明什么
@@ -292,38 +293,31 @@ Linux/macOS 默认事件循环是 Selector/Epoll，`uvicorn app.main:app --reloa
 
 ---
 
-## 9. 真实两进程验证：待预算
+## 9. 真实两进程验证：已通过（2026-10-25）
 
-**当前状态：未执行。** 本轮没有获得额外真机预算；下面只是下一次的验证方案，不是结果。
+### 9.1 实际执行
 
-### 9.1 建议预算
+为按 8 次预算计数，使用临时包装调用 `scripts/run_server.main()`（生产脚本本身未改）；每次真实 `create` 追加一行计数，两个进程各硬上限 5 次。
 
-| 项目 | 预算 | 说明 |
-|---|---|---|
-| 进程启动 | 2 次 | 进程 A 写入；进程 B 重启后恢复。`--reload` 的自动重载不计入这 2 次 |
-| 普通轮 | 2 次模型调用 | intent + analysis，用来产生可恢复的 history |
-| HITL 提案 | 2 次模型调用 | intent + `propose_control`，产生 pending |
-| 重启后确认 | 1 次模型调用 | `Command(resume)` 后执行已批准调用并生成回答 |
-| 重启后续聊 | 2 次模型调用 | 验证 history 连续，不只是 pending |
-| 机动 | 1 次模型调用 | 只给一次重试/纠偏，不滚动重试 |
-| **合计** | **建议 8 次，硬上限 10 次** | 超过硬上限立即停止并报告，不追加预算 |
+| 进程 | PID | 动作 | 时间（UTC） | 调用数 |
+|---|---|---|---|---|
+| A | `5760` | 启动 → POST “3 号机怎么样？” → 强制退出并确认 `still_running=false` | 启动 07:22:14；kill 07:22:47 | 4 |
+| B | `24544` | 重启 → 带同一 `thread_id` POST “那台机器最近有异常吗？” → 强制退出 | 启动 07:22:54；kill 07:23:29 | 4 |
 
-选择不触发 RAG 的问句，避免 embedding 另计；若必须验证知识检索，embedding 请求单独记账，不混进 8 次 chat 预算。
+**实际响应**：
 
-### 9.2 步骤与判据
+- 第一轮 HTTP 200，`answer_status=ok`，thread `d8177be1c8a84916b71ead2eb1723933`；答案：`3号机当前状态为故障（fault），最新温度109.68，最新压力2.47，近期告警次数6次，活跃工单数量1个。`
+- 第二轮 HTTP **200**（不是 404），`answer_status=ok`，同一 thread；答案：`3号机有异常，当前状态为故障（fault），最新温度109.68，最新压力2.47，近期告警次数6次，有1个活跃工单。`
 
-1. 启动 PostgreSQL，`python scripts/run_server.py` 启动进程 A；
-2. 新会话跑一轮普通对话，记下 `thread_id`；
-3. 同一 `thread_id` 触发一次 HITL 提案，确认返回 `pending_confirmation`，记下 `approval_id`；
-4. 停止进程 A（正常关闭，不用强杀）；
-5. 启动进程 B，同一个数据库、同一个端口；
-6. 带原 `thread_id` 续聊：期望 200，不是 404；
-7. `POST /agent/confirm` 带原 `approval_id`：期望恢复并执行，不是 409；
-8. 查询 runs/events：期望能看到重启前后的两段 run（若观测启用）。
+### 9.2 判定
 
-通过标准：6、7 都为 200 且语义正确；失败时保留进程日志、HTTP 响应与数据库中的 checkpoint 行，不重试掩盖。
+- 两轮均 HTTP 200；第二轮不是 404；答案含“3号机”（等价表述）。
+- 两进程合计 **8 次**，目标 8 / 硬上限 10，未超额。
+- 说明 history 从 PostgreSQL 恢复，不是从进程内存；Windows `run_server` 的真实启动路径也验证通过。
+- **HITL 跨重启真机未跑**：8 次预算已用满；跨实例 pending 由桩测第 2 条覆盖，真实 `Command(resume)` 待下一次预算。
+- 证据：`evals/results/m9-restart-20261025.json`（含 PID、kill 时间、两轮响应与 checks）。
 
-**不要**把桩测的 3 passed 写成“重启已验证”。本文与 README 都只写“桩测已做、真实两进程待预算”。
+**边界**：本次是普通轮（intent + 工具 + analysis）的重启恢复，不是 HITL pending 的真实跨进程 resume；不要把“普通轮已验证”扩写成“HITL 重启已验证”。
 
 ---
 
@@ -335,11 +329,11 @@ Linux/macOS 默认事件循环是 Selector/Epoll，`uvicorn app.main:app --reloa
 | M9-2 | **Windows Proactor 不兼容**：psycopg 异步连接在 ProactorEventLoop 上失败；当前 lifespan 守卫会立即抛 `RuntimeError`，绕过守卫才会表现为约 30 秒 `PoolTimeout` | 直接 `uvicorn app.main:app`、IDE Run、自定义 `asyncio.run` | `scripts/run_server.py` 设 policy + 自定义 Selector loop factory；`tests/conftest.py` 设 Selector；lifespan 检测到 Proactor 直接抛 `RuntimeError` |
 | M9-3 | **setup/Alembic 双轨漂移**：四张表不在 Alembic metadata；`alembic check/--autogenerate` 可能提议 drop；生产 DDL 权限/备份 runbook 未覆盖 | 自动生成迁移、只备份业务表、用只读账号启动 | 文档化双轨；禁止据误报生成 drop；备份包含四表；`setup()` 由包管理 |
 | M9-4 | **池生命周期与容量**：min 1/max 5、默认 30 秒等待；启动 fail-closed；`AsyncPostgresSaver` 绑定创建时的事件循环，且内部 `asyncio.Lock` 串行化 checkpoint 操作 | 高并发、DB 慢、跨 loop 复用 saver、强制 kill | 池在 lifespan 内开/关；退出先 reset holder 再 close；未做压测与池指标 |
-| M9-5 | **404 语义变化**：设计上重启后旧 thread 恢复、不再 404（桩测覆盖；真实两进程待预算）；首次切换时旧 `MemorySaver` thread 仍 404；客户端若把 404 当“重启”会误判 | 客户端重试/新会话策略、监控告警 | README/API 说明改为“从未写 checkpoint 才 404”；404 仍不是鉴权 |
+| M9-5 | **404 语义变化**：重启后旧 thread 恢复、不再 404（桩测 + 真实两进程验证）；首次切换时旧 `MemorySaver` thread 仍 404；客户端若把 404 当“重启”会误判 | 客户端重试/新会话策略、监控告警 | README/API 说明改为“从未写 checkpoint 才 404”；404 仍不是鉴权 |
 | M9-6 | **checkpoint 表增长**：每轮写 `checkpoints`/`blobs`/`writes`，无 TTL、无归档、无清理端点 | 长期运行、线程不确认、备份变大、查询变慢 | 登记为 G-8；`adelete_thread()` 可用但未暴露；清理脚本只清 run/memory，不清 checkpoint |
 | M9-7 | **HITL 跨实例与并发**：pending 持久化不等于串行安全；两个 confirm 可能竞态；执行后、checkpoint 前崩溃可能重复 | 多客户端确认、多 worker、真实控制工具 | 保持单进程演示；G-3/G-5 未闭合；真实控制必须用 `approval_id` 幂等 |
 | M9-8 | **序列化与版本耦合**：state 值必须可被 saver 序列化；LangGraph/checkpoint 包升级会改 schema/格式；迁移只向前 | 引入自定义对象、升级依赖、回滚包版本 | state 只放 JSON 友好值；升级前备份/测试；G-12 仍适用 |
-| M9-9 | **测试双轨漂移**：70+ 用例继续 `MemorySaver`，生产独有的 pool/setup/Proactor/HTTP 重启路径只有 3 条测试 | 没有 PostgreSQL 的 CI、只跑逻辑测试、误以为全绿等于生产可用 | 3 条专项测试需 PG；真实两进程验证待预算；不把桩测写成重启已验证 |
+| M9-9 | **测试双轨漂移**：70+ 用例继续 `MemorySaver`，生产独有的 pool/setup/Proactor/HTTP 重启路径只有 4 条专项测试，且其中 HITL 真实跨进程 resume 未跑 | 没有 PostgreSQL 的 CI、只跑逻辑测试、误以为全绿等于生产可用 | 4 条专项测试需 PG；普通轮真实两进程已验证；HITL 真机 resume 待下一次预算；不把桩测写成 HITL 重启已验证 |
 | M9-10 | **数据安全/运维**：checkpoint 含用户原话、回答、工具参数与 pending 审批载荷；无加密、无 TTL、无访问控制；DSN 含凭据 | 合规、越权读取、备份泄露、DB 故障 | 与业务库同信任边界；不打印 DSN；鉴权/TTL/加密留待后续；备份与恢复演练包含四表 |
 
 风险之间的关系：M9-3/M9-6/M9-10 是“持久化之后才显形”的运维问题；M9-4/M9-7 是“多进程/并发”问题；M9-1/M9-2/M9-9 是“本机与测试环境”问题；M9-5/M9-8 是“契约与升级”问题。
@@ -357,12 +351,13 @@ Linux/macOS 默认事件循环是 Selector/Epoll，`uvicorn app.main:app --reloa
 - [x] `scripts/run_server.py`：Windows policy + 自定义 uvicorn Selector loop factory 启动入口；
 - [x] `requirements.txt`：三条新依赖单列；
 - [x] `tests/conftest.py`：pytest 前切 Selector；
-- [x] `tests/test_postgres_checkpointer.py`：3 条专项测试；
-- [x] 全量 516 passed（2026-10-24）。
+- [x] `tests/test_postgres_checkpointer.py`：4 条专项测试；
+- [x] 全量 517 passed（2026-10-25）。
 
 未完成（明确不声称）：
 
-- [ ] 真实两进程 uvicorn 重启验证（建议 8 次调用 / 硬上限 10 / 2 次启动）；
+- [x] 真实两进程 uvicorn 普通轮重启验证（2026-10-25，8 次调用，第二轮非 404）；
+- [ ] HITL pending 的真实跨进程 `Command(resume)`（8 次预算已用满；桩测覆盖 pending 跨实例）；
 - [ ] checkpoint TTL/归档/清理端点（G-8）；
 - [ ] 多 worker 会话锁与并发 confirm 的串行保证（G-3）；
 - [ ] exactly-once（G-5）；

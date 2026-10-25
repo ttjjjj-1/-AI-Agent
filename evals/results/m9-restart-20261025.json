@@ -1,0 +1,65 @@
+{
+  "started_at": "2026-10-25T07:22:09.017320+00:00",
+  "port": 8070,
+  "processes": {
+    "a": {
+      "pid": 5760,
+      "started_at": "2026-10-25T07:22:14.858151+00:00",
+      "kill": {
+        "label": "a",
+        "pid": 5760,
+        "killed_at": "2026-10-25T07:22:47.703746+00:00",
+        "returncode": 1,
+        "still_running": false
+      },
+      "llm_calls": 4
+    },
+    "b": {
+      "pid": 24544,
+      "started_at": "2026-10-25T07:22:54.938665+00:00",
+      "kill": {
+        "label": "b",
+        "pid": 24544,
+        "killed_at": "2026-10-25T07:23:29.756826+00:00",
+        "returncode": 1,
+        "still_running": false
+      },
+      "llm_calls": 4
+    }
+  },
+  "responses": {
+    "first": {
+      "http": 200,
+      "body": {
+        "thread_id": "d8177be1c8a84916b71ead2eb1723933",
+        "answer": "\n3号机当前状态为故障（fault），最新温度109.68，最新压力2.47，近期告警次数6次，活跃工单数量1个。",
+        "answer_status": "ok",
+        "errors": [],
+        "pending_confirmation": null
+      }
+    },
+    "second": {
+      "http": 200,
+      "body": {
+        "thread_id": "d8177be1c8a84916b71ead2eb1723933",
+        "answer": "\n3号机有异常，当前状态为故障（fault），最新温度109.68，最新压力2.47，近期告警次数6次，有1个活跃工单。",
+        "answer_status": "ok",
+        "errors": [],
+        "pending_confirmation": null
+      }
+    }
+  },
+  "checks": {
+    "first_http_200": true,
+    "thread_id_present": true,
+    "first_answer_present": true,
+    "second_not_404": true,
+    "second_http_200": true,
+    "second_answer_mentions_device": true,
+    "second_answer": "\n3号机有异常，当前状态为故障（fault），最新温度109.68，最新压力2.47，近期告警次数6次，有1个活跃工单。",
+    "total_llm_calls": 8,
+    "within_target_8": true,
+    "within_hard_10": true
+  },
+  "finished_at": "2026-10-25T07:23:30.279448+00:00"
+}
