@@ -1,5 +1,10 @@
 # HTTP 端点设计（Day 11 Step 1）
 
+> **Day 16 M-9 更新**：生产 checkpointer 已从 `MemorySaver` 切换为 `AsyncPostgresSaver`。
+> 下文 §4 / §Q7 / §11 的“进程重启 = 记忆全丢 / 多 worker 各持一份 / 合法但不存在（含重启后）→404”
+> 是 Day 11 时点；**这些口径已变化**，见 [docs/postgres-checkpointer-design.md](postgres-checkpointer-design.md)。
+> M-9 后已写入 checkpoint 的 thread 设计上可在重启后恢复，只有从未写入 checkpoint 的 thread 才 404。
+
 **状态：设计（零代码），2026-10-16；同日 Step 2 已按裁定的清单落地（本文的"请裁定/请重点核"各处已就地更新为最终结论）。** 本文回答发起的八个必答题（Q1–Q8）与两个补充（§0 定位变更、§9 越界提示）。全部结论汇总在 §12。
 
 范围约束：不动 `app/` / `tests/` / `evals/`。本步只产本文档 + README 的 docs 结构块一行。

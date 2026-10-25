@@ -1,4 +1,5 @@
 from functools import lru_cache
+from urllib.parse import quote_plus
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -55,6 +56,26 @@ class Settings(BaseSettings):
             f"postgresql+asyncpg://{self.postgres_user}:{self.postgres_password}"
             f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_test_db}"
         )
+
+    def _postgres_conninfo(self, database: str) -> str:
+        """psycopg3 的 DSN：与 SQLAlchemy 的 asyncpg URL 是两套驱动，不能混用。
+
+        用户名/密码显式 percent-encode，避免密码里的 `@`/`:` 把 DSN 拆坏。
+        """
+        user = quote_plus(self.postgres_user)
+        password = quote_plus(self.postgres_password)
+        return (
+            f"postgresql://{user}:{password}@"
+            f"{self.postgres_host}:{self.postgres_port}/{database}"
+        )
+
+    @property
+    def postgres_conninfo(self) -> str:
+        return self._postgres_conninfo(self.postgres_db)
+
+    @property
+    def test_postgres_conninfo(self) -> str:
+        return self._postgres_conninfo(self.postgres_test_db)
 
 
 @lru_cache

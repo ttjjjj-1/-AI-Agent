@@ -8,6 +8,11 @@ alembic>=1.13
 openai>=1.40
 httpx2>=2.13
 langgraph>=1.2
+# Day 16 M-9：官方 PostgresSaver。psycopg3 是独立于 asyncpg 的驱动栈，
+# 不能复用 SQLAlchemy 的 asyncpg URL/连接池；checkpoint 表由 setup() 自建。
+langgraph-checkpoint-postgres>=3.2
+psycopg[binary]>=3.3
+psycopg-pool>=3.3
 # evals/runner.py 读 cases.yaml 用。环境里它本来就随 uvicorn[standard] 装进来了，
 # 但那是偶然到位的依赖：哪天换掉 uvicorn 或单独装最小集，评测会在 import yaml 处炸。
 PyYAML>=6.0

@@ -3,8 +3,8 @@ An enterprise-grade AI Agent for intelligent device operations and maintenance, 
 基于 LangGraph 构建面向智能设备运维场景的企业级 AI Agent，通过 RAG、Tool Calling、Memory 和 Human-in-the-loop 实现设备查询、故障诊断、SOP 检索、工单管理、运维报告及高风险设备控制，并结合 PostgreSQL、Redis、Milvus 和 Prometheus/Grafana 构建完整的数据与可观测性体系。
 
 > **⚠️ 上面和下面那张图是目标蓝图，范围大于当前实现。**
-> 截至 Day 15，仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、**Agent 聊天端点（`POST /api/v1/agent/chat`，带 `thread_id` 的多轮会话）**、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，**LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**多轮记忆**）、**跨轮记忆真机评测**（`evals/`，T1–T4 两轮对照，默认不进 pytest），以及 **RAG 的第一段落地**：`app/rag/`（A 案按 `##` 切块 + 智谱 embedding-3 + 内存余弦检索 + 元数据过滤下推）、8 份合成知识文档（48 块）与 59 条问答对、层 1 检索评测 harness，以及第 4 个只读工具 **`search_knowledge`**（已接进 Agent，`device_type` 过滤由代码查库得到）。**Day 13 再往前一步：工具级 HITL**——第 5 个工具 **`simulated_device_control`**（明确标注的模拟高风险工具）+ `confirm_gate` 的 `interrupt()/Command(resume)` + `POST /api/v1/agent/confirm` / `POST /api/v1/agent/cancel`；**注意它只覆盖工具级闸门，不是意图级 `device_control` 主场景**（见「Day 13」一节的 D-3/G-6）；以及 **长期记忆最小版（Day 14）**：`user_memory` 表（Alembic）+ `remember_preference` / `recall_preference` 两个 low-risk Tool（只存用户原话；`user_id` 从 `AgentState` 的 deps 注入，模型不可伪造；`turn_start` 每轮自动召回进 `long_term_memory` 并结构化注入 analysis）+ `AgentChatRequest.user_id`（会话级；省略继承、显式不同 409；匿名 no-op）。**Day 15：D-3 意图级 HITL + 可观测性中等版**——HITL 图新增 `propose_control`，`device_control` 走“提案 → pending → 人工确认 → 模拟执行”；新增 `agent_runs` / `agent_events` 两张 PG 表与 `GET /api/v1/agent/threads/{thread_id}/runs` / `GET /api/v1/agent/runs/{run_id}` 查询端点。
-> **尚未实现**：Milvus（检索现在是进程内 `InMemoryRetriever`，接口 `Retriever` 已为替换留好边界）、Reranker、Query Rewrite、磁盘向量缓存、按文档种类拆分的检索工具（`doc_kind` 元数据）、C 案 `###` 级切块（已正式放弃）、Redis（跨会话/跨进程记忆）、**真实设备的高风险执行闭环**（Day 15 D-3 已把 `device_control` 接到模拟控制工具并走人工确认；`threshold_change` 仍只拦停；真实设备控制仍未实现，见 Day 15 节）、Prometheus/Grafana（Day 15 已有自定义 PG 事件表与查询端点，未接 Prometheus/Grafana）。图中的 `Tool[6 个工具函数]` 目前有 **4 个只读工具 + 1 个高风险模拟控制工具 + 2 个用户偏好工具**（健康摘要、按编号定位设备、按 ID 取档案、知识库检索、模拟启停、记住/召回偏好）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint（进程内 `MemorySaver`）**——图里的 `MemorySaver / Redis` 只实现了前者，Day 11 起由 HTTP 端点作为生产调用方（记忆在请求间存续，进程重启即丢）。Day 14 的长期记忆只做**用户偏好最小版**：`user_memory` 是 PostgreSQL 表，不是 Redis；匿名 no-op；无 TTL/删除端点、无鉴权（G-13/G-15/G-16）。
+> 截至 Day 16（M-9），仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、**Agent 聊天端点（`POST /api/v1/agent/chat`，带 `thread_id` 的多轮会话）**、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，**LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**多轮记忆**）、**跨轮记忆真机评测**（`evals/`，T1–T4 两轮对照，默认不进 pytest），以及 **RAG 的第一段落地**：`app/rag/`（A 案按 `##` 切块 + 智谱 embedding-3 + 内存余弦检索 + 元数据过滤下推）、8 份合成知识文档（48 块）与 59 条问答对、层 1 检索评测 harness，以及第 4 个只读工具 **`search_knowledge`**（已接进 Agent，`device_type` 过滤由代码查库得到）。**Day 13 再往前一步：工具级 HITL**——第 5 个工具 **`simulated_device_control`**（明确标注的模拟高风险工具）+ `confirm_gate` 的 `interrupt()/Command(resume)` + `POST /api/v1/agent/confirm` / `POST /api/v1/agent/cancel`；**注意它只覆盖工具级闸门，不是意图级 `device_control` 主场景**（见「Day 13」一节的 D-3/G-6）；以及 **长期记忆最小版（Day 14）**：`user_memory` 表（Alembic）+ `remember_preference` / `recall_preference` 两个 low-risk Tool（只存用户原话；`user_id` 从 `AgentState` 的 deps 注入，模型不可伪造；`turn_start` 每轮自动召回进 `long_term_memory` 并结构化注入 analysis）+ `AgentChatRequest.user_id`（会话级；省略继承、显式不同 409；匿名 no-op）。**Day 15：D-3 意图级 HITL + 可观测性中等版**——HITL 图新增 `propose_control`，`device_control` 走“提案 → pending → 人工确认 → 模拟执行”；新增 `agent_runs` / `agent_events` 两张 PG 表与 `GET /api/v1/agent/threads/{thread_id}/runs` / `GET /api/v1/agent/runs/{run_id}` 查询端点。**Day 16 M-9：生产 checkpointer 持久化**——官方 `langgraph-checkpoint-postgres 3.2.0` + `psycopg 3.3.6` + `psycopg-pool 3.3.3`，生产 `AsyncPostgresSaver` 在 FastAPI lifespan 中装配，重启后 history 与 HITL pending 设计上由 PostgreSQL 恢复（桩测覆盖，真实两进程待预算）；测试默认仍 `MemorySaver`（70+ 既有用例不连 checkpoint 库）。
+> **尚未实现**：Milvus（检索现在是进程内 `InMemoryRetriever`，接口 `Retriever` 已为替换留好边界）、Reranker、Query Rewrite、磁盘向量缓存、按文档种类拆分的检索工具（`doc_kind` 元数据）、C 案 `###` 级切块（已正式放弃）、Redis（跨会话/跨进程记忆）、**真实设备的高风险执行闭环**（Day 15 D-3 已把 `device_control` 接到模拟控制工具并走人工确认；`threshold_change` 仍只拦停；真实设备控制仍未实现，见 Day 15 节）、Prometheus/Grafana（Day 15 已有自定义 PG 事件表与查询端点，未接 Prometheus/Grafana）。图中的 `Tool[6 个工具函数]` 目前有 **4 个只读工具 + 1 个高风险模拟控制工具 + 2 个用户偏好工具**（健康摘要、按编号定位设备、按 ID 取档案、知识库检索、模拟启停、记住/召回偏好）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint**：Day 9–15 为进程内 `MemorySaver`，Day 16 M-9 起生产改用 `AsyncPostgresSaver`（PostgreSQL），测试默认仍 `MemorySaver`；图里的 `PostgresSaver / MemorySaver / Redis` 已实现前两者，Redis 仍未引入，Day 11 起由 HTTP 端点作为生产调用方（M-9 后生产记忆设计上跨请求、跨进程重启存续，桩测覆盖；真实两进程待预算，测试进程内）。Day 14 的长期记忆只做**用户偏好最小版**：`user_memory` 是 PostgreSQL 表，不是 Redis；匿名 no-op；无 TTL/删除端点、无鉴权（G-13/G-15/G-16）。
 > 请按"规划中"阅读该图，实现进度以下方各 Day 小节为准。
 
 ```mermaid
@@ -40,7 +40,7 @@ flowchart TD
     end
 
     subgraph Memory_Cap[Memory]
-        ShortMem[短期记忆<br/>LangGraph State<br/>MemorySaver / Redis]
+        ShortMem[短期记忆<br/>LangGraph State<br/>PostgresSaver / MemorySaver / Redis]
         LongMem[长期记忆<br/>用户偏好 / 历史工单<br/>Redis + 向量库]
     end
 
@@ -68,7 +68,7 @@ flowchart TD
     style Cross fill:#f0f0f0
 ```
 
-## 快速开始（Day 1-15：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基 + LangGraph 图 + Tool Calling + 可靠性审计 + 评测 + Agent 记忆 + 跨轮评测 + RAG + 工具级 HITL + 长期记忆最小版 + 意图级 HITL + 可观测性）
+## 快速开始（Day 1-16：项目基础设施 + 数据库层 + 设备查询 API + Agent 地基 + LangGraph 图 + Tool Calling + 可靠性审计 + 评测 + Agent 记忆 + 跨轮评测 + RAG + 工具级 HITL + 长期记忆最小版 + 意图级 HITL + 可观测性 + PostgresSaver 持久化）
 
 ### 环境要求
 
@@ -77,7 +77,7 @@ flowchart TD
 - Git
 - `.env` 对数据库层是可选项：`app/core/config.py` 的默认值即可连上本地 `docker-compose` 起的 PostgreSQL。要用 LLM 则必须提供 `ZHIPUAI_API_KEY`，写在 `.env` 或环境变量里都行——**但环境变量优先级更高，同名时 `.env` 会被覆盖**（见下方「配置」）。
 
-> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、5 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，**4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要），`device_histories` 的复合索引迁移（Day 3.5），**Agent 地基**（Day 4：`AgentState` 状态契约 + 1 个只读 Tool + 集中式 LLM 初始化封装），**LangGraph Agent 图**（Day 5：6 个节点 + 4 条条件路由 + 高风险闸门；Day 9 增至 8 个节点——每轮头尾加 turn_start / turn_end；Day 13 HITL 图再加 `execute_approved`，共 9 个）+ **Tool Calling**（Day 6：模型选工具、注册表授权、参数校验、有界回环），**Agent 聊天端点**（Day 11：`POST /api/v1/agent/chat`，进程级 `MemorySaver` 支撑多轮会话），**RAG 第一段**（Day 12：`app/rag/` 切块 / 嵌入 / 内存检索 + 元数据过滤，8 份合成知识文档与 59 条问答对，层 1 检索评测 harness，第 4 个只读工具 `search_knowledge` 接进 Agent），以及 **工具级 HITL 第一段**（Day 13：模拟控制工具 + interrupt/resume + confirm/cancel 端点；**Day 15 补上意图级 device_control 主场景**），以及 **长期记忆最小版**（Day 14：`user_memory` 表 + 两个低风险偏好 Tool + 会话级 `user_id`；跨会话记忆，匿名 no-op；未鉴权、无 TTL/删除），以及 **Day 15 的 D-3 + 可观测性**（`device_control` 的“提案→pending→确认→模拟执行” + `agent_runs/agent_events` 两张 PG 表 + runs/events 查询端点；未接 Prometheus/Grafana）。
+> 当前阶段已完成：FastAPI 基础项目、PostgreSQL + SQLAlchemy 2.0 异步数据库层、Alembic 迁移、5 个核心 Model、枚举与 Schema 校验、Repository/Service 层、模拟数据生成，**4 个只读设备查询 API 端点**（详情 / 分页列表 / 历史数据 / 健康摘要），`device_histories` 的复合索引迁移（Day 3.5），**Agent 地基**（Day 4：`AgentState` 状态契约 + 1 个只读 Tool + 集中式 LLM 初始化封装），**LangGraph Agent 图**（Day 5：6 个节点 + 4 条条件路由 + 高风险闸门；Day 9 增至 8 个节点——每轮头尾加 turn_start / turn_end；Day 13 HITL 图再加 `execute_approved`，共 9 个）+ **Tool Calling**（Day 6：模型选工具、注册表授权、参数校验、有界回环），**Agent 聊天端点**（Day 11：`POST /api/v1/agent/chat`；M-9 起生产由 `AsyncPostgresSaver` 支撑多轮会话，测试默认 `MemorySaver`），**RAG 第一段**（Day 12：`app/rag/` 切块 / 嵌入 / 内存检索 + 元数据过滤，8 份合成知识文档与 59 条问答对，层 1 检索评测 harness，第 4 个只读工具 `search_knowledge` 接进 Agent），以及 **工具级 HITL 第一段**（Day 13：模拟控制工具 + interrupt/resume + confirm/cancel 端点；**Day 15 补上意图级 device_control 主场景**），以及 **长期记忆最小版**（Day 14：`user_memory` 表 + 两个低风险偏好 Tool + 会话级 `user_id`；跨会话记忆，匿名 no-op；未鉴权、无 TTL/删除），以及 **Day 15 的 D-3 + 可观测性**（`device_control` 的“提案→pending→确认→模拟执行” + `agent_runs/agent_events` 两张 PG 表 + runs/events 查询端点；未接 Prometheus/Grafana）。**Day 16 M-9**：生产 checkpointer 从进程内 `MemorySaver` 切到 `AsyncPostgresSaver`（PostgreSQL），`setup()` 自建四张 checkpoint 表；测试默认仍 `MemorySaver`。
 > 分层为 `API → Agent → Tool → Service → Repository → Database`。图的入口是 `app.agent.graph.build_agent_graph(llm=..., session_factory=..., retriever_provider=...)`，生产调用点在 `app/api/deps.py` 的组合根（Day 11 起由 `POST /api/v1/agent/chat` 暴露；此前"不为展示效果硬接聊天接口"的守卫已按决策变更翻新，见 `tests/test_agent_graph.py` 的路由表断言）。`device_service.get_device_health_summary()` 按"参数简单、返回结构稳定、不返回 ORM"设计，已被 `app/tools/device_tools.py` 包装成 Agent 可用的 Tool。
 > **RAG 的依赖方向与业务层隔开**：`app/rag/` 不 import `app.core` / `app.services` / `app.agent` / `app.tools`（有一条 AST 守卫逐模块钉住，见 `tests/test_rag_retriever.py`），所以嵌入配置一律由组合根显式注入；`search_knowledge` 这个 Tool 同时接 `app.rag`（检索）与 `app.services.device_service`（查机型），是 AGENTS.md §4 第 3、7 条的交汇点。
 
@@ -87,6 +87,8 @@ flowchart TD
 conda activate agentops
 pip install -r requirements.txt
 ```
+
+M-9 新增三条单列依赖：`langgraph-checkpoint-postgres>=3.2`、`psycopg[binary]>=3.3`、`psycopg-pool>=3.3`。psycopg3 与 SQLAlchemy 的 asyncpg 是两套驱动栈，不能共用 `database_url` 或 SQLAlchemy 连接池；生产 checkpoint 的 DSN 由 `Settings.postgres_conninfo` 单独构造。
 
 ### 配置
 
@@ -138,6 +140,8 @@ docker-compose ps
 ```bash
 alembic upgrade head
 ```
+
+注意：Alembic 只建业务表；M-9 的四张 checkpoint 表（`checkpoints` / `checkpoint_blobs` / `checkpoint_writes` / `checkpoint_migrations`）由应用启动时 `AsyncPostgresSaver.setup()` 创建，不在 `alembic upgrade head` 里。
 
 ### 数据库性能优化与迁移验证（Day 3.5）
 
@@ -233,7 +237,7 @@ New upgrade operations detected: [('remove_index', ...)]
 **这是已知误报，不是真实的 schema 漂移。** 不要据此自动生成 `drop_index` 迁移——
 那会删掉一个有意存在的性能索引。此警告也已写进该迁移文件的 `upgrade()` 注释里。
 
-除这一条之外，`alembic check` 不报任何其他差异，说明存量迁移链与 `Base.metadata` 是对齐的。
+Day 16 M-9 后又多一个同类来源：`AsyncPostgresSaver.setup()` 自建的 `checkpoints` / `checkpoint_blobs` / `checkpoint_writes` / `checkpoint_migrations` 不在 `Base.metadata` 里。若 `alembic check` / `--autogenerate` 把它们列为额外表，**同样不要生成 `drop_table`**——它们是 LangGraph 的 checkpoint 表，由包自己的 `checkpoint_migrations` 管理，详见 [docs/postgres-checkpointer-design.md](docs/postgres-checkpointer-design.md) §4。除这两个来源（性能索引 + checkpoint 四表）外，存量迁移链与 `Base.metadata` 的其余部分保持对齐。
 
 连带影响：测试库 `smartops_test` 由 `create_all` 建表，**不会带上这个索引**，
 所以任何依赖索引的 `EXPLAIN` 验证只能在由迁移建出的库（如 `smartops_migrate_test`）上做。
@@ -272,9 +276,26 @@ PYTHONPATH=. POSTGRES_DB=smartops_migrate_test python scripts/init_data.py
 
 ### 运行
 
+> **⚠️ Windows 启动必须用 `python scripts/run_server.py`。**
+> 不要直接用 `uvicorn app.main:app`：uvicorn 0.54 在 Windows 会显式选
+> `ProactorEventLoop`，psycopg3 不接受它，lifespan 会**立即抛 `RuntimeError`**（不是等 30 秒）。
+> 脚本设置 policy 并传入自定义 `loop=`；这是本仓库在 Windows 上的唯一生产启动入口。
+
+Windows（本仓库开发环境）必须用脚本启动：
+
+```bash
+python scripts/run_server.py
+```
+
+原因：M-9 的 `AsyncPostgresSaver` 走 psycopg3 异步连接，psycopg 不支持 Windows 默认的 `ProactorEventLoop`。`scripts/run_server.py` 设置 `WindowsSelectorEventLoopPolicy`，并给 `uvicorn.run` 传入自定义 `loop="scripts.run_server:selector_loop_factory"`——**只设 policy 不够**，uvicorn 0.54 在 Windows 上会显式返回 `ProactorEventLoop`。直接运行 `uvicorn app.main:app` 会在 lifespan 启动阶段立即抛出 `RuntimeError`（提示改用 `scripts/run_server.py` 或 `WindowsSelectorEventLoopPolicy`）；请用脚本启动，不要等 PoolTimeout。脚本当前固定 `reload=False`。
+
+Linux / macOS（事件循环默认是 Selector/Epoll）可直接：
+
 ```bash
 uvicorn app.main:app --reload
 ```
+
+启动即执行 `AsyncPostgresSaver.setup()`；连接失败或建表失败会让应用启动失败（fail-closed），不会静默退回 `MemorySaver`。
 
 ### API
 
@@ -285,10 +306,10 @@ uvicorn app.main:app --reload
 | GET | `/api/v1/devices/{device_id}` | 设备详情 |
 | GET | `/api/v1/devices/{device_id}/history` | 设备历史数据（按 `timestamp` 倒序） |
 | GET | `/api/v1/devices/{device_id}/health-summary` | 设备健康摘要 |
-| POST | `/api/v1/agent/chat` | Agent 聊天（多轮会话：不带 `thread_id` 开新会话，带则续用；有 pending 时 409） |
+| POST | `/api/v1/agent/chat` | Agent 聊天（多轮会话：不带 `thread_id` 开新会话，带则续用；有 pending 时 409；M-9 后已 checkpoint 的 thread 设计上可在进程重启后继续，桩测覆盖、真实两进程待预算） |
 | POST | `/api/v1/agent/confirm` | HITL：确认/拒绝一条待确认调用（N-7 B） |
 | POST | `/api/v1/agent/cancel` | HITL：显式取消一条待确认调用（N-7 B） |
-| GET | `/api/v1/agent/threads/{thread_id}/runs` | Day 15：某会话的 run 列表（分页；未知 thread 返回空列表） |
+| GET | `/api/v1/agent/threads/{thread_id}/runs` | Day 15：某会话的 run 列表（分页；run 表中没有记录的 thread 返回空列表，**不是** checkpoint 不存在） |
 | GET | `/api/v1/agent/runs/{run_id}` | Day 15：单次 run 详情 + 按 seq 升序的事件流 |
 | GET | `/docs` | Swagger UI（FastAPI 内置） |
 
@@ -306,7 +327,7 @@ Day 15 的 run 查询**不改变** chat/confirm/cancel 的响应；每次真实�
 | `/api/v1/agent/confirm` | `{thread_id, approval_id, approved: bool, operator?, comment?}` | 与 chat 相同响应（`pending_confirmation=null`，`answer_status` 为 `ok`/`failed`）；无 pending 或 `approval_id` 不匹配 → `409` |
 | `/api/v1/agent/cancel` | `{thread_id, approval_id, reason?}` | 同上；内部走 `decision="cancel"` 的 resume |
 
-`/api/v1/agent/chat` 的错误语义：`thread_id` 格式非法 → `422`；`thread_id` 合法但不存在（含进程重启后）→ `404 {"detail": "Session not found: <id>"}`（客户端应重发一条**不带** `thread_id` 的请求开新会话）；`ZHIPUAI_API_KEY` 未配置 → `503`（懒构图：`/health` 不受影响，补上 Key 即自愈）；图中的失败（意图识别失败、工具参数被拒等）**不是** HTTP 错误——仍 `200`，原因在 `errors` 里、`answer_status="failed"`。
+`/api/v1/agent/chat` 的错误语义：`thread_id` 格式非法 → `422`；`thread_id` 合法但**从未写入过 checkpoint** → `404 {"detail": "Session not found: <id>"}`（客户端应重发一条**不带** `thread_id` 的请求开新会话）。**M-9 后 404 的含义收窄**：按 M-9 设计，进程重启前已成功跑过至少一轮的 thread 会从 PostgreSQL 恢复，不再因重启而 404（桩测覆盖；真实两进程待预算）；只有从未产生 checkpoint 的 thread 才 404（首次切到 `PostgresSaver` 时，旧 `MemorySaver` 里的 thread 无法迁移，同样表现为 404）。checkpoint 表被清空后重启，`setup()` 会重建空表、旧 thread 变 404；运行中丢表或数据库不可用则查询失败或启动失败（5xx/启动失败），不是 404，也不能由 404 反推业务状态。`ZHIPUAI_API_KEY` 未配置 → `503`（懒构图：`/health` 不受影响，补上 Key 即自愈）；图中的失败（意图识别失败、工具参数被拒等）**不是** HTTP 错误——仍 `200`，原因在 `errors` 里、`answer_status="failed"`。
 
 HITL 的错误语义：线程有 pending 时再发 chat → `409`，body 的 `detail` 带 `code="confirmation_pending"` 与完整的 `pending_confirmation`（这样响应丢失后还能恢复）；confirm/cancel 在没有 pending 或 `approval_id` 不匹配时 → `409`；恢复后仍有 pending（不变量破坏）→ `500`。**没有鉴权前，`thread_id` 就是访问凭据，也是高风险操作的批准凭据**——真实部署前必须先有鉴权（N-6）。同一 `thread_id` 的并发请求今天不承诺串行安全；HITL 明确不做会话级锁（N-4，见 Day 13 节）。
 
@@ -842,7 +863,7 @@ I-1 那节末尾登记的缺口：**档案字段只有 `get_device_by_code` 会�
 
 ### Agent 记忆（Day 9：脚本级多轮 + 回合边界切片）
 
-**路线与边界**：多轮的"轮"来自**调用方**——调用方持有 `thread_id`，把 `MemorySaver` 显式传给 `build_agent_graph(checkpointer=...)`（该参数**无默认值**：编译挂 checkpointer 后不带 `thread_id` 调用会直接报错，给默认值等于静默改变既有调用点语义）。HTTP 聊天端点押后、Redis 不引入——同一天上两个新后端会让"哪件事坏了"无法归因（其中 HTTP 端点已在 Day 11 落地；Redis 仍未引入）。
+**路线与边界**：多轮的"轮"来自**调用方**——调用方持有 `thread_id`，把 `MemorySaver` 显式传给 `build_agent_graph(checkpointer=...)`（Day 9 时点；M-9 起生产改传 `AsyncPostgresSaver`，测试仍 `MemorySaver`。该参数**无默认值**：编译挂 checkpointer 后不带 `thread_id` 调用会直接报错，给默认值等于静默改变既有调用点语义）。HTTP 聊天端点押后、Redis 不引入——同一天上两个新后端会让"哪件事坏了"无法归因（其中 HTTP 端点已在 Day 11 落地；Redis 仍未引入）。
 
 **先枚举、再探针、后设计**（沿用 Day 8 的路径）。Step 0 只读枚举出 10 条风险；Step 1 三条探针实测：
 
@@ -867,7 +888,7 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **"记忆真的送到提示词里了"由测试取证**：`tests/test_memory_turns.py` 8 条，核心一条——第一轮问"3 号机怎么样"、第二轮问"5 号机呢"，断言第二轮 intent 收到的提示词里含第一轮的问答文本。另有"两轮恰好 2 条"（防 reducer 双份）、"轮 2 不空转"、"旧工具记录不回喂"、"窗口裁到最近 5 轮"等。
 
-**已知约束（登记，不修）**：① `turn_boundaries`"每轮重算"依赖同一 `thread_id` 串行（**Day 11 接 HTTP 后成立条件改变**：同线程并发会交错覆盖 checkpoint，缓解方向=会话级互斥，触发条件与三案比较见 `docs/http-endpoint-design.md` §Q7）；② `history` 无界增长（R1 在 checkpoint 层的变种，触发条件=存储大小/延迟成为问题时归档或截断）。**未覆盖项**：旧 checkpoint 缺 `history` 键的 reducer 首写行为在 `MemorySaver`（进程内）下不可验证，待持久化后端引入时补。
+**已知约束（登记，不修）**：① `turn_boundaries`"每轮重算"依赖同一 `thread_id` 串行（**Day 11 接 HTTP 后成立条件改变**：同线程并发会交错覆盖 checkpoint，缓解方向=会话级互斥，触发条件与三案比较见 `docs/http-endpoint-design.md` §Q7）；② `history` 无界增长（R1 在 checkpoint 层的变种，触发条件=存储大小/延迟成为问题时归档或截断）。**未覆盖项**：旧 checkpoint 缺 `history` 键的 reducer 首写行为在 `MemorySaver`（进程内）下不可验证；M-9 已引入 PostgresSaver，但专项测试只覆盖新写入的 checkpoint，旧格式兼容场景仍未单测。
 
 **授权状态**：Day 9 至今**零真机调用**（探针与测试全用桩/本地）；跨轮真机评测未做（评测判定单元是"一 case 一 run"，跨轮用例的判定形态待设计）。测试数 Day 8 收尾 242 → **269 passed**。
 
@@ -913,9 +934,9 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **HTTP 冒烟（2026-10-23，2 次请求）**：真实 uvicorn + HTTP 端点，注入桩 LLM 与假 session（**0 次真机 API、0 次 DB**）。第 1 次 `POST /agent/chat` 返回 `200`、`answer_status="pending_confirmation"`、`answer=null`、`errors=[]`，`pending_confirmation` 恰好四键 `approval_id / tool / args / summary`；第 2 次 `POST /agent/confirm` 返回 `200`、`answer_status="ok"`、`pending_confirmation=null`，答案含“模拟 / 未向真实设备下发指令”；`snapshot.values["history"]` 长度 **1**（第 1 轮没有 turn_end，只有恢复后这一轮 +1）。analysis 节点的 prompt 里确实含 `simulated`、`dispatched_to_device`、`SIM-001`，证明工具结果传到了分析节点。第 3 次 confirm 没有跑；409 断言由 `test_http_confirm_approve_completes_and_duplicate_returns_409`（重复确认）、`test_http_confirm_without_pending_returns_409`（无 pending）、`test_http_confirm_wrong_approval_id_returns_409`（凭据不匹配）与 `test_http_chat_with_pending_returns_409_and_keeps_pending`（chat 遇到 pending）覆盖。
 
-**已知缺口（别把 HITL 当"安全可用"）**：G-1 没有鉴权——`thread_id` 就是批准凭据；G-2 没有"谁批的、批了什么、什么时候"的持久载体（`operator/comment` 客户端自报、未验证、不落库）；G-3 没有会话级锁，并发 confirm 是竞态；G-4 `MemorySaver` 进程内、重启丢 pending；G-5 不是 exactly-once（真实控制工具必须用 `approval_id` 做幂等）；G-6 在 Day 13 时点意图级主场景仍不可执行（**Day 15 D-3 已闭合 `device_control`；`threshold_change` 仍只拦停**）；**G-7 评测无法人工批准**——跨轮评测图有 saver 会启用 HITL，高风险 case 会停在 `interrupt()`，`_form_gate` 判形态破坏，故评测集加高风险 case 前必须先做自动批准桩。另按 R8：**Day 13 改了工具集（新增 `simulated_device_control`），旧 CSVs 不能直接当基线，必须全量重跑 evals 并逐条对比**；本批未获真机授权，未跑。
+**已知缺口（别把 HITL 当"安全可用"）**：G-1 没有鉴权——`thread_id` 就是批准凭据；G-2 没有"谁批的、批了什么、什么时候"的持久载体（`operator/comment` 客户端自报、未验证、不落库）；G-3 没有会话级锁，并发 confirm 是竞态；G-4 在 Day 13 时点 `MemorySaver` 进程内、重启丢 pending（M-9 已持久化，见 M-9 节；真实两进程待预算）；G-5 不是 exactly-once（真实控制工具必须用 `approval_id` 做幂等）；G-6 在 Day 13 时点意图级主场景仍不可执行（**Day 15 D-3 已闭合 `device_control`；`threshold_change` 仍只拦停**）；**G-7 评测无法人工批准**——跨轮评测图有 saver 会启用 HITL，高风险 case 会停在 `interrupt()`，`_form_gate` 判形态破坏，故评测集加高风险 case 前必须先做自动批准桩。另按 R8：**Day 13 改了工具集（新增 `simulated_device_control`），旧 CSVs 不能直接当基线，必须全量重跑 evals 并逐条对比**；本批未获真机授权，未跑。
 
-**测试**：`tests/test_hitl.py` Day 13 时 36 条、Day 15 后 40 条（N-9 语义、mock 契约、未确认/批准/拒绝/取消/无效、approval_id 绑定、自动构图、边集、AST 守卫、HTTP，以及 `_execute_tool_call` 两条路径产出形状、`answer_status` 精确键、route/auto-mode 分支守卫、D-3 意图级提案），零真机；Day 13 时全量 **432 passed, 0 failed, 0 skipped**（当时 8 条路由；Day 15 当前为 513 passed / 10 条路由，见测试节）。恢复前的环境受限阶段是 295 passed / 133 errors（全是 PG fixture）；恢复后 133 个 DB 用例全部通过，四条核心断言单列通过：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（条目六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（Day 13 时 8 条路由逐条）。设计与全部裁定见 [docs/hitl-design.md](docs/hitl-design.md)。
+**测试**：`tests/test_hitl.py` Day 13 时 36 条、Day 15 后 40 条（N-9 语义、mock 契约、未确认/批准/拒绝/取消/无效、approval_id 绑定、自动构图、边集、AST 守卫、HTTP，以及 `_execute_tool_call` 两条路径产出形状、`answer_status` 精确键、route/auto-mode 分支守卫、D-3 意图级提案），零真机；Day 13 时全量 **432 passed, 0 failed, 0 skipped**（当时 8 条路由；Day 15 时为 513 passed / 10 条路由，M-9 后为 516，见测试节）。恢复前的环境受限阶段是 295 passed / 133 errors（全是 PG fixture）；恢复后 133 个 DB 用例全部通过，四条核心断言单列通过：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（条目六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（Day 13 时 8 条路由逐条）。设计与全部裁定见 [docs/hitl-design.md](docs/hitl-design.md)。
 
 ### 长期记忆最小版（Day 14：用户偏好 + 会话级 user_id + 结构化注入）
 
@@ -963,26 +984,51 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 - 已实现事件：`llm_call`、`tool_requested`、`tool_gated`、`tool_executed`。D-3 提案的 `tool_gated` 带 `payload.source="proposal"`；批准执行的 `tool_executed` 带 `node="execute_approved"`。
 - 查询端点：`GET /api/v1/agent/threads/{thread_id}/runs`（列表/分页）与 `GET /api/v1/agent/runs/{run_id}`（详情 + 按 seq 升序的事件流）。HITL pending 记 `paused`，resume 记另一条 `ok`/`failed`，用 `thread_id` 关联；`run_id` 不回显到 chat 响应。
 - `ChatResult`/`ToolCallResult` 已保留 token 与 `finish_reason`；**桩测下 token 为 `None`**，真机 `glm-4.6v` 返回了 prompt/completion tokens（例如某次 analysis 为 710/2122）。完整 Day 8 八类事件未全做（`run_started / node_finished / route_decision / 审批事件` 缺），审批审计仍只到 G-2。
-- 验收：`test_trace_store` 4、`test_trace_emit` 6、`test_api_observability` 15、`test_observability_integration` 2；D-3 定向 172 passed；全量 **513 passed**。迁移在 `smartops_migrate_test` 完成 upgrade → downgrade → upgrade，开发库已升级到 `d8b1f3a72c40`。
+- 验收：`test_trace_store` 4、`test_trace_emit` 6、`test_api_observability` 15、`test_observability_integration` 2；D-3 定向 172 passed；全量 **513 passed**（M-9 后 516，见测试节）。迁移在 `smartops_migrate_test` 完成 upgrade → downgrade → upgrade，开发库已升级到 `d8b1f3a72c40`。
 - 真机冒烟（`glm-4.6v`，**10 次调用，硬上限内**）：D-3 停机 pending/approve、启动 pending/cancel、记忆回归、runs/events 查询均通过；记忆回归正确复述“以后汇报时先报温度、再报压力”。`你好` 的“正常对话”被意图识别为 `unknown`（HTTP 200、`answer_status=failed`），干净正常轮的验收由桩测 `test_normal_turn_persists_run_and_llm_events` 覆盖；证据见 `evals/results/day15-smoke-20261024.json`。
 
 > Day 15 真机冒烟中，`你好` 被意图识别为 `unknown`（Day 10 就存在的意图分类问题，不是 Day 15 引入）。因此“真实模型的 clean normal ok 轮”只有桩测证据（`test_normal_turn_persists_run_and_llm_events`），没有真机证据。这是 O-1 的一个未覆盖项。
 
 **已知缺口（Day 15 后）**：G-1..G-5 与 G-7..G-17 不变；G-6 对 `device_control` 闭合、`threshold_change` 仍只拦停；**O-1 部分闭合**——中等事件模型已实现，但完整 8 类事件、审批事件、保留/采样策略与运行查询鉴权未做；真实端点 token 的稳定性只有本次冒烟样本。
 
-### 已知缺口汇总（G-1..G-17 + O-1）
+### M-9：PostgresSaver 持久化（Day 16）
+
+**目标与边界**：把 LangGraph checkpoint 从进程内 `MemorySaver` 换成 PostgreSQL，闭合 G-4 的“单进程重启后 history/HITL pending 丢失”。**不包含** Redis、checkpoint TTL/归档、多 worker 会话锁、exactly-once、真实设备控制。完整设计与十项风险见 [docs/postgres-checkpointer-design.md](docs/postgres-checkpointer-design.md)。
+
+**方案 A**：官方 `langgraph-checkpoint-postgres`（3.2.0）+ `psycopg[binary]`（3.3.6）+ `psycopg-pool`（3.3.3）。生产用 `AsyncPostgresSaver`，测试默认仍 `MemorySaver`。没有自研 SQLAlchemy saver，也没有把 checkpoint 表抄进 Alembic。
+
+**四条约束与落点**：
+
+| 约束 | 落点 | 为什么 |
+|---|---|---|
+| 新依赖单列 | `requirements.txt` 三行；`Settings.postgres_conninfo` / `test_postgres_conninfo` 单独构造 psycopg3 DSN | psycopg3 与 SQLAlchemy 的 asyncpg 是两套驱动栈，不能复用 `database_url` 或 SQLAlchemy 连接池 |
+| 双轨 | 业务表继续 Alembic；checkpoint 表由 `setup()` 自建 | 包的 `checkpoint_migrations` 是 schema 唯一源；抄进 Alembic 会漂移 |
+| lifespan 池 | `app/core/checkpointer.py` 打开 `AsyncConnectionPool`（min 1 / max 5，autocommit、`prepare_threshold=0`）→ `AsyncPostgresSaver(pool)` → `await setup()`；退出 `close()` | 池与 setup 的生命周期跟应用一致；启动失败即 fail-closed，不静默退回内存 |
+| 70+ MemorySaver | `app/api/deps.py` 默认 `MemorySaver`；`set_agent_checkpointer()` 清 `get_agent_graph` 缓存，`reset_agent_checkpointer()` 退出恢复 | ASGI 测试不运行 lifespan，既有用例不连 checkpoint 库、不被拖慢 |
+
+**表与 `setup()`**：`setup()` 幂等创建 `checkpoints` / `checkpoint_blobs` / `checkpoint_writes` / `checkpoint_migrations` 四张表与三个 `thread_id` 索引；3.2.0 的迁移版本是 v0..v9，包升级时由它自己的 `checkpoint_migrations` 向前迁移。**双轨代价**：`alembic check/--autogenerate` 可能把这四张表当成 metadata 之外的额外表——不要据此生成 `drop_table` 迁移；生产启动需要 DDL 权限，备份/恢复必须包含这四张表。
+
+**404 语义变化（用户已接受）**：M-9 前“合法但不存在（含进程重启后）→ 404”；M-9 后“**从未写入过 checkpoint** → 404”。按设计，重启前已成功跑过的 thread 会从 PostgreSQL 恢复，不再 404（桩测覆盖；真实两进程待预算）；首次从 `MemorySaver` 切换时，旧内存 thread 无法迁移，仍表现为 404（旧进程重启本来也会丢）。`GET /api/v1/agent/threads/{thread_id}/runs` 的“无 run 返回空列表”不变，它查的不是 checkpoint 表。
+
+**Windows 启动**：`python scripts/run_server.py`。脚本设置 `WindowsSelectorEventLoopPolicy`，并给 `uvicorn.run` 传入自定义 Selector loop factory（uvicorn 0.54 会显式选 Proactor，单设 policy 不够）；直接 `uvicorn app.main:app` 会因 psycopg 不支持默认 `ProactorEventLoop` 而在 lifespan 启动阶段被 `_reject_proactor_loop()` 拦下并抛出清晰的 `RuntimeError`（不是静默 PoolTimeout；绕过守卫才会等到约 30 秒超时）。脚本当前 `reload=False`；Linux/macOS 可直接用 uvicorn。
+
+**测试与证据**：`tests/test_postgres_checkpointer.py` 3 条（历史跨实例恢复、HITL pending 跨实例、lifespan 安装/恢复 holder），3 passed；全量 **516 passed**（M-9 前 513 + 3）。其中前两条用两个独立 saver 实例，第二条钉住 pending 的 `approval_id` / `call_id` 跨实例不变；第三条用假 saver 证明 deps 装配与退出恢复。70+ 既有用例继续 `MemorySaver`。
+
+**真机重启未验证**：桩测的两个 saver 在同一个进程/事件循环里，不能替代真实两进程 uvicorn。下一轮建议预算 **8 次模型调用、硬上限 10、2 次启动**（进程 A 写入普通轮 + HITL pending；进程 B 重启后续聊 + confirm）。**当前只写“桩测已做、真实两进程待预算”，不声称重启已验证。**
+
+### 已知缺口汇总（G-1..G-17 + O-1 + M-9 风险）
 
 | 编号 | 描述 | 触发条件 | 当前处置 |
 |---|---|---|---|
 | G-1 | 无鉴权，`thread_id` 就是会话/批准凭据 | 真实部署前 | 演示可接受，不声称生产安全 |
 | G-2 | 无“谁批的/什么时候”持久审计；`operator/comment` 客户端自报 | 审计/合规需求出现 | 不声称 HITL 有审计；审批事件未入可观测性 |
 | G-3 | 无会话级锁，并发 confirm 是竞态 | 多客户端同时确认 | 记录，未修；当前按单请求串行演示 |
-| G-4 | `MemorySaver` 进程内，重启丢 pending/history，多 worker 各一份 | 多进程/重启恢复 | M-9 Step 0 评估；当前单进程演示 |
+| G-4 | 生产 checkpointer 已由 `AsyncPostgresSaver` 持久化；测试默认仍 `MemorySaver`；真实两进程重启待预算 | 多进程/重启恢复 | **M-9 生产持久化已闭合（桩测 3 条；真实两进程待预算）**；测试默认仍 `MemorySaver`；多 worker 并发仍见 G-3 |
 | G-5 | 非 exactly-once；执行后、checkpoint 前崩溃可能重复 | 接真实控制工具前 | 模拟工具无副作用；真实控制需 `approval_id` 幂等 |
 | G-6 | 意图级高风险主场景 | 要让“停机 3 号”走 HITL | Day 15 D-3 已闭合 `device_control`（模拟）；`threshold_change` 仍只拦停 |
 | G-7 | 评测无法人工批准；高风险 case 会 interrupt | 评测加入高风险调用 | 需自动批准桩；当前不跑高风险 evals |
-| G-8 | 无 TTL/清理，pending 永久留在 `MemorySaver` | 线程长期不确认 | 记录，Phase 9/10；冒烟清理脚本只清 run/memory |
-| G-9 | 404/409 是枚举口 | 把它当安全边界前 | 与 G-1 一起处理；不声称鉴权 |
+| G-8 | 无 TTL/清理；checkpoint 写入 `checkpoints/checkpoint_blobs/checkpoint_writes` 后永久保留（旧 `MemorySaver` 同理） | 线程长期不确认 | 记录，Phase 9/10；冒烟清理脚本只清 run/memory，不清 checkpoint |
+| G-9 | 404/409 是枚举口；M-9 后 404 通常只表示该 thread 从未写 checkpoint（不再等价于重启丢会话；DB 故障另见 5xx） | 把它当安全边界前 | 与 G-1 一起处理；不声称鉴权 |
 | G-10 | 模拟工具不是真实控制 | 接真实设备时 | clearly labeled mock；不写库、不下发指令 |
 | G-11 | 同轮多条 blocked 只批第一条 | 模型一次提多条高风险调用 | 其余不执行、不重试；先拆请求 |
 | G-12 | LangGraph 版本耦合（1.2.15 resume/整节点重跑） | 升级 LangGraph 时 | N-9 回归测试会红；升级前重看 |
@@ -992,6 +1038,8 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 | G-16 | 匿名无长期记忆（no-op） | 匿名用户期望记忆 | 设计决定；不建 anonymous 共享桶 |
 | G-17 | 记忆应用层已缓解但非生产级 | 真实用户反馈“记住了但没按我说的做” | Plan C 结构化注入；CS1 `0826` 单样本、依赖模型 |
 | O-1 | 可观测性中等版：4 类事件；完整 8 类/审批事件/保留策略/查询鉴权未做 | 需要完整因果链/合规审计 | 4 类已实现；其余未做 |
+
+M-9 另登记十项实施风险（M9-1..M9-10：双驱动 DSN、Windows Proactor、setup/Alembic 双轨、池生命周期、404 语义、checkpoint 表增长、HITL 跨实例并发、序列化/升级、测试双轨、数据安全/运维），详见 [docs/postgres-checkpointer-design.md](docs/postgres-checkpointer-design.md) §10；其中与既有缺口重叠的是 G-3/G-4/G-5/G-8/G-9/G-12。
 
 ### 冒烟后清理（下次冒烟前）
 
@@ -1003,7 +1051,7 @@ PYTHONPATH=. python scripts/clean_smoke_data.py \
   --user-id <smoke-user>
 ```
 
-脚本只删显式传入的 ID：先按 `run_id` 删 `agent_events`，再删 `agent_runs`，最后按 `user_id` 删 `user_memory`。Day 15 的 smoke 已清掉 **6 runs / 15 events / `eval-user-cs1` 1 行**。
+脚本只删显式传入的 ID：先按 `run_id` 删 `agent_events`，再删 `agent_runs`，最后按 `user_id` 删 `user_memory`。Day 15 的 smoke 已清掉 **6 runs / 15 events / `eval-user-cs1` 1 行**。**M-9 后 checkpoint 行不在这个脚本的清理范围内**：需要时用 `AsyncPostgresSaver.adelete_thread(thread_id)` 或按显式 `thread_id` 手工清 `checkpoints/checkpoint_blobs/checkpoint_writes`。
 
 ### 开发约定（两条，人与 AI 都守）
 
@@ -1024,9 +1072,9 @@ PYTHONPATH=. python scripts/clean_smoke_data.py \
 python -m pytest -v
 ```
 
-最近一次**全绿**全量运行（2026-10-24，PostgreSQL 可用）：**513 passed, 0 failed, 0 skipped**。其中 Day 14 相关 48 条；Day 15 新增/更新了 `test_trace_store` 4、`test_trace_emit` 6、`test_api_observability` 15、`test_observability_integration` 2，`test_hitl` 36→40；其余为既有回归。（Day 12 时各文件实测：业务/API 基线 99、Day 4 地基 20、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 34、Day 8 超时 6、Day 9 跨轮记忆 8、Day 10 跨轮隔离 2、Day 10 意图提示词守卫 3、Day 11 API 端点 19、**Day 12 RAG 95**；该结果已实际验证，仅代表本次运行。）
+最近一次**全绿**全量运行（2026-10-24，PostgreSQL 可用）：**516 passed, 0 failed, 0 skipped**。其中 Day 14 相关 48 条；Day 15 新增/更新了 `test_trace_store` 4、`test_trace_emit` 6、`test_api_observability` 15、`test_observability_integration` 2，`test_hitl` 36→40；M-9 新增 `test_postgres_checkpointer` 3 条（历史跨实例恢复 / HITL pending 跨实例 / lifespan 安装与恢复 holder），其余为既有回归。**70+ 既有用例继续用 `MemorySaver`，不连 checkpoint 库**；3 条专项测试需要 PostgreSQL。（Day 12 时各文件实测：业务/API 基线 99、Day 4 地基 20、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 34、Day 8 超时 6、Day 9 跨轮记忆 8、Day 10 跨轮隔离 2、Day 10 意图提示词守卫 3、Day 11 API 端点 19、**Day 12 RAG 95**；该结果已实际验证，仅代表本次运行。）
 
-环境受限阶段（PostgreSQL 未启动）的过程记录：改前 259 passed / 133 errors → 改后 295 passed / 133 errors；133 个 error 全部是 `test_engine` fixture 连不上本地 PG，不是断言失败。恢复 PG 后 133 个 DB 用例全部通过；Day 13 最终 432 全绿，Day 14 方案 A 时 475 全绿，方案 C 后 481 全绿，Day 15 后 **513 全绿**。**Day 13 四条核心断言单列**：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（`_execute_tool_call` 六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（10 条 OpenAPI 路由逐条）。Day 14 另加：`test_turn_start_resets_...` 的 `user_id` 不重置断言、`test_high_risk_intents_...` 的 7 工具精确集、`test_registry_generates_openai_tool_schemas` 对 `recall_preference` 全可选参数的显式例外，以及合并级 `test_graph_injects_state_user_id_into_memory_tool`。
+环境受限阶段（PostgreSQL 未启动）的过程记录：改前 259 passed / 133 errors → 改后 295 passed / 133 errors；133 个 error 全部是 `test_engine` fixture 连不上本地 PG，不是断言失败。恢复 PG 后 133 个 DB 用例全部通过；Day 13 最终 432 全绿，Day 14 方案 A 时 475 全绿，方案 C 后 481 全绿，Day 15 后 513 全绿，**M-9 后 516 全绿**。**Day 13 四条核心断言单列**：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（`_execute_tool_call` 六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（10 条 OpenAPI 路由逐条）。Day 14 另加：`test_turn_start_resets_...` 的 `user_id` 不重置断言、`test_high_risk_intents_...` 的 7 工具精确集、`test_registry_generates_openai_tool_schemas` 对 `recall_preference` 全可选参数的显式例外，以及合并级 `test_graph_injects_state_user_id_into_memory_tool`。
 
 `evals/`（真机评测）**不在 pytest 计数里**：`runner.py` 不匹配 `test_*.py`，pytest 根本不收集它——该计数在加入 `evals/` 前后完全一致，这条本身就是"评测默认不进 pytest"落实了的证据。要跑评测得显式 `python -m evals.runner`，并且它花的钱不可复现。**Day 13 新增高风险模拟工具、Day 14 又新增两个记忆 Tool，按 R8 旧 CSVs 不能再直接当基线。** Day 14 的跨会话 CS1 已加入 `cases.yaml`，真实运行会写 `user_memory`，必须显式 `--allow-db-writes` 并清理/更换运行级 user。CSV 现在 **34 列**（新增 `cross_session_verdict/cross_session_detail`）；主 agent 独立 `--self-check` exit 0，`--audit-columns` 通过。CS1 对照：方案 A 及之前（glm-4.6v 三次 + glm-5.3 一次）**均未闭环**；**方案 C（结构化注入）`0826` 一次通过**——`glm-4.6v`、`form_gate=0`、`verdict=1`、`long_term_memory count=1`、答案关键词/顺序/cue 全真、9 次调用。结论是 **G-17 已缓解（仍为单样本、非生产级）**；失败与成功基线 CSV 见 `evals/results/baseline-2026102*.csv`，未 push。
 
@@ -1039,10 +1087,10 @@ python -m pytest -v
 
 ```
 app/
-├── main.py              # FastAPI 应用工厂：装配路由与异常处理器
+├── main.py              # FastAPI 应用工厂：装配路由、异常处理器与 M-9 lifespan（PostgresSaver 装配/关闭）
 ├── api/
 │   ├── health.py        # /health 路由
-│   ├── deps.py          # get_db 注入、page/page_size → skip/limit 转换、history limit 校验、Agent 图组合根（MemorySaver 单例 + 懒构图 + observability_factory）
+│   ├── deps.py          # get_db 注入、page/page_size → skip/limit 转换、history limit 校验、Agent 图组合根（checkpointer holder 默认 MemorySaver + 懒构图 + observability_factory + M-9 set/reset）
 │   ├── error_handlers.py# NotFoundError → 404、LLMConfigError → 503、未预期异常 → 500 固定文案
 │   └── routes/
 │       ├── __init__.py  # /api/v1 聚合路由
@@ -1066,7 +1114,8 @@ app/
 │   ├── embedding.py     # Embedder 抽象 + StubEmbedder（零网络）+ ZhipuEmbedder（embedding-3, 1024 维，fail-closed）
 │   └── retriever.py     # Retriever 可替换接口 + InMemoryRetriever（余弦 + 过滤下推；未知过滤键直接 raise）
 ├── core/
-│   ├── config.py        # Pydantic Settings（读取 .env）
+│   ├── config.py        # Pydantic Settings（读取 .env）；M-9 加 psycopg3 的 postgres_conninfo / test_postgres_conninfo
+│   ├── checkpointer.py  # Day 16 M-9：AsyncConnectionPool + AsyncPostgresSaver + setup()；Windows Proactor 守卫
 │   ├── llm.py           # get_llm()：唯一客户端初始化点；ChatResult/chat_meta + ToolCallResult 的 token/finish_reason
 │   ├── database.py      # SQLAlchemy 异步引擎配置
 │   ├── enums.py         # DeviceStatus / AlarmSeverity / WorkOrderStatus / Priority
@@ -1110,11 +1159,13 @@ alembic/
 └── versions/            # initial_schema → 枚举 CHECK 约束/server_default → 复合索引 6de0ed8a7bba
                          # → Day 14 user_memory：c7a4e2f91b03
                          # → Day 15 agent_runs/agent_events：d8b1f3a72c40
+                         # （M-9 checkpoint 四表不在这里，由 AsyncPostgresSaver.setup() 管理）
 
 scripts/
 ├── init_data.py         # 模拟数据初始化
+├── run_server.py        # Day 16 M-9：Windows 设 policy + 自定义 uvicorn Selector loop factory（生产入口）
 ├── ensure_test_db.py    # 幂等创建测试库（配合安全护栏）
-└── clean_smoke_data.py  # 按显式 thread_id/user_id 清理冒烟 run/event/记忆行
+└── clean_smoke_data.py  # 按显式 thread_id/user_id 清理冒烟 run/event/记忆行（不含 checkpoint）
 
 tests/
 ├── conftest.py          # pytest 夹具（安全护栏 + 测试库供给 + api_client）
@@ -1153,6 +1204,7 @@ tests/
 ├── test_trace_emit.py            # Day 15：节点打点与 ChatResult/token None（6 例）
 ├── test_api_observability.py     # Day 15：run 列表/详情/边界/fail-open/HITL两段（15 例）
 ├── test_observability_integration.py # Day 15：D-3 + 可观测性合并级 HTTP 验收（2 例）
+├── test_postgres_checkpointer.py # Day 16 M-9：跨实例 history / HITL pending / lifespan 装配（3 例，需要 PostgreSQL）
 ├── test_llm_timeout.py           # Day 8：本地慢服务器证超时与重试次数（6 例）
 └── test_error_handlers.py        # 异常翻译与凭据不泄露（7 例）
 
@@ -1171,9 +1223,10 @@ docs/                             # 设计文档（各份的"设计 / 实测回�
 │                                 # Q6 裁定 B（answer_status 与 history_status 改名区分）；Step 2 已按清单落地
 ├── rag-design.md                 # Day 12：语料与问答对 / A 案切块 / 嵌入与检索接口 / 层 1 评测与两口径 / §12 十一轮裁定 / §14 1C 设计与冒烟
 ├── hitl-design.md                # Day 13：N-9 证伪 / 模拟工具契约 / payload / resume / 状态机 / HTTP / answer_status / N-7 三案 / 裁定与实现记录
+├── postgres-checkpointer-design.md # Day 16 M-9：方案 A / setup 与 Alembic 双轨 / lifespan 池 / 404 语义 / 桩测 / M9-1..M9-10 风险 / 真机预算
 ├── interview-notes.md            # Day 16：5 段面试话术（问题→发现→修法→证据）
 └── longterm-memory-design.md     # Day 14：user_id 数据流 / user_memory 契约 / 两个偏好 Tool / 方案 C 自动召回与结构化注入 / 跨会话评测 / 已知缺口
-                                  # 八份之间按小节互相引用，改编号必须同步改其余七份
+                                  # 各设计文档之间按小节互相引用，改编号必须同步改其余文档
 
 evals/                            # 真机评测：**默认不进 pytest**，跑一次要花几十次模型调用
 ├── cases.yaml                    # 25 条：baseline 10 + gate_probe 6 + 属性探针 4 + 跨轮 T1–T4 + Day 14 CS1
@@ -1191,6 +1244,7 @@ evals/                            # 真机评测：**默认不进 pytest**，跑
                                   # + Day 15 真机冒烟：day15-smoke-20261024.json（10 次调用，D-3 + runs/events）
                                   # 各份列不完全一致（早期文件没有 Day 10 的 6 列，更没有 1C 的 6 列 rag_* 与 Day 14 的 2 列跨会话），别直接拼接
 
+requirements.txt         # 新增 langgraph-checkpoint-postgres / psycopg[binary] / psycopg-pool（M-9 单列）
 docker-compose.yml       # PostgreSQL 容器
 alembic.ini              # Alembic 配置
 pytest.ini               # asyncio_mode=auto，夹具/测试事件循环 scope=session

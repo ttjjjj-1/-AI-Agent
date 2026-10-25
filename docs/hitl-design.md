@@ -1,5 +1,9 @@
 # Day 13：Phase 8 HITL 设计与 Step 2 实现
 
+> **Day 16 M-9 更新**：生产 checkpointer 已切到 `AsyncPostgresSaver`；HITL pending
+> 由 PostgreSQL 持久化（桩测覆盖跨 saver 实例的 `approval_id/call_id` 不丢；真实两进程待预算）。
+> 测试默认仍 `MemorySaver`。详见 [docs/postgres-checkpointer-design.md](postgres-checkpointer-design.md)。
+
 > **Day 15 更新（2026-10-24）**：D-3 已实现——HITL 图新增 `propose_control`
 > 与 `route_after_risk_check_hitl`，`device_control` 走“提案→pending→确认→模拟执行”；
 > `threshold_change` 仍只拦停。下文“D-3 本批不改 / 意图级不可执行”保留为 Day 13 时点。

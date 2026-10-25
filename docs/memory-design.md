@@ -1,5 +1,10 @@
 # Agent 记忆设计（Day 9 Step 3）
 
+> **Day 16 M-9 更新**：生产 checkpointer 已从 `MemorySaver` 切换为 `AsyncPostgresSaver`
+> （官方 `langgraph-checkpoint-postgres`）；测试默认仍 `MemorySaver`。下文 §2 的
+> “进程内足够 / 持久化等 T2”是 Day 9 时点，现行方案见
+> [docs/postgres-checkpointer-design.md](postgres-checkpointer-design.md)。
+
 **状态：设计，零代码改动。** 本文只锁定决策与契约，实施另开步骤（含逐条差异核验清单，见 §7）。实施日**改前基线：253 passed**——本文不写"零改动"型预测，只写"改后按 §7 清单逐条核对"。
 
 范围约束：不动 `AgentState`（本步只设计）、不写实现、不引入新后端、不接 HTTP 端点。

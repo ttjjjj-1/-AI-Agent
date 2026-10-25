@@ -66,6 +66,27 @@ HistoryLimit = Annotated[int, Query(ge=1, le=MAX_HISTORY_LIMIT)]
 _agent_saver = MemorySaver()
 
 
+def set_agent_checkpointer(checkpointer: object) -> None:
+    """生产 lifespan 用 PostgresSaver 替换默认 MemorySaver，并清掉旧构图缓存。
+
+    默认 MemorySaver 是**测试/直接构图**的双轨基线：70+ 既有用例继续用它，不连库。
+    生产 uvicorn 的 lifespan 在接收请求前调用本函数；若 lifespan 没跑（ASGI 测试
+    直接 ainvoke），图仍用内存 checkpointer。
+    """
+    global _agent_saver
+    _agent_saver = checkpointer
+    get_agent_graph.cache_clear()
+
+
+def reset_agent_checkpointer() -> None:
+    """lifespan 退出时恢复测试默认值，避免关闭后的池被后续直接构图引用。"""
+    set_agent_checkpointer(MemorySaver())
+
+
+def get_agent_checkpointer() -> object:
+    return _agent_saver
+
+
 # --- RAG 检索装配（Day 12 Step 1C；design §14.3） ----------------------------
 #
 # 建索引要 await（编码整份语料），所以不能像 get_agent_graph 那样做成 @lru_cache 的

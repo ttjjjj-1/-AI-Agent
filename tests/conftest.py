@@ -1,4 +1,11 @@
+import asyncio
+import sys
 from collections.abc import AsyncGenerator
+
+# M-9：psycopg3 的异步连接不支持 Windows 默认 ProactorEventLoop。
+# 在 pytest-asyncio 创建 session 级 loop 之前切到 Selector；既有的 asyncpg 用例同样可用。
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
