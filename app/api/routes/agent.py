@@ -20,10 +20,13 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, status
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.graph import resume_agent
 from app.agent.state import new_agent_state, this_turn
-from app.api.deps import AgentGraph
+from app.api.deps import AgentGraph, DbSession
 from app.core.exceptions import NotFoundError
 from app.observability.trace_store import InMemoryTrace, TraceEvent, use_trace
 from app.schemas.agent import (
@@ -38,6 +41,40 @@ from app.services import observability_service
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/agent", tags=["agent"])
+
+# G-3：锁竞争与"没有 pending"/"approval_id 不匹配"必须可区分。
+LOCK_CONTENTION_CODE = "confirmation_in_progress"
+
+
+def _requires_thread_lock(graph: AgentGraph) -> bool:
+    """只有生产 AsyncPostgresSaver 才走 DB 锁；MemorySaver/fake 保持 no-op。"""
+    return isinstance(getattr(graph, "checkpointer", None), AsyncPostgresSaver)
+
+
+async def _acquire_thread_lock(db: AsyncSession, thread_id: str) -> bool:
+    """在当前事务里尝试拿 thread 级 advisory xact lock。
+
+    `pg_try_` 立即返回：拿不到就 409，不排队等 LLM 时长。锁随事务 commit/rollback
+    自动释放，不依赖显式 unlock，也不会随连接回池泄漏。
+    """
+    result = await db.execute(
+        text(
+            "SELECT pg_try_advisory_xact_lock("
+            "hashtextextended(:thread_id, 0))"
+        ),
+        {"thread_id": thread_id},
+    )
+    return bool(result.scalar_one())
+
+
+def _lock_conflict() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": LOCK_CONTENTION_CODE,
+            "message": "该会话正在处理另一个确认，请稍后重试",
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -210,8 +247,7 @@ async def chat(request: AgentChatRequest, graph: AgentGraph) -> AgentChatRespons
     return _response(thread_id, out)
 
 
-@router.post("/confirm", response_model=AgentChatResponse)
-async def confirm(
+async def _confirm_core(
     request: AgentConfirmRequest, graph: AgentGraph
 ) -> AgentChatResponse:
     snapshot = await _snapshot_or_404(graph, request.thread_id)
@@ -244,8 +280,9 @@ async def confirm(
     return _response(request.thread_id, out)
 
 
-@router.post("/cancel", response_model=AgentChatResponse)
-async def cancel(request: AgentCancelRequest, graph: AgentGraph) -> AgentChatResponse:
+async def _cancel_core(
+    request: AgentCancelRequest, graph: AgentGraph
+) -> AgentChatResponse:
     snapshot = await _snapshot_or_404(graph, request.thread_id)
     interrupts = _interrupts(snapshot)
     if not interrupts:
@@ -274,3 +311,28 @@ async def cancel(request: AgentCancelRequest, graph: AgentGraph) -> AgentChatRes
     if _interrupts(snapshot):
         raise RuntimeError("恢复后仍有待确认操作：每轮最多一个 interrupt 的设计被破坏")
     return _response(request.thread_id, out)
+
+
+@router.post("/confirm", response_model=AgentChatResponse)
+async def confirm(
+    request: AgentConfirmRequest, graph: AgentGraph, db: DbSession
+) -> AgentChatResponse:
+    if not _requires_thread_lock(graph):
+        return await _confirm_core(request, graph)
+    async with db.begin():
+        if not await _acquire_thread_lock(db, request.thread_id):
+            raise _lock_conflict()
+        # 拿锁后由 core 重新读 snapshot/pending；不能先读再锁。
+        return await _confirm_core(request, graph)
+
+
+@router.post("/cancel", response_model=AgentChatResponse)
+async def cancel(
+    request: AgentCancelRequest, graph: AgentGraph, db: DbSession
+) -> AgentChatResponse:
+    if not _requires_thread_lock(graph):
+        return await _cancel_core(request, graph)
+    async with db.begin():
+        if not await _acquire_thread_lock(db, request.thread_id):
+            raise _lock_conflict()
+        return await _cancel_core(request, graph)

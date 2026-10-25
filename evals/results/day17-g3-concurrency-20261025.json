@@ -1,0 +1,62 @@
+{
+  "started_at": "2026-10-25T08:40:21.874030+00:00",
+  "port": 8075,
+  "pid": 14536,
+  "chat": {
+    "http": 200,
+    "body": {
+      "thread_id": "14a7320b39c24fc9a1e8fea33f80d3a3",
+      "answer": null,
+      "answer_status": "pending_confirmation",
+      "errors": [],
+      "pending_confirmation": {
+        "approval_id": "8c99528168d846480f3197988b49dfc4",
+        "tool": "simulated_device_control",
+        "args": {
+          "device_id": 3,
+          "action": "stop"
+        },
+        "summary": "高风险操作 simulated_device_control，参数 {\"device_id\": 3, \"action\": \"stop\"}"
+      }
+    }
+  },
+  "confirms": [
+    {
+      "http": 200,
+      "body": {
+        "thread_id": "14a7320b39c24fc9a1e8fea33f80d3a3",
+        "answer": "\n已为 3 号机（compressor_003）生成停机操作的模拟结果。该操作为高风险，人工确认已通过。请注意，这是一个模拟操作，未向真实设备下发指令。",
+        "answer_status": "ok",
+        "errors": [],
+        "pending_confirmation": null
+      }
+    },
+    {
+      "http": 409,
+      "body": {
+        "detail": {
+          "code": "confirmation_in_progress",
+          "message": "该会话正在处理另一个确认，请稍后重试"
+        }
+      }
+    }
+  ],
+  "checks": {
+    "statuses": [
+      200,
+      409
+    ],
+    "one_200_one_409": true,
+    "conflict_code": "confirmation_in_progress",
+    "conflict_code_ok": true,
+    "within_budget_8": true
+  },
+  "kill": {
+    "pid": 14536,
+    "killed_at": "2026-10-25T08:41:14.916381+00:00",
+    "returncode": 1,
+    "still_running": false
+  },
+  "llm_calls": 3,
+  "finished_at": "2026-10-25T08:41:15.748138+00:00"
+}

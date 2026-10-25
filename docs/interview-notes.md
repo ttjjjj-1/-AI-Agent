@@ -41,5 +41,5 @@
 
 - **问题**：业务数据用 SQLAlchemy + asyncpg，checkpoint 又用 PostgresSaver + psycopg3；为什么不共用一套池、一套表？
 - **发现**：checkpoint 的 `checkpoints / checkpoint_writes / checkpoint_blobs`、序列化格式和 `checkpoint_migrations` 是 LangGraph 的内部契约；业务表（设备、告警、工单、run）是我们的领域契约。把 checkpoint 抄进 Alembic 等于维护第二份 schema，LangGraph 一升级就漂移；两个驱动只是同一个 PostgreSQL 的两种访问栈，不是两个数据库。
-- **修法**：生产用官方 `AsyncPostgresSaver`，lifespan 管 psycopg 池和 `setup()`；业务表继续 Alembic；测试默认 `MemorySaver`，只有 4 条专项测试连 checkpoint 库；不引入 Redis。
-- **证据**：517 passed；真实两进程 8 次调用，第二轮“那台机器”解析成 3 号机；HITL 真机 resume 因 8/8 预算未跑，桩测覆盖 pending。
+- **修法**：生产用官方 `AsyncPostgresSaver`，lifespan 管 psycopg 池和 `setup()`；业务表继续 Alembic；测试默认 `MemorySaver`，8 条专项测试连 checkpoint 库（4 M-9 + 4 G-9）；不引入 Redis。
+- **证据**：524 passed；真实两进程 8 次调用，第二轮“那台机器”解析成 3 号机；HITL 真机 resume 因 8/8 预算未跑，桩测覆盖 pending；Day 17 并发 confirm 一 200 一 409 `confirmation_in_progress`。

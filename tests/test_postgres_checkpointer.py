@@ -18,15 +18,18 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import MemorySaver
 
 import app.main as main_module
 from app.agent.graph import build_agent_graph
 from app.agent.state import new_agent_state
 from app.api import deps
+from app.api.deps import get_agent_graph
 from app.core import checkpointer as checkpointer_module
 from app.core.checkpointer import postgres_checkpointer_lifespan
 from app.core.config import get_settings
+from app.main import app as fastapi_app
 from tests._llm_stub import StubLLM, text, tool_calls
 
 settings = get_settings()
@@ -176,3 +179,153 @@ def test_reject_proactor_loop_error_mentions_run_server(monkeypatch) -> None:
             checkpointer_module._reject_proactor_loop()
     finally:
         proactor.close()
+
+
+def _install_graph(graph: Any) -> None:
+    fastapi_app.dependency_overrides[get_agent_graph] = lambda: graph
+
+
+async def test_http_unknown_thread_chat_404_and_no_checkpoint(
+    test_schema: None, api_client: AsyncClient
+) -> None:
+    """O-2 核心：真实 PostgresSaver 下，未知 thread 不会实化空 checkpoint。"""
+    thread_id = uuid4().hex
+    async with postgres_checkpointer_lifespan(settings.test_postgres_conninfo) as saver:
+        graph = build_agent_graph(
+            llm=StubLLM([]),
+            session_factory=ForbiddenSessionFactory(),
+            checkpointer=saver,
+        )
+        _install_graph(graph)
+        try:
+            response = await api_client.post(
+                "/api/v1/agent/chat",
+                json={"message": "3 号机怎么样", "thread_id": thread_id},
+            )
+
+            assert response.status_code == 404
+            assert response.json() == {"detail": f"Session not found: {thread_id}"}
+            assert await saver.aget_tuple(_cfg(thread_id)) is None
+        finally:
+            fastapi_app.dependency_overrides.pop(get_agent_graph, None)
+            await saver.adelete_thread(thread_id)
+
+
+async def test_http_known_thread_200_then_no_pending_409_then_delete_404(
+    test_schema: None, api_client: AsyncClient
+) -> None:
+    """正向控制 + adelete_thread：404 有区分力，不是“路由永远 404”。"""
+    async with postgres_checkpointer_lifespan(settings.test_postgres_conninfo) as saver:
+        graph = build_agent_graph(
+            llm=StubLLM(
+                [
+                    json.dumps({"intent": "unknown", "device_id": None}),
+                    text("结论。"),
+                ]
+            ),
+            session_factory=ForbiddenSessionFactory(),
+            checkpointer=saver,
+        )
+        _install_graph(graph)
+        thread_id = uuid4().hex
+        try:
+            chat = await api_client.post(
+                "/api/v1/agent/chat", json={"message": "你好"}
+            )
+            assert chat.status_code == 200
+            thread_id = chat.json()["thread_id"]
+
+            no_pending = await api_client.post(
+                "/api/v1/agent/confirm",
+                json={
+                    "thread_id": thread_id,
+                    "approval_id": "0" * 32,
+                    "approved": True,
+                },
+            )
+            assert no_pending.status_code == 409
+            assert "没有待确认" in no_pending.json()["detail"]
+
+            await saver.adelete_thread(thread_id)
+            after_delete = await api_client.post(
+                "/api/v1/agent/confirm",
+                json={
+                    "thread_id": thread_id,
+                    "approval_id": "0" * 32,
+                    "approved": True,
+                },
+            )
+            assert after_delete.status_code == 404
+        finally:
+            fastapi_app.dependency_overrides.pop(get_agent_graph, None)
+            await saver.adelete_thread(thread_id)
+
+
+async def test_http_unknown_thread_confirm_and_cancel_404(
+    test_schema: None, api_client: AsyncClient
+) -> None:
+    thread_id = uuid4().hex
+    async with postgres_checkpointer_lifespan(settings.test_postgres_conninfo) as saver:
+        graph = build_agent_graph(
+            llm=StubLLM([]),
+            session_factory=ForbiddenSessionFactory(),
+            checkpointer=saver,
+        )
+        _install_graph(graph)
+        try:
+            confirm = await api_client.post(
+                "/api/v1/agent/confirm",
+                json={
+                    "thread_id": thread_id,
+                    "approval_id": "0" * 32,
+                    "approved": True,
+                },
+            )
+            cancel = await api_client.post(
+                "/api/v1/agent/cancel",
+                json={"thread_id": thread_id, "approval_id": "0" * 32},
+            )
+
+            assert confirm.status_code == 404
+            assert cancel.status_code == 404
+            assert await saver.aget_tuple(_cfg(thread_id)) is None
+        finally:
+            fastapi_app.dependency_overrides.pop(get_agent_graph, None)
+            await saver.adelete_thread(thread_id)
+
+
+async def test_http_checkpoint_db_failure_returns_500_not_404(
+    test_schema: None, api_client: AsyncClient
+) -> None:
+    """存储层不可用是 500，不是 404；不能把“查不了”伪装成“会话不存在”。"""
+    thread_id = uuid4().hex
+    async with postgres_checkpointer_lifespan(settings.test_postgres_conninfo) as saver:
+        graph = build_agent_graph(
+            llm=StubLLM([]),
+            session_factory=ForbiddenSessionFactory(),
+            checkpointer=saver,
+        )
+        _install_graph(graph)
+        try:
+            # 关闭 saver 的池，模拟 checkpoint 库不可用；锁仍走 api_client 的测试库。
+            await saver.conn.close()
+            # generic exception handler 会返回 500；ASGITransport 默认会先抛异常。
+            async with AsyncClient(
+                transport=ASGITransport(
+                    app=fastapi_app, raise_app_exceptions=False
+                ),
+                base_url="http://test",
+            ) as client:
+                response = await client.post(
+                    "/api/v1/agent/confirm",
+                    json={
+                        "thread_id": thread_id,
+                        "approval_id": "0" * 32,
+                        "approved": True,
+                    },
+                )
+
+            assert response.status_code == 500
+            assert response.json() == {"detail": "Internal server error"}
+        finally:
+            fastapi_app.dependency_overrides.pop(get_agent_graph, None)

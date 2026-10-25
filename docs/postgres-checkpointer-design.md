@@ -1,6 +1,6 @@
 # M-9：生产 Checkpointer 持久化设计（PostgresSaver）
 
-**状态：Day 16 M-9 代码已落地；专项桩测 4 passed、全量 517 passed；真实两进程 uvicorn 重启验证已于 2026-10-25 通过（8 次调用，PID 5760/24544；HITL 跨重启真机未跑，预算已用满）。**
+**状态：Day 16 M-9 代码已落地；Day 17 补 G-3 并发确认锁与 G-9 存储层错误矩阵。专项测试 8 passed（4 条 M-9 + 4 条 G-9）、全量 524 passed；真实两进程 uvicorn 重启验证已于 2026-10-25 通过（8 次调用，PID 5760/24544；HITL 跨重启真机未跑，预算已用满）；G-3 并发 confirm 真机冒烟一 200 一 409（PID 14536，3 次调用）。**
 
 本文只回答一件事：**把 LangGraph 的 checkpoint 从进程内 `MemorySaver` 换成 PostgreSQL 持久化，同时不拖慢 70+ 既有测试。** 决策是方案 A：官方 `langgraph-checkpoint-postgres` + `psycopg3` + `AsyncPostgresSaver`。生产由 FastAPI lifespan 装配，测试默认仍是 `MemorySaver`。
 
@@ -21,7 +21,7 @@
 | Windows 怎么启动 | `python scripts/run_server.py`；直接 `uvicorn app.main:app` 会在 lifespan 启动时被守卫拒绝（`RuntimeError`），绕过守卫才会超时 |
 | 真机重启验证 | **已通过（2026-10-25）**：两进程、8 次调用；第二轮 HTTP 200 且答案含“3号机”；HITL 跨重启真机未跑（8/8 预算），桩测覆盖 pending 跨实例 |
 
-**不在本文范围**：Redis、checkpoint TTL/归档、多 worker 会话锁、exactly-once、真实设备控制、鉴权。这些仍是 G-3/G-5/G-8/G-9 等既有缺口，M-9 没有顺手扩大范围。
+**不在本文范围**：Redis、checkpoint TTL/归档、chat 路径的会话锁、exactly-once、真实设备控制、鉴权。G-3 的 confirm/cancel 并发已由 Day 17 的事务级 advisory lock 处理（见 §8.4），chat+confirm 竞态另登记为 G3-5；G-5/G-8 与鉴权仍是既有缺口，M-9 没有顺手扩大范围。
 
 ---
 
@@ -203,7 +203,7 @@ if not snapshot.values:
 
 > `thread_id` 合法但**从未写入过 checkpoint** → 404；进程重启前已成功跑过的 thread 会恢复，不再因重启而 404（桩测 + 真实两进程验证）。
 
-客户端不能再把 404 当成“进程重启了”的同义词。404 仍是一个枚举信号（G-9），不是鉴权边界；`thread_id` 在无鉴权阶段仍是访问凭据。
+客户端不能再把 404 当成“进程重启了”的同义词。404 仍是一个枚举信号；**Day 17 已用真实 PostgresSaver HTTP 矩阵钉住 404/409/500 语义（G-9/O-2 闭合，见 §8.4）**。它不是鉴权边界；`thread_id` 在无鉴权阶段仍是访问凭据。
 
 另一个容易混淆的点：`GET /api/v1/agent/threads/{thread_id}/runs` 的“未知 thread 返回空列表”**没有变**。它查的是 `agent_runs`/`agent_events`，不是 checkpoint 表。一个 thread 可能能从 checkpoint 恢复，但 run 记录为空（例如观测写入失败 fail-open，或该轮未启用观测），这不是 404。
 
@@ -277,7 +277,8 @@ Linux/macOS 默认事件循环是 Selector/Epoll，`uvicorn app.main:app --reloa
 ### 8.2 全量
 
 - M-9 前：513 passed；
-- 新增 4 条后：**517 passed, 0 failed, 0 skipped**（2026-10-25 复跑，24.96s）；
+- M-9 新增 4 条后：**517 passed, 0 failed, 0 skipped**（2026-10-25 复跑，24.96s）；
+- Day 17 新增 7 条（`test_thread_lock` 3 + G-9 矩阵 4）后：**524 passed, 0 failed, 0 skipped**（2026-10-25）；
 - 70+ 既有用例继续 `MemorySaver`，不连 checkpoint 库；这是双轨的预期结果，不是遗漏。
 
 ### 8.3 桩测不能证明什么
@@ -290,6 +291,23 @@ Linux/macOS 默认事件循环是 Selector/Epoll，`uvicorn app.main:app --reloa
 - 真实模型下 HITL 的 `approval_id` 在 HTTP 响应丢失/重放时的行为。
 
 这些必须用真实两进程验证，见下节。
+
+### 8.4 Day 17 增补：G-3 并发锁与 G-9 存储层矩阵
+
+**G-3（部分闭合）**：`app/api/routes/agent.py` 在 checkpointer 是 `AsyncPostgresSaver` 时，于 confirm/cancel 的主体之前，用注入的 SQLAlchemy `AsyncSession` 在自己开启的事务里执行 `pg_try_advisory_xact_lock(hashtextextended(:thread_id, 0))`。选 xact 而非 session 锁，是为了让事务提交/回滚自动释放，避免池化连接把锁带走。抢锁失败返回 409 `{"code": "confirmation_in_progress", "message": "该会话正在处理另一个确认，请稍后重试"}`；既有 404/409 的 detail 形状不变。`MemorySaver`/假图路径不加锁，既有 DB-free 测试不受影响。启动时 `checkpointer.py` 断言 `database_url` 与 `postgres_conninfo` 的 host/port/database 一致，避免“锁在 A 库、checkpoint 在 B 库”。
+
+- `tests/test_thread_lock.py` 3 条：真实 PostgresSaver + 真实 ASGI；慢速 analysis 让并发 confirm 稳定一胜一败，断言 `[200, 409]`、409 code、模拟工具只执行一次、LLM 请求数 3；另两条钉同库断言的正/反例。
+- 真机冒烟：PID `14536`，thread `14a7320b39c24fc9a1e8fea33f80d3a3`，3 次调用；一 200（3 号机停机模拟结果）一 409 `confirmation_in_progress`；证据 `evals/results/day17-g3-concurrency-20261025.json`。
+- **仍未证**：多 uvicorn worker 的真实压测；`/chat` 与 confirm 的并发（G3-5）。
+
+**G-9 / O-2（已闭合，测试/文档层）**：`tests/test_postgres_checkpointer.py` 由 4 条增至 8 条，新增的真实 PostgresSaver HTTP 矩阵：
+
+1. 未知 thread 的 chat → 404，且 `saver.aget_tuple` 为 `None`（404 没有隐式建 checkpoint）；
+2. 正常 chat 200 → 无 pending 的 confirm 409 → `adelete_thread` 后 confirm 404（正控制 + 删除后 404）；
+3. 未知 thread 的 confirm/cancel 均 404，且无 checkpoint 写入；
+4. 关闭 checkpoint 池后 confirm → **500** `Internal server error`（不是 404）；用 `raise_app_exceptions=False` 让通用异常处理器返回固定文案。
+
+这些测试只证明当前 schema/驱动的 HTTP 契约；更换 checkpointer 或升级 checkpoint 包后需重跑。
 
 ---
 
@@ -331,12 +349,12 @@ Linux/macOS 默认事件循环是 Selector/Epoll，`uvicorn app.main:app --reloa
 | M9-4 | **池生命周期与容量**：min 1/max 5、默认 30 秒等待；启动 fail-closed；`AsyncPostgresSaver` 绑定创建时的事件循环，且内部 `asyncio.Lock` 串行化 checkpoint 操作 | 高并发、DB 慢、跨 loop 复用 saver、强制 kill | 池在 lifespan 内开/关；退出先 reset holder 再 close；未做压测与池指标 |
 | M9-5 | **404 语义变化**：重启后旧 thread 恢复、不再 404（桩测 + 真实两进程验证）；首次切换时旧 `MemorySaver` thread 仍 404；客户端若把 404 当“重启”会误判 | 客户端重试/新会话策略、监控告警 | README/API 说明改为“从未写 checkpoint 才 404”；404 仍不是鉴权 |
 | M9-6 | **checkpoint 表增长**：每轮写 `checkpoints`/`blobs`/`writes`，无 TTL、无归档、无清理端点 | 长期运行、线程不确认、备份变大、查询变慢 | 登记为 G-8；`adelete_thread()` 可用但未暴露；清理脚本只清 run/memory，不清 checkpoint |
-| M9-7 | **HITL 跨实例与并发**：pending 持久化不等于串行安全；两个 confirm 可能竞态；执行后、checkpoint 前崩溃可能重复 | 多客户端确认、多 worker、真实控制工具 | 保持单进程演示；G-3/G-5 未闭合；真实控制必须用 `approval_id` 幂等 |
+| M9-7 | **HITL 跨实例与并发**：pending 持久化不等于串行安全；执行后、checkpoint 前崩溃可能重复 | 多客户端确认、多 worker、真实控制工具 | Day 17 起 confirm/cancel 在 PostgresSaver 下用事务级 advisory lock 串行化（409 `confirmation_in_progress`）；`/chat` 不锁 → G3-5；G-5 未闭合，真实控制必须用 `approval_id` 幂等 |
 | M9-8 | **序列化与版本耦合**：state 值必须可被 saver 序列化；LangGraph/checkpoint 包升级会改 schema/格式；迁移只向前 | 引入自定义对象、升级依赖、回滚包版本 | state 只放 JSON 友好值；升级前备份/测试；G-12 仍适用 |
-| M9-9 | **测试双轨漂移**：70+ 用例继续 `MemorySaver`，生产独有的 pool/setup/Proactor/HTTP 重启路径只有 4 条专项测试，且其中 HITL 真实跨进程 resume 未跑 | 没有 PostgreSQL 的 CI、只跑逻辑测试、误以为全绿等于生产可用 | 4 条专项测试需 PG；普通轮真实两进程已验证；HITL 真机 resume 待下一次预算；不把桩测写成 HITL 重启已验证 |
+| M9-9 | **测试双轨漂移**：70+ 用例继续 `MemorySaver`，生产独有的 pool/setup/Proactor/HTTP 重启路径只有 8 条专项测试（4 M-9 + 4 G-9），且 HITL 真实跨进程 resume 未跑 | 没有 PostgreSQL 的 CI、只跑逻辑测试、误以为全绿等于生产可用 | 8 条专项测试需 PG；普通轮真实两进程已验证；HITL 真机 resume 待下一次预算；不把桩测写成 HITL 重启已验证 |
 | M9-10 | **数据安全/运维**：checkpoint 含用户原话、回答、工具参数与 pending 审批载荷；无加密、无 TTL、无访问控制；DSN 含凭据 | 合规、越权读取、备份泄露、DB 故障 | 与业务库同信任边界；不打印 DSN；鉴权/TTL/加密留待后续；备份与恢复演练包含四表 |
 
-**O-2（存储层 404 覆盖缺口）**：当前 404 证据分两层——`test_api_agent` 的 404 用 fake graph，不经过 PostgresSaver；真实两进程只证明“已存在 thread 重启后 200 + 指代恢复”。以下矩阵仍未测：未知 thread 在真实 PostgresSaver 下的 404、checkpoint 表被清空后的 404、DB 不可用时的 5xx/启动失败，以及这些响应的客户端可见差异。触发条件：客户端或监控把 404 当“从未存在/可重开”时，或更换 checkpointer/schema 时。当前处置：README/API 只声明“从未写 checkpoint 才 404”；补真实存储层 404 矩阵前，不把 fake graph 的 404 当生产证明。
+**O-2（存储层 404 覆盖缺口）：已闭合（Day 17）**。此前 404 证据分两层——`test_api_agent` 的 404 用 fake graph，不经过 PostgresSaver；真实两进程只证明“已存在 thread 重启后 200 + 指代恢复”。Day 17 在 `tests/test_postgres_checkpointer.py` 增加 4 条真实 PostgresSaver HTTP 用例：未知 thread → 404 且 `aget_tuple is None`；正常 200 → 无 pending 409 → `adelete_thread` 后 404；confirm/cancel 未知 thread 均 404；checkpoint 池关闭 → 500。**仍未覆盖**：DB 启动失败（lifespan fail-closed）的真实进程验证、其他 checkpointer/schema 的迁移后重跑；更换实现时必须重跑该矩阵。
 
 风险之间的关系：M9-3/M9-6/M9-10 是“持久化之后才显形”的运维问题；M9-4/M9-7 是“多进程/并发”问题；M9-1/M9-2/M9-9 是“本机与测试环境”问题；M9-5/M9-8 是“契约与升级”问题。
 
@@ -353,15 +371,18 @@ Linux/macOS 默认事件循环是 Selector/Epoll，`uvicorn app.main:app --reloa
 - [x] `scripts/run_server.py`：Windows policy + 自定义 uvicorn Selector loop factory 启动入口；
 - [x] `requirements.txt`：三条新依赖单列；
 - [x] `tests/conftest.py`：pytest 前切 Selector；
-- [x] `tests/test_postgres_checkpointer.py`：4 条专项测试；
-- [x] 全量 517 passed（2026-10-25）。
+- [x] `tests/test_postgres_checkpointer.py`：8 条专项测试（4 M-9 + 4 G-9）；
+- [x] `tests/test_thread_lock.py`：3 条（并发 confirm 一胜一 409 + 同库断言正反例）；
+- [x] 全量 524 passed（2026-10-25）；
+- [x] `database_url` / `postgres_conninfo` 同库启动断言（Day 17）。
 
 未完成（明确不声称）：
 
 - [x] 真实两进程 uvicorn 普通轮重启验证（2026-10-25，8 次调用，第二轮非 404）；
 - [ ] HITL pending 的真实跨进程 `Command(resume)`（8 次预算已用满；桩测覆盖 pending 跨实例）；
 - [ ] checkpoint TTL/归档/清理端点（G-8）；
-- [ ] 多 worker 会话锁与并发 confirm 的串行保证（G-3）；
+- [x] confirm/cancel 并发串行化（Day 17，事务级 advisory lock；真机一 200 一 409）；
+- [ ] chat 与 confirm 的并发串行化（G3-5，明确不声称）；
 - [ ] exactly-once（G-5）；
 - [ ] checkpoint 数据加密/访问控制/备份 runbook（M9-10）；
 - [ ] 池饱和度与 PostgreSQL 连接数的 Prometheus 指标。

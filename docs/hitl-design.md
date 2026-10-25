@@ -1,8 +1,15 @@
 # Day 13：Phase 8 HITL 设计与 Step 2 实现
 
+> **Day 17 G-3 更新（2026-10-25）**：生产 `AsyncPostgresSaver` 下 `confirm`/`cancel` 已用 PostgreSQL
+> 事务级 advisory lock（`pg_try_advisory_xact_lock(hashtextextended(thread_id, 0))`，经 SQLAlchemy
+> async session 在同一事务内持有）串行化同一 thread；抢锁失败立即返回 **409**
+> `{"code": "confirmation_in_progress", "message": "..."}`。G-3 因此**部分闭合**；
+> **`/chat` 仍不持锁**，chat 与 confirm 的竞态登记为 **G3-5**，本轮按裁定不修。
+> 全量 **524 passed**（3 条并发锁测试 + 4 条存储层 G-9 矩阵，其余为既有回归）。
+>
 > **Day 16 M-9 更新**：生产 checkpointer 已切到 `AsyncPostgresSaver`；HITL pending
 > 由 PostgreSQL 持久化（桩测覆盖跨 saver 实例的 `approval_id/call_id` 不丢；真实两进程普通轮已验证，HITL 真机 resume 待预算）。
-> **G-3 仍未闭合**：PostgresSaver 让多 worker 共享同一 checkpoint 库，但并发 confirm 仍可能都通过 pending 检查；多 worker 部署前必须加会话级锁/幂等/串行机制。
+> “并发 confirm 可能都通过 pending 检查”的旧结论保留为 Day 16 时点；Day 17 已由会话锁处理 confirm/cancel 路径。
 > 测试默认仍 `MemorySaver`。详见 [docs/postgres-checkpointer-design.md](postgres-checkpointer-design.md)。
 
 > **Day 15 更新（2026-10-24）**：D-3 已实现——HITL 图新增 `propose_control`
@@ -557,7 +564,7 @@ N-8 的 AST 守卫扫描 `app/agent/` 全部模块，断言：
 | approval_id 不匹配 | **409**，不恢复 |
 | 线程不存在 | **404**（沿用 Day 11 的 NotFoundError） |
 | 请求体不合法 | **422**（FastAPI/Pydantic） |
-| 会话级锁 | **不做**（N-4）；并发确认的竞态登记为已知缺口（§10） |
+| 会话级锁 | **Day 13 时不做**（N-4）；**Day 17 已加**：生产 PostgresSaver 下 confirm/cancel 用事务级 advisory lock，抢锁失败 **409** `confirmation_in_progress`；chat 不锁（G3-5） |
 | 鉴权 | **今天没有**；thread_id 就是批准凭据（N-6），见 §10 |
 | 取消 | 必须是 resume（`decision="cancel"`），不是 `aupdate_state` |
 
@@ -652,7 +659,7 @@ POST /confirm
   6. 返回正常 AgentChatResponse
 ```
 
-**不做会话级锁**：第 2–4 步不是原子的，两个并发 confirm 可能都通过检查。两个请求都恢复同一个线程时，行为不由本设计保证。登记为已知缺口，不假装 409 能当互斥锁。
+**会话级锁（Day 17 更新）**：第 2–4 步仍不是原子的。Day 17 起，生产 `AsyncPostgresSaver` 下在第 2 步之前用事务级 advisory lock 串行化同一 thread；并发 confirm 只有一个能进入 2–4，另一个立即 409 `confirmation_in_progress`。`/chat` 不持锁，chat+confirm 竞态仍登记为 G3-5。
 
 ---
 
@@ -716,7 +723,7 @@ H1 要加顶层字段 `pending_confirmation`，这行会红。**这是预期红�
 
 1. 取消必须是 `Command(resume={"decision": "cancel", ...})`，**不是** `aupdate_state`（§1/§4.3）；
 2. 都要校验 `approval_id`，没有 pending / 不匹配都 409；
-3. 都不做会话级锁；
+3. Day 17 起在 PostgresSaver 下都由事务级 advisory lock 串行化（chat 不锁，见 G3-5）；
 4. 都不做鉴权，thread_id 就是凭据（N-6）。
 
 内部 `HitlDecision.decision` 覆盖 `approve / reject / cancel`；B 的实现只是把 `cancel` 包装成一个显式 HTTP 端点，恢复路径与 confirm 共用。
@@ -729,10 +736,11 @@ H1 要加顶层字段 `pending_confirmation`，这行会红。**这是预期红�
 |---|---|---|---|
 | G-1 | **没有鉴权**：thread_id 从"会话凭据"升级为"高风险操作批准凭据"；拿到它的人就能批准 | 只有随机 uuid4 的不可猜测性，没有身份验证 | **真实部署前必须先有鉴权**（N-6）；Phase 9/10 |
 | G-2 | **没有"谁批的、批了什么、什么时候"的持久载体** | `approval` 只在 MemorySaver 的当前回合里；`operator/comment` 客户端自报、未验证、未落库 | 审计/合规需求出现时；Phase 9/10。当前不得声称 HITL 有审计 |
-| G-3 | **没有会话级锁** | 两个并发 confirm 可能都通过 pending 检查；409 不是互斥锁 | 多客户端同时确认同一 thread 时；N-4 明确不做 |
-| G-4 | **MemorySaver 不持久** | 进程重启丢 pending / history；多 worker 各持一份 | 部署到多进程/重启恢复时；Phase 9/10 |
+| G-3 | ~~没有会话级锁~~ | **部分闭合（Day 17）**：生产 `AsyncPostgresSaver` 下 confirm/cancel 用事务级 advisory lock 串行化，抢锁失败 409 `confirmation_in_progress`；`/chat` 仍不锁 | 多客户端同时确认同一 thread 已处理；chat+confirm 竞态见 G3-5 |
+| G3-5 | **chat 与 confirm/cancel 的竞态**：`/chat` 不持会话锁，chat 与 confirm 并发可能覆盖/交错 pending 状态 | 服务端不保证“先聊再批”的跨请求时序原子性 | 多客户端/多 worker 同时发 chat 与 confirm 时；多 worker 部署前需把 turn 级串行化统一到三条路径 |
+| G-4 | ~~MemorySaver 不持久~~ | **已闭合（M-9）**：生产 `AsyncPostgresSaver`，pending/history 跨进程恢复；测试默认仍 `MemorySaver` | 多进程/重启恢复已处理；多 worker 并发另见 G-3/G3-5 |
 | G-5 | **不是 exactly-once** | 工具执行后、checkpoint 提交前崩溃可能重复执行 | 接入真实控制工具前；必须用 approval_id 做幂等键 |
-| G-6 | **意图级高风险没有具体调用可批准** | `device_control` 直接去 gate，executor 不运行；只有工具级路径能确认→执行 | 要让"停机 3 号"主场景走 HITL 时；D-3（把提议放到闸门前） |
+| G-6 | ~~意图级高风险没有具体调用可批准~~ | **已闭合（Day 15 D-3）**：`device_control` 走“提案→pending→确认→模拟执行”；`threshold_change` 仍只拦停 | 真实设备控制仍未实现（G-10） |
 | G-7 | **评测无法人工批准** | 跨轮评测图有 saver → HITL gate；高风险工具调用会 interrupt，`_form_gate` 判形态破坏 | 评测加入高风险工具调用时；需要自动决定桩或独立 harness |
 | G-8 | **没有 TTL / 清理** | pending 永久留在 MemorySaver | 线程长期不确认时；Phase 9/10 |
 | G-9 | **404 vs 409 是枚举口** | 不存在的 thread 404，存在但无 pending 409 | 当成安全边界之前；与 G-1 一起 |
@@ -873,6 +881,8 @@ snapshot.history 长度 1`；analysis prompt 含 `simulated`、`dispatched_to_de
   需要另行裁定。
 - G-1（鉴权）、G-2（审计载体）、G-3（并发锁）、G-4（MemorySaver 持久化）、
   G-5（exactly-once）、G-7（评测自动批准）、G-8（TTL）等见 §10。
+  **Day 17 更新**：G-3 的 confirm/cancel 路径已由 advisory lock 闭合（chat+confirm 竞态另见 G3-5）；
+  G-4 已由 M-9 闭合、G-6 已由 Day 15 D-3 闭合。上面这行保留为 Day 13 时点。
 - **全量已绿**：PostgreSQL 恢复后 **432 passed, 0 failed, 0 skipped**；环境受限阶段的
   295 passed / 133 errors 仅作过程记录。HTTP 冒烟已通过（2 请求、桩 LLM、0 真机）；
   已 push 到 origin/main。
