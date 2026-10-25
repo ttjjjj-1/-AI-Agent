@@ -954,6 +954,8 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 - 桩 HTTP + 真机均验证“停机 → pending → approve → 模拟执行”；启动 → pending → cancel 也验证。真机答案明确说明模拟、未向真实设备下发指令。
 - **G-6：`device_control` 主场景闭合；`threshold_change` 仍无对应工具，保持旧拦停。**
 
+**tool_round 语义（Day 16 A3 只读确认）**：提案 entry 的 `round=0` 不会在后续轮次被误判成“这一轮动过工具”。原因有三：① `route_after_executor` 只在 executor 之后调用，而 executor 进入时先把 `tool_round` 递增并写回，所以它看到的最小值是 1，不会用 0 去比对；② D-3 的 `propose_control → confirm_gate` 根本不经过 `route_after_executor`；③ 下一轮 `turn_start` 把 `tool_round` 重置为 0，并用 `turn_boundaries` 把上一轮提案切出 `this_turn`。`round=0` 因此是“非 executor 条目”的哨兵；若将来让提案与 executor 在同一轮串行，必须重新检查 `_acted_in_round`。
+
 **可观测性：中等事件模型**
 
 - 两张 PostgreSQL 表：`agent_runs`（run 元数据）与 `agent_events`（有序事件流）；迁移 `d8b1f3a72c40`，`down_revision = c7a4e2f91b03`。
@@ -964,7 +966,44 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 - 验收：`test_trace_store` 4、`test_trace_emit` 6、`test_api_observability` 15、`test_observability_integration` 2；D-3 定向 172 passed；全量 **513 passed**。迁移在 `smartops_migrate_test` 完成 upgrade → downgrade → upgrade，开发库已升级到 `d8b1f3a72c40`。
 - 真机冒烟（`glm-4.6v`，**10 次调用，硬上限内**）：D-3 停机 pending/approve、启动 pending/cancel、记忆回归、runs/events 查询均通过；记忆回归正确复述“以后汇报时先报温度、再报压力”。`你好` 的“正常对话”被意图识别为 `unknown`（HTTP 200、`answer_status=failed`），干净正常轮的验收由桩测 `test_normal_turn_persists_run_and_llm_events` 覆盖；证据见 `evals/results/day15-smoke-20261024.json`。
 
+> Day 15 真机冒烟中，`你好` 被意图识别为 `unknown`（Day 10 就存在的意图分类问题，不是 Day 15 引入）。因此“真实模型的 clean normal ok 轮”只有桩测证据（`test_normal_turn_persists_run_and_llm_events`），没有真机证据。这是 O-1 的一个未覆盖项。
+
 **已知缺口（Day 15 后）**：G-1..G-5 与 G-7..G-17 不变；G-6 对 `device_control` 闭合、`threshold_change` 仍只拦停；**O-1 部分闭合**——中等事件模型已实现，但完整 8 类事件、审批事件、保留/采样策略与运行查询鉴权未做；真实端点 token 的稳定性只有本次冒烟样本。
+
+### 已知缺口汇总（G-1..G-17 + O-1）
+
+| 编号 | 描述 | 触发条件 | 当前处置 |
+|---|---|---|---|
+| G-1 | 无鉴权，`thread_id` 就是会话/批准凭据 | 真实部署前 | 演示可接受，不声称生产安全 |
+| G-2 | 无“谁批的/什么时候”持久审计；`operator/comment` 客户端自报 | 审计/合规需求出现 | 不声称 HITL 有审计；审批事件未入可观测性 |
+| G-3 | 无会话级锁，并发 confirm 是竞态 | 多客户端同时确认 | 记录，未修；当前按单请求串行演示 |
+| G-4 | `MemorySaver` 进程内，重启丢 pending/history，多 worker 各一份 | 多进程/重启恢复 | M-9 Step 0 评估；当前单进程演示 |
+| G-5 | 非 exactly-once；执行后、checkpoint 前崩溃可能重复 | 接真实控制工具前 | 模拟工具无副作用；真实控制需 `approval_id` 幂等 |
+| G-6 | 意图级高风险主场景 | 要让“停机 3 号”走 HITL | Day 15 D-3 已闭合 `device_control`（模拟）；`threshold_change` 仍只拦停 |
+| G-7 | 评测无法人工批准；高风险 case 会 interrupt | 评测加入高风险调用 | 需自动批准桩；当前不跑高风险 evals |
+| G-8 | 无 TTL/清理，pending 永久留在 `MemorySaver` | 线程长期不确认 | 记录，Phase 9/10；冒烟清理脚本只清 run/memory |
+| G-9 | 404/409 是枚举口 | 把它当安全边界前 | 与 G-1 一起处理；不声称鉴权 |
+| G-10 | 模拟工具不是真实控制 | 接真实设备时 | clearly labeled mock；不写库、不下发指令 |
+| G-11 | 同轮多条 blocked 只批第一条 | 模型一次提多条高风险调用 | 其余不执行、不重试；先拆请求 |
+| G-12 | LangGraph 版本耦合（1.2.15 resume/整节点重跑） | 升级 LangGraph 时 | N-9 回归测试会红；升级前重看 |
+| G-13 | `user_id` 客户端自报、未鉴权 | 真实用户隔离/安全 | 与 G-1 同类；当前演示可接受 |
+| G-14 | 记忆不进高风险审批 | 记忆参与风险判定时 | `long_term_memory` 只作 analysis 上下文，不改变审批 |
+| G-15 | 无记忆删除/TTL HTTP 端点 | 用户要求删除/合规 | 只能 DB 手工清；清理脚本仅删指定 ID |
+| G-16 | 匿名无长期记忆（no-op） | 匿名用户期望记忆 | 设计决定；不建 anonymous 共享桶 |
+| G-17 | 记忆应用层已缓解但非生产级 | 真实用户反馈“记住了但没按我说的做” | Plan C 结构化注入；CS1 `0826` 单样本、依赖模型 |
+| O-1 | 可观测性中等版：4 类事件；完整 8 类/审批事件/保留策略/查询鉴权未做 | 需要完整因果链/合规审计 | 4 类已实现；其余未做 |
+
+### 冒烟后清理（下次冒烟前）
+
+真机冒烟会写开发库的 `agent_runs` / `agent_events` 与 `user_memory`。下次冒烟前先清理上次的显式 ID：
+
+```bash
+PYTHONPATH=. python scripts/clean_smoke_data.py \
+  --thread-id <smoke-thread-1> --thread-id <smoke-thread-2> \
+  --user-id <smoke-user>
+```
+
+脚本只删显式传入的 ID：先按 `run_id` 删 `agent_events`，再删 `agent_runs`，最后按 `user_id` 删 `user_memory`。Day 15 的 smoke 已清掉 **6 runs / 15 events / `eval-user-cs1` 1 行**。
 
 ### 开发约定（两条，人与 AI 都守）
 
@@ -1074,7 +1113,8 @@ alembic/
 
 scripts/
 ├── init_data.py         # 模拟数据初始化
-└── ensure_test_db.py    # 幂等创建测试库（配合安全护栏）
+├── ensure_test_db.py    # 幂等创建测试库（配合安全护栏）
+└── clean_smoke_data.py  # 按显式 thread_id/user_id 清理冒烟 run/event/记忆行
 
 tests/
 ├── conftest.py          # pytest 夹具（安全护栏 + 测试库供给 + api_client）
@@ -1131,6 +1171,7 @@ docs/                             # 设计文档（各份的"设计 / 实测回�
 │                                 # Q6 裁定 B（answer_status 与 history_status 改名区分）；Step 2 已按清单落地
 ├── rag-design.md                 # Day 12：语料与问答对 / A 案切块 / 嵌入与检索接口 / 层 1 评测与两口径 / §12 十一轮裁定 / §14 1C 设计与冒烟
 ├── hitl-design.md                # Day 13：N-9 证伪 / 模拟工具契约 / payload / resume / 状态机 / HTTP / answer_status / N-7 三案 / 裁定与实现记录
+├── interview-notes.md            # Day 16：5 段面试话术（问题→发现→修法→证据）
 └── longterm-memory-design.md     # Day 14：user_id 数据流 / user_memory 契约 / 两个偏好 Tool / 方案 C 自动召回与结构化注入 / 跨会话评测 / 已知缺口
                                   # 八份之间按小节互相引用，改编号必须同步改其余七份
 
