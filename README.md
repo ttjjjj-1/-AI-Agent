@@ -1024,13 +1024,14 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **并发真机冒烟（2026-10-25，已通过）**：`scripts/run_server.py` 起单进程 PID `14536`，thread `14a7320b39c24fc9a1e8fea33f80d3a3`；先 `chat` 得到 pending（`approval_id 8c99528168d846480f3197988b49dfc4`），再用两个并发 `confirm` 打同一 approval。结果恰好一个 **200**（“3 号机（compressor_003）停机”模拟结果）、一个 **409** `confirmation_in_progress`；LLM 调用 **3 次**（失败方在锁处即返回，没有进入恢复/分析），未出现双执行。进程于 08:41:14（UTC）强制退出并确认 `still_running=false`；证据 `evals/results/day17-g3-concurrency-20261025.json`。该证据证明“同进程并发 + 真实 PG 锁”有效；**跨 worker 的锁语义**由 advisory lock 的数据库端语义保证，但未做多 uvicorn worker 真机压测。
 
-### 已知缺口汇总（G-1..G-17 + G3-5 + O-1 + O-2 + M-9 风险）
+### 已知缺口汇总（G-1..G-17 + G-3b + G3-5 + O-1 + O-2 + M-9 风险）
 
 | 编号 | 描述 | 触发条件 | 当前处置 |
 |---|---|---|---|
 | G-1 | 无鉴权，`thread_id` 就是会话/批准凭据 | 真实部署前 | 演示可接受，不声称生产安全 |
 | G-2 | 无“谁批的/什么时候”持久审计；`operator/comment` 客户端自报 | 审计/合规需求出现 | 不声称 HITL 有审计；审批事件未入可观测性 |
 | G-3 | 无会话级锁时，并发 confirm 可能都通过 pending 检查并重复执行；M-9 后 PostgresSaver 让多 worker 共享同一 checkpoint 库，但 409 本身仍不是互斥锁 | 多客户端/多 worker 同时确认同一 thread | **部分闭合（Day 17）**：生产 `AsyncPostgresSaver` 下 confirm/cancel 用事务级 advisory lock（`pg_try_advisory_xact_lock(hashtextextended(thread_id,0))`，SQLAlchemy async session）串行化；抢锁失败 409 `confirmation_in_progress`。chat 路径不锁 → 见 G3-5 |
+| G-3b | **持锁请求卡住时锁可能长期持有**：advisory xact lock 覆盖 confirm 的恢复与 LLM 分析全程；若该请求挂起（LLM 慢/客户端断连后任务未取消），锁和一条数据库连接会一直被占用，其他确认持续 409，池上限 5 也可能被耗尽 | LLM 长尾、客户端断连、同一 thread 连续确认、并发确认增多 | 记录，未修（Day 17 按裁定不扩大范围）；当前依赖 LLM 超时（Day 8）兜底，但无锁等待上限/看门狗/池饱和度指标；生产前需补请求超时、连接占用监控与并发压测 |
 | G3-5 | **chat 与 confirm 的竞态**：`/chat` 不持会话锁，chat 与 confirm 并发时可能覆盖/交错 pending 状态；同一个 thread 上“先聊再批”的时序仍不由服务端保证 | 多客户端或多 worker 同时对同一 thread 发 chat 与 confirm | 记录，未修（Day 17 按裁定不扩大范围）；多 worker 部署前需把 turn 级串行化统一到 chat/confirm/cancel 三条路径 |
 | G-4 | 生产 checkpointer 已由 `AsyncPostgresSaver` 持久化；测试默认仍 `MemorySaver`；真实两进程重启已验证（8 次调用，第二轮非 404） | 多进程/重启恢复 | **M-9 生产持久化已闭合（桩测 4 条 + 真实两进程验证）**；测试默认仍 `MemorySaver`；多 worker 并发仍见 G-3 |
 | G-5 | 非 exactly-once；执行后、checkpoint 前崩溃可能重复 | 接真实控制工具前 | 模拟工具无副作用；真实控制需 `approval_id` 幂等 |
