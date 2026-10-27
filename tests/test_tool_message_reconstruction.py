@@ -343,3 +343,76 @@ async def test_every_tool_message_follows_its_own_assistant_message():
         "tool",
         "tool",
     ]
+
+
+# --- Day 20 R1：回喂压缩（方案 C+A，N=2000 字符） ----------------------------
+#
+# 只压 `_to_tool_messages` 这一个回放出口：State 里的 tool_inputs.result、
+# observations、result_bytes 可观测性全都不动，analysis 仍读全量。
+
+
+def _tool_messages(messages: list[dict]) -> list[dict]:
+    return [m for m in messages if m["role"] == "tool"]
+
+
+async def test_r1_over_limit_result_truncated_to_2000_chars_with_suffix():
+    """超过 2000 字符：截到 2000 字符 + 固定尾缀，尾缀带原始长度。"""
+    original = "x" * 5000
+    llm = StubLLM([""])
+    await chat_with_tools(
+        llm, system="s", user="u", tools=TOOL_SCHEMAS, model="m", turns=[_raw(1, "A", result=original)]
+    )
+
+    content = _tool_messages(llm.requests[0]["messages"])[0]["content"]
+    suffix = "\n...[结果被截断，原长度 5000 字符]"
+    assert content == "x" * 2000 + suffix
+    assert len(content) <= 2000 + len(suffix), "正文部分不得超出 2000 字符"
+
+
+async def test_r1_at_limit_and_under_limit_verbatim():
+    """恰好 2000 字符原样；不足 2000 原样；都不带尾缀。"""
+    for size in (2000, 1999):
+        original = "y" * size
+        llm = StubLLM([""])
+        await chat_with_tools(
+            llm, system="s", user="u", tools=TOOL_SCHEMAS, model="m", turns=[_raw(1, "A", result=original)]
+        )
+        content = _tool_messages(llm.requests[0]["messages"])[0]["content"]
+        assert content == original
+        assert "被截断" not in content
+
+
+async def test_r1_suffix_reports_true_original_length():
+    """原始长度按**字符数**计（不是字节），且截断保留的是前 2000 个字符。"""
+    original = "甲" * 1500 + "乙" * 501  # 2001 个字符；按字节会是 6003
+    llm = StubLLM([""])
+    await chat_with_tools(
+        llm, system="s", user="u", tools=TOOL_SCHEMAS, model="m", turns=[_raw(1, "A", result=original)]
+    )
+
+    content = _tool_messages(llm.requests[0]["messages"])[0]["content"]
+    suffix = "\n...[结果被截断，原长度 2001 字符]"
+    assert content == "甲" * 1500 + "乙" * 500 + suffix
+    assert content.endswith(suffix)
+
+
+async def test_r1_truncation_keeps_pairing_roles_and_ids():
+    """同轮两个调用，一个超限一个不超：只有超限那条 content 变，配对/ID/角色不动。"""
+    long_result = "z" * 3000
+    llm = StubLLM([""])
+    await chat_with_tools(
+        llm,
+        system="s",
+        user="u",
+        tools=TOOL_SCHEMAS,
+        model="m",
+        turns=[_raw(1, "A", result=long_result), _raw(1, "B", result="短结果")],
+    )
+
+    messages = llm.requests[0]["messages"]
+    assert _roles(messages) == ["system", "user", "assistant", "tool", "tool"]
+    tools = _tool_messages(messages)
+    assert [t["tool_call_id"] for t in tools] == ["A", "B"]
+    assert tools[0]["content"].startswith("z" * 2000)
+    assert tools[0]["content"].endswith("...[结果被截断，原长度 3000 字符]")
+    assert tools[1]["content"] == "短结果"

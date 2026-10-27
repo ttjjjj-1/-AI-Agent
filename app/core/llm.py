@@ -168,6 +168,21 @@ class ToolTurn:
     result: str
 
 
+TOOL_RESULT_LIMIT = 2000
+_TRUNCATION_SUFFIX = "\n...[结果被截断，原长度 {original} 字符]"
+
+
+def _compress_tool_result(result: str) -> str:
+    """回放出口的压缩（Day 20 R1，方案 A 阈值截断）。
+
+    只作用于回喂给模型的消息，State 里的原始结果不动——analysis 读的是全量
+    observations，这是"两条视图"里的另一条。按字符数计，不用字节数。
+    """
+    if len(result) <= TOOL_RESULT_LIMIT:
+        return result
+    return result[:TOOL_RESULT_LIMIT] + _TRUNCATION_SUFFIX.format(original=len(result))
+
+
 def _to_tool_messages(
     system: str, user: str, turns: Sequence[ToolTurn]
 ) -> list[dict[str, Any]]:
@@ -194,7 +209,11 @@ def _to_tool_messages(
             }
         )
         messages.extend(
-            {"role": "tool", "tool_call_id": call.call_id, "content": call.result}
+            {
+                "role": "tool",
+                "tool_call_id": call.call_id,
+                "content": _compress_tool_result(call.result),
+            }
             for call in calls
         )
     return messages
