@@ -100,6 +100,8 @@ R5 原来登记在 README 风险表第 525 行，说的是：模型同时返回"
 
 ## 4. 决策三：R1 的缓解方案，和 N-6 一起解
 
+> **状态：已实施（Day 20，2026-10-27）。** 按"推荐：B，且 A 作为 B 内部的一条压缩规则"落地：`app/core/llm.py` 的 `_to_tool_messages`（回放唯一出口，比 §4 设想的 `_turns_from_state` 更靠下游一层，覆盖所有 `chat_with_tools()` 调用点）对超过 **2000 字符**的工具结果截到 2000 并追加尾缀 `\n...[结果被截断，原长度 X 字符]`（按字符计）；`analysis` 仍读全量 observations——"B 包住 A"成立，State schema 未动。验收：4 条专项测试 + `test_tool_message_reconstruction` 原 14 条形状测试保持绿 + 全量 539 passed；真机 T3（`search_knowledge` 回放 4.5–9KB，截断真实生效）verdict=1、答案仍含正确测量差值 **49.68**、`rag_measure_hit=True`。
+
 ### 现状
 
 每轮把**全部**历史工具结果重发给模型：`_turns_from_state`（[app/agent/nodes.py](file:///D:/-AI-Agent/app/agent/nodes.py)）不加窗口、不筛长度，`tool_inputs` 里每条 `result` 原文照发。Day 7 实测：单条结果 5KB、每轮 2 个调用时，请求体从 11KB 涨到 41KB。
@@ -131,7 +133,7 @@ Step 3 §6 已经定了"**事件流永不参与 LLM 上下文构造**"，并写�
 - **T1（开始做流式）** → 必须同时带上 §2 的方案 A（`assistant_content` 进事件）和本节的 B（回喂压缩）。
 - **T4（R1 任一门槛被越过）** → 本节 B 的独立触发线，即使不做流式，越过门槛也要压缩回喂。
 
-**2026-10-27 触发状态**：工具数已是 **8 个（> 6）**，T4 触发线在 Day 18 就已越过；T1 也在 Day 19 触发（节点流已实现）。按本节规则，R1 的 B（回喂压缩）**已在 Day 19 登记为 Day 20 的独立 Step**，不再等“以后”。
+**2026-10-27 触发状态**：工具数已是 **8 个（> 6）**，T4 触发线在 Day 18 就已越过；T1 也在 Day 19 触发（节点流已实现）。T1 要求的 §2 方案 A 与本节 B **均已在 Day 19/20 兑现**（A：`assistant_content` 旁路进 SSE；B：`_to_tool_messages` 2000 字符截断，见本节开头的实施状态）。
 
 ---
 
