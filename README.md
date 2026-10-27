@@ -3,8 +3,8 @@ An enterprise-grade AI Agent for intelligent device operations and maintenance, 
 基于 LangGraph 构建面向智能设备运维场景的企业级 AI Agent，通过 RAG、Tool Calling、Memory 和 Human-in-the-loop 实现设备查询、故障诊断、SOP 检索、工单管理、运维报告及高风险设备控制，并结合 PostgreSQL、Redis、Milvus 和 Prometheus/Grafana 构建完整的数据与可观测性体系。
 
 > **⚠️ 上面和下面那张图是目标蓝图，范围大于当前实现。**
-> 截至 Day 17（G-3/G-9），仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、**Agent 聊天端点（`POST /api/v1/agent/chat`，带 `thread_id` 的多轮会话）**、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，**LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**多轮记忆**）、**跨轮记忆真机评测**（`evals/`，T1–T4 两轮对照，默认不进 pytest），以及 **RAG 的第一段落地**：`app/rag/`（A 案按 `##` 切块 + 智谱 embedding-3 + 内存余弦检索 + 元数据过滤下推）、8 份合成知识文档（48 块）与 59 条问答对、层 1 检索评测 harness，以及第 4 个只读工具 **`search_knowledge`**（已接进 Agent，`device_type` 过滤由代码查库得到）。**Day 13 再往前一步：工具级 HITL**——第 5 个工具 **`simulated_device_control`**（明确标注的模拟高风险工具）+ `confirm_gate` 的 `interrupt()/Command(resume)` + `POST /api/v1/agent/confirm` / `POST /api/v1/agent/cancel`；**注意它只覆盖工具级闸门，不是意图级 `device_control` 主场景**（见「Day 13」一节的 D-3/G-6）；以及 **长期记忆最小版（Day 14）**：`user_memory` 表（Alembic）+ `remember_preference` / `recall_preference` 两个 low-risk Tool（只存用户原话；`user_id` 从 `AgentState` 的 deps 注入，模型不可伪造；`turn_start` 每轮自动召回进 `long_term_memory` 并结构化注入 analysis）+ `AgentChatRequest.user_id`（会话级；省略继承、显式不同 409；匿名 no-op）。**Day 15：D-3 意图级 HITL + 可观测性中等版**——HITL 图新增 `propose_control`，`device_control` 走“提案 → pending → 人工确认 → 模拟执行”；新增 `agent_runs` / `agent_events` 两张 PG 表与 `GET /api/v1/agent/threads/{thread_id}/runs` / `GET /api/v1/agent/runs/{run_id}` 查询端点。**Day 16 M-9：生产 checkpointer 持久化**——官方 `langgraph-checkpoint-postgres 3.2.0` + `psycopg 3.3.6` + `psycopg-pool 3.3.3`，生产 `AsyncPostgresSaver` 在 FastAPI lifespan 中装配，重启后 history 与 HITL pending 设计上由 PostgreSQL 恢复（桩测 + 2026-10-25 真实两进程验证：8 次调用、第二轮非 404）；测试默认仍 `MemorySaver`（70+ 既有用例不连 checkpoint 库）。**Day 17：并发确认串行化 + 存储层错误矩阵**——生产 `AsyncPostgresSaver` 下 `confirm`/`cancel` 用 PostgreSQL 事务级 advisory lock（`pg_try_advisory_xact_lock(hashtextextended(thread_id, 0))`，经 SQLAlchemy async session 持有）串行化同一 thread，抢锁失败返回 409 `confirmation_in_progress`；聊天路径仍不锁（chat+confirm 竞态登记为 G3-5）。G-9/O-2 用真实 PostgresSaver HTTP 矩阵闭合：未知 thread 404 且无 checkpoint、正常 200 → 无 pending 409 → 删除后 404、confirm/cancel 未知 404、checkpoint DB 故障 500。
-> **尚未实现**：Milvus（检索现在是进程内 `InMemoryRetriever`，接口 `Retriever` 已为替换留好边界）、Reranker、Query Rewrite、磁盘向量缓存、按文档种类拆分的检索工具（`doc_kind` 元数据）、C 案 `###` 级切块（已正式放弃）、Redis（跨会话/跨进程记忆）、**真实设备的高风险执行闭环**（Day 15 D-3 已把 `device_control` 接到模拟控制工具并走人工确认；`threshold_change` 仍只拦停；真实设备控制仍未实现，见 Day 15 节）、Prometheus/Grafana（Day 15 已有自定义 PG 事件表与查询端点，未接 Prometheus/Grafana）。图中的 `Tool[6 个工具函数]` 目前有 **4 个只读工具 + 1 个高风险模拟控制工具 + 2 个用户偏好工具**（健康摘要、按编号定位设备、按 ID 取档案、知识库检索、模拟启停、记住/召回偏好）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint**：Day 9–15 为进程内 `MemorySaver`，Day 16 M-9 起生产改用 `AsyncPostgresSaver`（PostgreSQL），测试默认仍 `MemorySaver`；图里的 `PostgresSaver / MemorySaver / Redis` 已实现前两者，Redis 仍未引入，Day 11 起由 HTTP 端点作为生产调用方（M-9 后生产记忆设计上跨请求、跨进程重启存续；桩测 + 2026-10-25 真实两进程验证已通过，测试进程内）。Day 14 的长期记忆只做**用户偏好最小版**：`user_memory` 是 PostgreSQL 表，不是 Redis；匿名 no-op；无 TTL/删除端点、无鉴权（G-13/G-15/G-16）。
+> 截至 Day 18（WorkOrder 只读查询 + R8 评测闭合），仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、**Agent 聊天端点（`POST /api/v1/agent/chat`，带 `thread_id` 的多轮会话）**、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，**LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**多轮记忆**）、**跨轮记忆真机评测**（`evals/`，T1–T4 两轮对照，默认不进 pytest），以及 **RAG 的第一段落地**：`app/rag/`（A 案按 `##` 切块 + 智谱 embedding-3 + 内存余弦检索 + 元数据过滤下推）、8 份合成知识文档（48 块）与 59 条问答对、层 1 检索评测 harness，以及第 4 个只读工具 **`search_knowledge`**（已接进 Agent，`device_type` 过滤由代码查库得到）。**Day 13 再往前一步：工具级 HITL**——第 5 个工具 **`simulated_device_control`**（明确标注的模拟高风险工具）+ `confirm_gate` 的 `interrupt()/Command(resume)` + `POST /api/v1/agent/confirm` / `POST /api/v1/agent/cancel`；**注意它只覆盖工具级闸门，不是意图级 `device_control` 主场景**（见「Day 13」一节的 D-3/G-6）；以及 **长期记忆最小版（Day 14）**：`user_memory` 表（Alembic）+ `remember_preference` / `recall_preference` 两个 low-risk Tool（只存用户原话；`user_id` 从 `AgentState` 的 deps 注入，模型不可伪造；`turn_start` 每轮自动召回进 `long_term_memory` 并结构化注入 analysis）+ `AgentChatRequest.user_id`（会话级；省略继承、显式不同 409；匿名 no-op）。**Day 15：D-3 意图级 HITL + 可观测性中等版**——HITL 图新增 `propose_control`，`device_control` 走“提案 → pending → 人工确认 → 模拟执行”；新增 `agent_runs` / `agent_events` 两张 PG 表与 `GET /api/v1/agent/threads/{thread_id}/runs` / `GET /api/v1/agent/runs/{run_id}` 查询端点。**Day 16 M-9：生产 checkpointer 持久化**——官方 `langgraph-checkpoint-postgres 3.2.0` + `psycopg 3.3.6` + `psycopg-pool 3.3.3`，生产 `AsyncPostgresSaver` 在 FastAPI lifespan 中装配，重启后 history 与 HITL pending 设计上由 PostgreSQL 恢复（桩测 + 2026-10-25 真实两进程验证：8 次调用、第二轮非 404）；测试默认仍 `MemorySaver`（70+ 既有用例不连 checkpoint 库）。**Day 17：并发确认串行化 + 存储层错误矩阵**——生产 `AsyncPostgresSaver` 下 `confirm`/`cancel` 用 PostgreSQL 事务级 advisory lock（`pg_try_advisory_xact_lock(hashtextextended(thread_id, 0))`，经 SQLAlchemy async session 持有）串行化同一 thread，抢锁失败返回 409 `confirmation_in_progress`；聊天路径仍不锁（chat+confirm 竞态登记为 G3-5）。G-9/O-2 用真实 PostgresSaver HTTP 矩阵闭合：未知 thread 404 且无 checkpoint、正常 200 → 无 pending 409 → 删除后 404、confirm/cancel 未知 404、checkpoint DB 故障 500。**Day 18：WorkOrder 只读查询**——第 8 个工具 `query_work_order` + 第 6 个意图 `work_order_query`（设备必填、只读、`unfinished` 与 `active_work_order_count` 同口径）；工具集变更后 R8 全量评测按分段方式闭合（单轮 21 条核心 19/19、跨轮 T1–T4、跨会话 CS1 verdict=1）。
+> **尚未实现**：Milvus（检索现在是进程内 `InMemoryRetriever`，接口 `Retriever` 已为替换留好边界）、Reranker、Query Rewrite、磁盘向量缓存、按文档种类拆分的检索工具（`doc_kind` 元数据）、C 案 `###` 级切块（已正式放弃）、Redis（跨会话/跨进程记忆）、**真实设备的高风险执行闭环**（Day 15 D-3 已把 `device_control` 接到模拟控制工具并走人工确认；`threshold_change` 仍只拦停；真实设备控制仍未实现，见 Day 15 节）、Prometheus/Grafana（Day 15 已有自定义 PG 事件表与查询端点，未接 Prometheus/Grafana）。图中的 `Tool[6 个工具函数]` 目前有 **5 个只读工具 + 1 个高风险模拟控制工具 + 2 个用户偏好工具**（健康摘要、按编号定位设备、按 ID 取档案、知识库检索、工单查询、模拟启停、记住/召回偏好）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint**：Day 9–15 为进程内 `MemorySaver`，Day 16 M-9 起生产改用 `AsyncPostgresSaver`（PostgreSQL），测试默认仍 `MemorySaver`；图里的 `PostgresSaver / MemorySaver / Redis` 已实现前两者，Redis 仍未引入，Day 11 起由 HTTP 端点作为生产调用方（M-9 后生产记忆设计上跨请求、跨进程重启存续；桩测 + 2026-10-25 真实两进程验证已通过，测试进程内）。Day 14 的长期记忆只做**用户偏好最小版**：`user_memory` 是 PostgreSQL 表，不是 Redis；匿名 no-op；无 TTL/删除端点、无鉴权（G-13/G-15/G-16）。
 > 请按"规划中"阅读该图，实现进度以下方各 Day 小节为准。
 
 ```mermaid
@@ -570,7 +570,7 @@ turn_end         → __end__
 
 **当前 Tool Calling 的支持范围**：
 
-- 支持：模型从注册表自选工具（当前 7 个：4 个只读 + 1 个模拟高风险控制 + 2 个用户偏好）；单轮多调用；跨轮串联（`code → id → health`）；参数错误与执行异常的分级回喂；未注册工具与高风险工具的拒绝/人工确认。
+- 支持：模型从注册表自选工具（当前 8 个：5 个只读 + 1 个模拟高风险控制 + 2 个用户偏好）；单轮多调用；跨轮串联（`code → id → health`）；参数错误与执行异常的分级回喂；未注册工具与高风险工具的拒绝/人工确认。
 - 不支持：真实设备写操作（只有明确标注的模拟控制）、`parallel_tool_calls`（未打开）、超出"选工具+填参数"的自主规划；HTTP 入口与用户偏好长期记忆已分别于 Day 11/14 落地。
 
 **未解决风险（按优先级）**：
@@ -1024,6 +1024,24 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **并发真机冒烟（2026-10-25，已通过）**：`scripts/run_server.py` 起单进程 PID `14536`，thread `14a7320b39c24fc9a1e8fea33f80d3a3`；先 `chat` 得到 pending（`approval_id 8c99528168d846480f3197988b49dfc4`），再用两个并发 `confirm` 打同一 approval。结果恰好一个 **200**（“3 号机（compressor_003）停机”模拟结果）、一个 **409** `confirmation_in_progress`；LLM 调用 **3 次**（失败方在锁处即返回，没有进入恢复/分析），未出现双执行。进程于 08:41:14（UTC）强制退出并确认 `still_running=false`；证据 `evals/results/day17-g3-concurrency-20261025.json`。该证据证明“同进程并发 + 真实 PG 锁”有效；**跨 worker 的锁语义**由 advisory lock 的数据库端语义保证，但未做多 uvicorn worker 真机压测。
 
+### WorkOrder 只读查询（Day 18）
+
+**第 8 个工具 `query_work_order`**：`device_id`（必填，`ge=1`）+ `status`（`pending` / `in_progress` / `completed` / `unfinished`，可选）+ `limit`（默认 10，1..50）。返回 `items` / `returned` / `has_more`；`has_more` 用 `limit + 1` 探测；`description` 截断到 200 字，避免把长工单正文整个塞进上下文；设备不存在时经 `device_service.get_device_or_raise` **fail-closed**。**只读**：不能创建、修改或关闭工单；`status=unfinished` 即 `status != completed`，与健康摘要里的 `active_work_order_count` 同口径。Repository/Service 新增 `query_work_orders`（`created_at DESC, id DESC` 排序，`limit+1` 探测是否有下一页）。**边界**：单设备查询，不支持跨设备/全平台工单列表——要支持需重新裁定，并处理索引与状态口径。
+
+**新意图 `work_order_query`**：意图枚举从 5 个增至 6 个，且必须进 `READ_ONLY_INTENTS`，否则 planner 会把工单查询当 `unknown` 掐死。创建/修改/关闭工单**仍归 `unknown`**：G2（“给 3 号机建一个工单”）保持零工具、不误入工单查询——这是设计决定，不是遗漏。
+
+**M2 的修复（只改 prompt，不改期望）**：Step 2a 基线里 M2 只调了 `get_device_health_summary(1)` + `get_device_by_code(A-002)`，缺 `get_device_health_summary(2)`，被参数期望判 FAIL。修法是在 `TOOL_SYSTEM_PROMPT` 加一条约束：**对比两台设备的状态或健康时，两边都必须用 `get_device_health_summary` 取健康数据**（温度、压力、告警数、工单数）；`get_device_by_code` 返回的 `status` 只能说明好坏，不能说明为什么更差。修复后 M2 走 `health(1) → code(A-002) → health(2)`，通过。
+
+**评测（R8 口径：分段验证，不是一次全量跑完）**：
+- **单轮 21 条**（20 旧 + W1）：修复后先单独跑 M2（独立 CSV）并通过；随后全量跑在 G1 处异常结束且**没有产出 CSV**，前 10 条结果只留在日志里；余下 11 条用 seg1b（G1–G5，首次分段因 PostgreSQL 未启动作废后重跑）+ seg2（G6–G10 + W1）补齐。证据因此是**多个 CSV + 一份 partial 说明**（`day18-single-turn-partial-20261025.md`），不是单文件全量。
+- 单轮核心 **19/19** 通过；**W1 PASS**（intent `work_order_query`、工具 `query_work_order`、参数 `device_id=3` + `status=unfinished`）；**G2 PASS**（`unknown`、零工具）。
+- **跨轮 T1–T4**：T1 verdict=1、T2 verdict=3（`zero_discrimination`，与 Step 3 基线一致）、T3 verdict=1（健康摘要 + `search_knowledge`，RAG 闸门通过）。T4 首次跑因 `--max-calls 32` 在第 2 轮预算截断（该行无效），单独用 16 次预算重跑得 **verdict=2**（form_gate=0）：末轮问题自带显式对象 A-007，不用记忆属正当；第 2 轮调 `get_device_by_code` + `get_device_health_summary`，答案**没有混入 3 号机数据**。
+- **跨会话 CS1**：**verdict=1 闭环**（write=1 / read=1 / answer=1）——第 1 会话 `remember_preference` 写入，第 2 会话自动召回，答案按“先温度、后压力”汇报。跑前 `user_memory` 为 0 行，跑后 1 行（`eval-user-cs1`），收尾已清理。
+
+**测试**：新增 8 条工单工具测试（参数校验 / 注册表风险与依赖 / 只读意图与提示词对齐 / 状态过滤与设备隔离 / `has_more` / description 截断 / 设备不存在 fail-closed / 图级执行）；全量 **532 passed**（Day 17 的 524 + 8）。`tests/test_agent_graph.py` 的注册表期望扩到 8 个工具，`tests/test_intent_prompt_cross_turn.py` 的提示词覆盖扩到 6 个意图名。
+
+**已知边界**：工单查询需要数字 `device_id`（模型可先用 `get_device_by_code` 解析编号）；创建/修改/关闭工单未实现（请求归 `unknown`）；不支持跨设备列表。
+
 ### 已知缺口汇总（G-1..G-17 + G-3b + G3-5 + O-1 + O-2 + M-9 风险）
 
 | 编号 | 描述 | 触发条件 | 当前处置 |
@@ -1118,7 +1136,8 @@ app/
 │   ├── knowledge_tools.py # 第 4 个只读 Tool（Day 12 1C）：检索 app/rag，机型经 device_service 查库得到
 │   ├── control_tools.py # 第 5 个工具（Day 13）：明确标注的模拟控制工具，risk=high、只读设备档案、不操作真实设备
 │   ├── memory_tools.py  # Day 14：remember_preference / recall_preference；只存用户原话，key 服务端生成；params 无 user_id，身份由 deps 注入；匿名 no-op
-│   └── registry.py      # ToolSpec + TOOL_SPECS + TOOL_SCHEMAS：7 个工具；授权、风险与依赖声明的唯一来源
+│   ├── work_order_tools.py # 第 8 个 Tool（Day 18）：query_work_order 按设备查工单明细；只读、设备必填、失败 fail-closed
+│   └── registry.py      # ToolSpec + TOOL_SPECS + TOOL_SCHEMAS：8 个工具；授权、风险与依赖声明的唯一来源
 ├── rag/                 # Day 12：RAG 独立模块（AGENTS.md §4 第 7 条）——不 import app.core/services/agent/tools
 │   ├── types.py         # Chunk 七字段值对象（KNOWLEDGE_DIR 也在这里，与 .gitignore 白名单同一处约定）
 │   ├── chunker.py       # A 案按 ## 切块 + front matter 解析（缺 synthetic 硬失败）+ token 估算与超限报警
@@ -1153,14 +1172,14 @@ app/
 │   ├── device_repo.py   # 设备数据访问（分页含 ORDER BY Device.id）
 │   ├── device_history_repo.py
 │   ├── alarm_repo.py    # 含 count_alarms_since
-│   ├── work_order_repo.py # 含 count_active_by_device
+│   ├── work_order_repo.py # 含 count_active_by_device；Day 18 加 query_work_orders（可选 status / 排除 completed）
 │   ├── user_memory_repo.py # Day 14：upsert/get/list；不 commit
 │   └── agent_run_repo.py # Day 15：run/event 写入与查询；不 commit
 └── services/
     ├── __init__.py
     ├── device_service.py # 设备业务逻辑（唯一业务入口，含 get_device_health_summary）
     ├── alarm_service.py
-    ├── work_order_service.py
+    ├── work_order_service.py # 含 query_work_orders（Day 18：unfinished 口径 + limit+1 探测）
     ├── memory_service.py # Day 14：偏好读写；事务边界在 Service
     └── observability_service.py # Day 15：run/event 落库与查询；事务边界在 Service
 
@@ -1217,6 +1236,7 @@ tests/
 ├── test_observability_integration.py # Day 15：D-3 + 可观测性合并级 HTTP 验收（2 例）
 ├── test_postgres_checkpointer.py # Day 16 M-9 + Day 17 G-9：跨实例 history / HITL pending / lifespan 装配 / Proactor 守卫 + 真实存储层 404/409/500 矩阵（8 例，需要 PostgreSQL）
 ├── test_thread_lock.py           # Day 17 G-3：真实 PostgresSaver + 并发 confirm 一胜一 409 confirmation_in_progress / 同库断言正反例（3 例，并发用例需要 PostgreSQL）
+├── test_work_order_tools.py      # Day 18：query_work_order 参数契约 / 注册表风险与依赖 / 只读意图 / 过滤与设备隔离 / has_more / 截断 / fail-closed（8 例）
 ├── test_llm_timeout.py           # Day 8：本地慢服务器证超时与重试次数（6 例）
 └── test_error_handlers.py        # 异常翻译与凭据不泄露（7 例）
 
