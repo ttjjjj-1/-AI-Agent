@@ -151,6 +151,8 @@ run_finished      一次 ainvoke 结束
 | **T2 接 HTTP 端点** | 并发后没有 `run_id` 就无法把日志和某个请求对上 | 加 `run_id` + JSON line 落盘 |
 | **T3 第一次"线上答错但复现不了"** | 需要 `intent` 节点的模型原始输出与 `finish_reason` 才能判断是分类错还是被截断 | 补 `llm_call.finish_reason` 与原始输出留存策略 |
 | **T4 R1 任一门槛被越过**（单结果 >2KB / 工具 >6 / 轮数 >8 / 打开 parallel） | 截断策略需要 `prompt_tokens` 与 `result_bytes` 才有依据，否则只能凭感觉设阈值 | 补 token 与字节指标；压缩算法本身见 [streaming-design.md](streaming-design.md) §4 |
+
+**触发状态（2026-10-27）**：T1 已在 Day 19 触发（节点流 SSE，见 [streaming-design.md](streaming-design.md) §8）；T4 已因工具数 8 > 6 触发（Day 18 起），回喂压缩登记 Day 20。T2/T3 的既有实现保持不变。
 | **T5 引入写操作 Tool 或 HITL** | 人工确认闭环需要"谁在什么时候批准了什么"的不可变记录，那是审计而非调试 | 讨论是否落 PostgreSQL |
 
 **反向条件（明确不做的理由）**：当前只有 3 个只读工具、无端点、无并发、242 条测试全绿且能覆盖行为回归。在这个状态下做事件层，得到的是一个只有测试在读的内存 list——那才是真的无价值代码。

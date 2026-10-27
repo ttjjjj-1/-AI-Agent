@@ -1,0 +1,4 @@
+[ 11.663s] 'event: intent\ndata: {"thread_id": "a8cd5f59728342cfad4789a6611cb89b", "intent": "device_health_summary", "device_id": 3, "assistant_content": "\\n```json\\n{\\"intent\\": \\"device_health_summary\\", \\"device_id\\": 3}\\n```"}\n\n'
+[ 18.271s] 'event: tool\ndata: {"thread_id": "a8cd5f59728342cfad4789a6611cb89b", "node": "executor", "tool": "get_device_health_summary", "status": "executed", "round": 1, "call_id": "call_-7130750376948527086", "assistant_content": "\\n我将为您查询 3 号机的健康状态。\\n"}\n\n'
+[ 30.272s] 'event: answer\ndata: {"thread_id": "a8cd5f59728342cfad4789a6611cb89b", "answer": "\\n3号机当前状态为故障，最新温度109.68，最新压力2.47，近期告警次数6，活跃工单1个。", "answer_status": "ok", "errors": [], "pending_confirmation": null}\n\n'
+[ 30.272s] 'event: done\ndata: {"thread_id": "a8cd5f59728342cfad4789a6611cb89b", "answer_status": "ok"}\n\n'

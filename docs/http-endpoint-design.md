@@ -52,6 +52,8 @@
 
 流式本体不在本步也不在 Step 2（其触发条件 T1"开始做流式"是独立工作日，见 [streaming-design.md](streaming-design.md)）。
 
+**Day 19 状态更新（2026-10-27）**：预留位已兑现——`POST /api/v1/agent/chat/stream` 已按本节的命名与载荷约定实现（SSE；`answer` 事件 = 本节五项响应）；`/chat` 仍严格是本节定义的一次性 JSON，契约未改。流式事件细节见 [streaming-design.md](streaming-design.md) §8 与 README Day 19 节。
+
 ### 响应体 schema（拟定）
 
 ```json

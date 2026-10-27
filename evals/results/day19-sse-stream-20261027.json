@@ -1,0 +1,72 @@
+{
+  "url": "http://127.0.0.1:8000/api/v1/agent/chat/stream",
+  "request": {
+    "message": "3 号机怎么样"
+  },
+  "status": 200,
+  "content_type": "text/event-stream; charset=utf-8",
+  "chunk_times": [
+    11.663,
+    18.271,
+    30.272,
+    30.272
+  ],
+  "event_types": [
+    "intent",
+    "tool",
+    "answer",
+    "done"
+  ],
+  "answer_keys": [
+    "answer",
+    "answer_status",
+    "errors",
+    "pending_confirmation",
+    "thread_id"
+  ],
+  "answer_status": "ok",
+  "done": {
+    "thread_id": "a8cd5f59728342cfad4789a6611cb89b",
+    "answer_status": "ok"
+  },
+  "events": [
+    {
+      "event": "intent",
+      "data": {
+        "thread_id": "a8cd5f59728342cfad4789a6611cb89b",
+        "intent": "device_health_summary",
+        "device_id": 3,
+        "assistant_content": "\n```json\n{\"intent\": \"device_health_summary\", \"device_id\": 3}\n```"
+      }
+    },
+    {
+      "event": "tool",
+      "data": {
+        "thread_id": "a8cd5f59728342cfad4789a6611cb89b",
+        "node": "executor",
+        "tool": "get_device_health_summary",
+        "status": "executed",
+        "round": 1,
+        "call_id": "call_-7130750376948527086",
+        "assistant_content": "\n我将为您查询 3 号机的健康状态。\n"
+      }
+    },
+    {
+      "event": "answer",
+      "data": {
+        "thread_id": "a8cd5f59728342cfad4789a6611cb89b",
+        "answer": "\n3号机当前状态为故障，最新温度109.68，最新压力2.47，近期告警次数6，活跃工单1个。",
+        "answer_status": "ok",
+        "errors": [],
+        "pending_confirmation": null
+      }
+    },
+    {
+      "event": "done",
+      "data": {
+        "thread_id": "a8cd5f59728342cfad4789a6611cb89b",
+        "answer_status": "ok"
+      }
+    }
+  ]
+}

@@ -47,6 +47,7 @@ EXPECTED_ROUTE_PATHS = {
     "/api/v1/devices/{device_id}/history",
     "/api/v1/devices/{device_id}/health-summary",
     "/api/v1/agent/chat",
+    "/api/v1/agent/chat/stream",
     "/api/v1/agent/confirm",
     "/api/v1/agent/cancel",
     "/api/v1/agent/threads/{thread_id}/runs",

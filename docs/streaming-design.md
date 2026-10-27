@@ -1,10 +1,12 @@
-# 流式前置设计（Day 8 Step 5，零代码）
+# 流式前置设计（Day 8 Step 5 设计；Day 19 节点流实现回写见 §8）
 
 这份文档只回答三个问题，不写任何实现。它和 [docs/observability-design.md](observability-design.md)（Step 3）是配套的，不是重复的：**Step 3 决定"事件记在哪、记什么"，这份决定"事件怎么送到人眼前、送之前要不要压缩"**。两份文档的分工见 §5 的对照表。
 
 引用是**双向**的：本文按小节指向 Step 3（§1→Step 3 §4、§2→§2/§3/§6、§4→§6/§7-T4），Step 3 那边也已回链本文（§4 推荐、§5 第 4 条、§6 末尾、§7 T1/T4 行）。改任何一份的小节编号，必须同时改另一份——单向引用会随时间漂成两份平行论述。
 
 Day 8 的硬约束照旧：不改 State schema、不动 `get_llm()` 契约、不做流式本体。
+
+**2026-10-27 状态更新**：节点流已按本设计在 Day 19 实现（`POST /api/v1/agent/chat/stream`，`graph.astream(stream_mode="updates")`，见 §8）；token 流仍未接，一次性探针结果见 §8。R1 的触发线已经越过（8 个工具 > 6），回喂压缩登记 Day 20。
 
 ---
 
@@ -37,6 +39,8 @@ Day 8 的硬约束照旧：不改 State schema、不动 `get_llm()` 契约、不
 
 用户要的是"看见思考过程"，节点流就满足；token 流是外观加成，代价大得多。**所以流式实施日先做节点流，token 流单独再决定。**
 
+**Day 19 实现回写（2026-10-27）**：节点流已落地为 `POST /api/v1/agent/chat/stream`，事件为 `intent / tool / answer / done`，HITL pending 用 `pending_confirmation` 事件；`/chat` 的五项 JSON 契约未改。详见 §8。
+
 ---
 
 ## 2. 决策一：R5 —— 模型的 `content` 被丢了
@@ -68,6 +72,8 @@ R5 原来登记在 README 风险表第 525 行，说的是：模型同时返回"
 
 一句白话：先把模型说的话送到人眼前（便宜、无争议）；要不要把这句话说回给模型自己听（贵、且还没证明有用），等有准确率数字再说。
 
+**Day 19 实施口径（2026-10-27，按当天裁定）**：R5 本次只做“送到人眼前”这一半——`assistant_content` 进入 SSE 的 `intent` / `tool` 事件；它走按请求隔离的旁路收集器（`app/observability/assistant_content.py`），**不进 State、也不改 TraceEvent payload**。这样既完成了用户可见的 R5，又不改变已有持久化事件契约与其精确 payload 守卫。事件层的 `assistant_content` 仍是未做项；将来若要把这句话回喂模型（方案 B），必须先落事件层或另做对照实验。
+
 ---
 
 ## 3. 决策二：继续 `asyncio.to_thread` 还是换 `AsyncOpenAI`
@@ -85,6 +91,8 @@ R5 原来登记在 README 风险表第 525 行，说的是：模型同时返回"
 | 回滚难度 | — | 低（改动集中在 `llm.py` 一个文件，调用点签名不变） |
 
 **推荐：现在不换，把 B 绑到"要做 token 流"那一天。** 理由只有一条但很硬：A 已经足够跑节点流，而节点流才是用户真正要的东西（§1）。B 的收益（原生异步迭代）今天兑现不了，成本（重验超时 + 改桩）却是立即发生的——这就是 Day 8 一直在避免的"为还没出现的需求付钱"。
+
+**2026-10-27 补充**：Day 19 的节点流实现**没有换客户端**（仍同步 `OpenAI` + `to_thread`），与本节推荐一致。token 探针已确认 `AsyncOpenAI` 能收到传输层 chunk，但 `glm-4.6v` 的 64 token 被 reasoning 全吃掉、`delta.content` 为空（§8）。换客户端的决定继续留到真正做 token 展示那天。
 
 探针顺手确认过一件事，记在这里省得将来再查：`openai 3.29.0` 里 `AsyncOpenAI.chat` 存在，届时不需要换 SDK。
 
@@ -123,6 +131,8 @@ Step 3 §6 已经定了"**事件流永不参与 LLM 上下文构造**"，并写�
 - **T1（开始做流式）** → 必须同时带上 §2 的方案 A（`assistant_content` 进事件）和本节的 B（回喂压缩）。
 - **T4（R1 任一门槛被越过）** → 本节 B 的独立触发线，即使不做流式，越过门槛也要压缩回喂。
 
+**2026-10-27 触发状态**：工具数已是 **8 个（> 6）**，T4 触发线在 Day 18 就已越过；T1 也在 Day 19 触发（节点流已实现）。按本节规则，R1 的 B（回喂压缩）**已在 Day 19 登记为 Day 20 的独立 Step**，不再等“以后”。
+
 ---
 
 ## 5. 两份文档的分工（避免平行论述）
@@ -137,7 +147,7 @@ Step 3 §6 已经定了"**事件流永不参与 LLM 上下文构造**"，并写�
 
 ---
 
-## 6. 本步验收自查
+## 6. 本步验收自查（Day 8 历史；Day 19 已改代码，见 §8）
 
 - [x] 文档存在
 - [x] R5 有明确决策：方案 A 先做（只进事件），方案 B 延后且必要性标为"未证明"
@@ -151,5 +161,33 @@ Step 3 §6 已经定了"**事件流永不参与 LLM 上下文构造**"，并写�
 
 - token 流的**逐字节流策略**（每 50ms 推一次还是每块推一次）——前端形态没定之前定了也是猜。
 - 压缩版 `result` 的具体形状（截断 / 摘要 / 只留头部字段）——留给 T4 那天，且需要 Step 4 的准确率基线做参照。
-- `astream` 的 `messages` 模式能否直接给 token 流用——值得探针，但不属于本步（本步零代码）。
-- 前端怎么渲染——Day 8 禁止接 HTTP 端点，流式的对外形态还没决定。
+- ~~`astream` 的 `messages` 模式能否直接给 token 流用~~ —— **Day 19 结论：不能直接给本项目用**。`messages` 模式挂的是 LangChain 回调（`StreamMessagesHandler(BaseCallbackHandler)`），而本项目节点直接调 openai SDK，不经过 LangChain ChatModel，因此不会产生 token 事件。token 展示要在 `app/core/llm.py` 里自己做流式消费（§8）。
+- 前端怎么渲染——Day 8 禁止接 HTTP 端点，流式的对外形态还没决定；Day 19 已有 SSE 端点，但前端仍未接。
+
+---
+
+## 8. Day 19 实现回写（节点流 + token 探针）
+
+### 8.1 节点流已实现
+
+- 端点：`POST /api/v1/agent/chat/stream`，与 `/chat` 并列；`/chat` / `/confirm` / `/cancel` 的 JSON 契约未改。
+- 事件源：`graph.astream(stream_mode="updates")`；事件 `intent / tool / answer / done`，HITL pending 为 `pending_confirmation`（流内事件，不发 409）。
+- 白名单：`tool` 事件只映射 `node/tool/status/round/call_id`；`intent` 映射 `intent/device_id`；**不转发** `observations` / `tool_inputs` / 完整工具结果。
+- `answer` 事件直接复用 `AgentChatResponse`，五项与 `/chat` 同形。
+- R5：`assistant_content` 走 `app/observability/assistant_content.py` 的按请求旁路，进入 `intent` / `tool` 事件；不改 State、不改 TraceEvent payload（§2 补充）。
+- 断连：生成器 `finally` 里以 `status_override="failed"` 补记 run/events（S-3）；记录失败仍 fail-open。
+- 真机证据：真实 uvicorn + 真实模型两次请求，事件分别在 `11.7s / 18.3s / 30.3s` 与 `9.4s / 13.2s / 28.0s` 三批到达；共 6 次 LLM 调用。证据在 `evals/results/day19-sse-*`。
+- 测试：`tests/test_api_agent_stream.py` 2 条；全量 534 passed。`/chat` 五项、HITL pending 形状与 TraceEvent 精确 payload 守卫均未改。
+
+### 8.2 token 流探针（一次性，不入仓库）
+
+- 环境：`openai 3.29.0` 的 `AsyncOpenAI`，`glm-4.6v`，`stream=True`，`max_tokens=64`，`max_retries=0`，一次真实调用。
+- 传输层：收到 **64 个 chunk**，首块 0.809s、末块 1.810s（跨 1.001s）——**chunk 是逐块到达的**，不是一次性返回。
+- 内容层：非空 `delta.content` chunk **0 个**，拼接文本为空；`finish_reason=length`，usage 为 `completion_tokens=64 / reasoning_tokens=63`。`glm-4.6v` 是推理模型，64 token 全被 reasoning 吃掉，还没轮到答案内容。
+- 结论：**AsyncOpenAI + stream=True 的传输能力已证明**；“逐字显示答案”还不能直接用它，需要更大 token 预算并处理 `delta.reasoning_content`（或确认该端点是否把 reasoning 单独下发）。这仍是 token 流实施日的独立工作，不影响已落地的节点流。
+
+### 8.3 本次不做的
+
+- R1 回喂压缩：触发线已越过（8 工具 > 6），按裁定单独放 **Day 20**。
+- S-13：SSE 无 `Last-Event-ID` / 断线续传；客户端断线重试会重复 LLM 调用与 run，本轮不做。
+- token 流本体、前端渲染、逐块推送策略。

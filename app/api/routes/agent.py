@@ -14,12 +14,15 @@ observability_service 落库。图是唯一装配点，所以观测开关挂在�
 记录失败一律 fail-open：可观测性不是业务前置条件。
 """
 
+import json
 import logging
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, status
+from fastapi.responses import StreamingResponse
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,6 +31,11 @@ from app.agent.graph import resume_agent
 from app.agent.state import new_agent_state, this_turn
 from app.api.deps import AgentGraph, DbSession
 from app.core.exceptions import NotFoundError
+from app.observability.assistant_content import (
+    AssistantContent,
+    InMemoryAssistantContent,
+    use_assistant_content,
+)
 from app.observability.trace_store import InMemoryTrace, TraceEvent, use_trace
 from app.schemas.agent import (
     AgentCancelRequest,
@@ -110,7 +118,12 @@ async def _invoke(
 
 
 async def _record_run(
-    graph: AgentGraph, run: _ObservedRun | None, out: dict, snapshot
+    graph: AgentGraph,
+    run: _ObservedRun | None,
+    out: dict,
+    snapshot,
+    *,
+    status_override: str | None = None,
 ) -> None:
     """在响应组装前落库；任何异常只记日志，绝不改变响应/状态码（fail-open）。"""
     if run is None:
@@ -119,7 +132,9 @@ async def _record_run(
     if factory is None:
         return
     try:
-        if _interrupts(snapshot):
+        if status_override is not None:
+            run_status = status_override
+        elif _interrupts(snapshot):
             run_status = "paused"
         elif this_turn(out, "errors"):
             run_status = "failed"
@@ -208,27 +223,39 @@ def _user_conflict() -> HTTPException:
     )
 
 
-@router.post("/chat", response_model=AgentChatResponse)
-async def chat(request: AgentChatRequest, graph: AgentGraph) -> AgentChatResponse:
+async def _prepare_chat(
+    request: AgentChatRequest, graph: AgentGraph
+) -> tuple[str, dict, PendingConfirmation | None]:
+    """chat 与 chat/stream 共用的预检：只做判断，不调用图。
+
+    返回 (thread_id, graph_input, 已存在的 pending)。pending 由调用方决定形态：
+    /chat 仍返回 409，/chat/stream 走流内 pending_confirmation 事件。
+    """
     if request.thread_id is None:
         thread_id = uuid4().hex
         # user_id 只在开新会话时写入；之后由 checkpoint 继承（turn_start 不重置）。
-        graph_input: dict = new_agent_state(request.message, user_id=request.user_id)
-    else:
-        thread_id = request.thread_id
-        # 先检查再调用：provided-but-unknown 直接 404；有 pending 直接 409。
-        # 后者防的是 N-9-D 探针观察到的行为：普通新输入会替换掉旧的 pending。
-        snapshot = await _snapshot_or_404(graph, thread_id)
-        interrupts = _interrupts(snapshot)
-        if interrupts:
-            raise _pending_conflict(_to_pending(_pending_value(snapshot)))
-        stored_user_id = snapshot.values.get("user_id")
-        # 省略 = 继承；显式值必须与 checkpoint 一致（stored None 与显式值也算不同）。
-        # 显式不同时拒绝而不是覆盖：否则任何客户端都能靠换 user_id 认领别人的会话记忆。
-        if request.user_id is not None and request.user_id != stored_user_id:
-            raise _user_conflict()
-        # 续轮只传 user_input：不把 user_id 再写一遍，继承语义只有一处来源。
-        graph_input = {"user_input": request.message}
+        return thread_id, new_agent_state(request.message, user_id=request.user_id), None
+
+    thread_id = request.thread_id
+    # 先检查再调用：provided-but-unknown 直接 404；有 pending 直接返回给调用方。
+    # 后者防的是 N-9-D 探针观察到的行为：普通新输入会替换掉旧的 pending。
+    snapshot = await _snapshot_or_404(graph, thread_id)
+    if _interrupts(snapshot):
+        return thread_id, {}, _to_pending(_pending_value(snapshot))
+    stored_user_id = snapshot.values.get("user_id")
+    # 省略 = 继承；显式值必须与 checkpoint 一致（stored None 与显式值也算不同）。
+    # 显式不同时拒绝而不是覆盖：否则任何客户端都能靠换 user_id 认领别人的会话记忆。
+    if request.user_id is not None and request.user_id != stored_user_id:
+        raise _user_conflict()
+    # 续轮只传 user_input：不把 user_id 再写一遍，继承语义只有一处来源。
+    return thread_id, {"user_input": request.message}, None
+
+
+@router.post("/chat", response_model=AgentChatResponse)
+async def chat(request: AgentChatRequest, graph: AgentGraph) -> AgentChatResponse:
+    thread_id, graph_input, pending = await _prepare_chat(request, graph)
+    if pending is not None:
+        raise _pending_conflict(pending)
 
     out, observed = await _invoke(graph, graph_input, thread_id)
 
@@ -245,6 +272,198 @@ async def chat(request: AgentChatRequest, graph: AgentGraph) -> AgentChatRespons
         )
 
     return _response(thread_id, out)
+
+
+# --- Day 19：节点流 SSE ------------------------------------------------------
+#
+# 事件源是 graph.astream(stream_mode="updates")，但每个节点更新只取白名单字段，
+# 绝不把 observations / tool_inputs / 完整工具结果原样转发。工具的状态来自本请求
+# 的 TraceEvent（同一条请求内的旁路），assistant_content 来自 R5 的旁路收集器。
+
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+_TOOL_EVENT_NODES = frozenset({"executor", "propose_control", "execute_approved"})
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _content_for(items: list[AssistantContent], node: str) -> str | None:
+    for item in reversed(items):
+        if item.node == node:
+            return item.content
+    return None
+
+
+def _tool_calls_from_events(events: list[TraceEvent]) -> list[dict]:
+    """只保留白名单字段；同一次调用可能同时有 requested/gated 或 executed。"""
+    seen: set[tuple] = set()
+    calls: list[dict] = []
+    for event in events:
+        if event.type not in ("tool_executed", "tool_gated"):
+            continue
+        key = (event.node, event.tool, event.call_id, event.status)
+        if key in seen:
+            continue
+        seen.add(key)
+        calls.append(
+            {
+                "node": event.node,
+                "tool": event.tool,
+                "status": event.status,
+                "round": event.round,
+                "call_id": event.call_id,
+            }
+        )
+    return calls
+
+
+async def _record_stream_failure(
+    graph: AgentGraph, run_id: str, thread_id: str, started_at: datetime, trace: InMemoryTrace
+) -> None:
+    """断连/异常路径也要落 run：状态强制 failed，避免半份数据被记成 ok。"""
+    try:
+        snapshot = await graph.aget_state(_config(thread_id))
+        out = snapshot.values or {}
+        await _record_run(
+            graph,
+            _ObservedRun(run_id, thread_id, started_at, trace.events),
+            out,
+            snapshot,
+            status_override="failed",
+        )
+    except Exception:
+        logger.exception("agent run 记录失败（流式异常/断开）thread_id=%s", thread_id)
+
+
+async def _stream_chat(
+    graph: AgentGraph, graph_input: dict, thread_id: str
+) -> AsyncIterator[str]:
+    run_id = uuid4().hex
+    started_at = datetime.now(timezone.utc)
+    trace = InMemoryTrace()
+    contents = InMemoryAssistantContent()
+    trace_cursor = 0
+    content_cursor = 0
+    recorded = False
+    try:
+        with use_trace(trace), use_assistant_content(contents):
+            async for chunk in graph.astream(
+                graph_input, _config(thread_id), stream_mode="updates"
+            ):
+                new_trace = trace.events[trace_cursor:]
+                trace_cursor += len(new_trace)
+                new_contents = contents.items[content_cursor:]
+                content_cursor += len(new_contents)
+                if not isinstance(chunk, dict):
+                    continue
+                for node, update in chunk.items():
+                    if node == "__interrupt__" or not isinstance(update, dict):
+                        continue
+                    if node == "intent":
+                        yield _sse(
+                            "intent",
+                            {
+                                "thread_id": thread_id,
+                                "intent": update.get("intent"),
+                                "device_id": update.get("device_id"),
+                                "assistant_content": _content_for(new_contents, "intent"),
+                            },
+                        )
+                    elif node in _TOOL_EVENT_NODES:
+                        for call in _tool_calls_from_events(new_trace):
+                            yield _sse(
+                                "tool",
+                                {
+                                    "thread_id": thread_id,
+                                    **call,
+                                    "assistant_content": _content_for(new_contents, node),
+                                },
+                            )
+
+        snapshot = await graph.aget_state(_config(thread_id))
+        out = snapshot.values or {}
+        await _record_run(
+            graph,
+            _ObservedRun(run_id, thread_id, started_at, trace.events),
+            out,
+            snapshot,
+        )
+        recorded = True
+
+        if _interrupts(snapshot):
+            pending = _to_pending(_pending_value(snapshot))
+            yield _sse(
+                "pending_confirmation",
+                {
+                    "thread_id": thread_id,
+                    "pending_confirmation": pending.model_dump(),
+                },
+            )
+            yield _sse(
+                "done",
+                {"thread_id": thread_id, "answer_status": "pending_confirmation"},
+            )
+            return
+
+        response = _response(thread_id, out)
+        yield _sse("answer", response.model_dump())
+        yield _sse(
+            "done",
+            {"thread_id": thread_id, "answer_status": response.answer_status},
+        )
+    except Exception:
+        logger.exception("agent 流式执行失败 thread_id=%s", thread_id)
+        if not recorded:
+            await _record_stream_failure(graph, run_id, thread_id, started_at, trace)
+            recorded = True
+        failed = AgentChatResponse(
+            thread_id=thread_id,
+            answer=None,
+            answer_status="failed",
+            errors=["流式执行失败"],
+            pending_confirmation=None,
+        )
+        yield _sse("answer", failed.model_dump())
+        yield _sse("done", {"thread_id": thread_id, "answer_status": "failed"})
+    finally:
+        if not recorded:
+            await _record_stream_failure(graph, run_id, thread_id, started_at, trace)
+
+
+def _pending_stream_response(
+    thread_id: str, pending: PendingConfirmation
+) -> StreamingResponse:
+    async def events() -> AsyncIterator[str]:
+        yield _sse(
+            "pending_confirmation",
+            {"thread_id": thread_id, "pending_confirmation": pending.model_dump()},
+        )
+        yield _sse(
+            "done", {"thread_id": thread_id, "answer_status": "pending_confirmation"}
+        )
+
+    return StreamingResponse(
+        events(), media_type="text/event-stream", headers=_SSE_HEADERS
+    )
+
+
+@router.post("/chat/stream", response_class=StreamingResponse)
+async def chat_stream(
+    request: AgentChatRequest, graph: AgentGraph
+) -> StreamingResponse:
+    thread_id, graph_input, pending = await _prepare_chat(request, graph)
+    if pending is not None:
+        return _pending_stream_response(thread_id, pending)
+    return StreamingResponse(
+        _stream_chat(graph, graph_input, thread_id),
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )
 
 
 async def _confirm_core(

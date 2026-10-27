@@ -29,6 +29,7 @@ from app.agent.state import (
     turn_start_index,
 )
 from app.core.llm import ToolTurn, chat_meta, chat_with_tools
+from app.observability.assistant_content import record_assistant_content
 from app.observability.trace_store import TraceEvent, TraceStore, current_trace
 from app.tools.registry import TOOL_SCHEMAS, ToolSpec, resolve
 
@@ -218,6 +219,7 @@ def make_intent_node(
             meta = await chat_meta(
                 llm, system=INTENT_SYSTEM_PROMPT, user=user_prompt, model=model
             )
+            record_assistant_content("intent", meta.content)
             # 先记事件再解析：JSON 解析失败也要留下"这次模型调用发生过"。
             _emit(
                 trace,
@@ -331,6 +333,7 @@ def make_propose_control_node(
         except Exception:
             # 提议失败不升级成执行错误；confirm_gate 会写“需要人工确认”的拦停说明。
             return {}
+        record_assistant_content("propose_control", result.content)
         calls = result.tool_calls
         _emit(
             trace,
@@ -794,6 +797,7 @@ def make_executor_node(
             model=model,
             turns=_turns_from_state(state),
         )
+        record_assistant_content("executor", result.content)
         calls = result.tool_calls
         _emit(
             trace,
