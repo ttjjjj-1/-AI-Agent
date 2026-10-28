@@ -1090,7 +1090,7 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **测试**：先红后改，12 条新测试（rewrite 单元 9：指代改写 / 显式设备跳过 / 编号与机型词跳过 / 无 history 跳过 / 异常与空输出 fail-open / 200 字符截断 / 只喂最近两轮；工具级 3：`query_rewrite` 进返回且检索用改写后 query / 未装配时 `rewriter_unconfigured` / executor 注入 state history 与图级 rewriter）；全量 **551 passed**（Day 20 的 539 + 12），零真机；runner `--self-check` OK。
 
-**真机验证（2026-10-27，验收账 21 / 25 次 LLM；另 demo 复核 1 次，共 22）**：验收三件套——① T3 **verdict=1、`rag_measure_hit=True`、49.68 答对**（9 次；calls 与基线一致说明模型自带设备锚点、规则跳过按设计生效）；② T1 verdict=1 无回归（8 次，不调检索）；③ **离线对比**（4 条指代 query，raw vs rewritten）：T3 原问句「比正常范围高多少？」**原 query 未进 top-5 → 改写后命中压缩机手册 §2（第 5 位）**，其余 2 条持平、1 条名次 2→3 仍命中。证据：`evals/results/day22-rewrite-offline-20261027.txt`、`day22-cross-turn-20261027-T3.csv`、`day22-cross-turn-20261027-T1.csv`。演示：`python scripts/demo.py`（前置检查 env + `/health`；骨架 + Query Rewrite 一步，其余 7 步 Day 21 补全）。
+**真机验证（2026-10-27，验收账 21 / 25 次 LLM；另 demo 复核 2 次，共 23）**：验收三件套——① T3 **verdict=1、`rag_measure_hit=True`、49.68 答对**（9 次；calls 与基线一致说明模型自带设备锚点、规则跳过按设计生效）；② T1 verdict=1 无回归（8 次，不调检索）；③ **离线对比**（4 条指代 query，raw vs rewritten）：T3 原问句「比正常范围高多少？」**原 query 未进 top-5 → 改写后命中压缩机手册 §2（第 5 位）**，其余 2 条持平、1 条名次 2→3 仍命中。证据：`evals/results/day22-rewrite-offline-20261027.txt`、`day22-cross-turn-20261027-T3.csv`、`day22-cross-turn-20261027-T1.csv`。演示：`python scripts/demo.py`（前置检查 env + `/health`；骨架 + Query Rewrite 一步，其余 7 步 Day 21 补全）。
 
 **已知边界（QR-6，非缺陷）**：改写器与 intent 层存在功能重叠。当 intent 已解析出 `device_id` 时，模型给出的 query 自带设备锚点，改写器规则跳过。**这是分层设计的结果**：intent 层做粗粒度消解，改写器做检索前的兜底——不是"唯一防线"，是"第二道兜底"（T3 真机 calls=9 就是这个事实的直接证据）。
 
