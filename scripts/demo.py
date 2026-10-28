@@ -10,83 +10,86 @@
 
 用法：
     python scripts/demo.py
-
-说明：Query Rewrite 这一步直接复用 app/rag 的改写器与检索器（不经过 HTTP），
-所以服务没起也能单独演示；后续依赖 HTTP 端点的 7 步在 Day 21 接入时再校验服务可达。
-本步会真实调用模型 1 次 + embedding 若干次，请按预算授权运行。
 """
 
 import asyncio
+import os
 import sys
 from pathlib import Path
-from typing import Awaitable, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+HEALTH_URL = "http://127.0.0.1:8000/health"
+
 HISTORY = [
-    {
-        "user_input": "3 号机的温度是多少？",
-        "final_answer": "3号机的最新温度是109.68。",
-        "history_status": "ok",
-    }
+    {"user_input": "3 号机的温度是多少？", "final_answer": "109.68°C", "history_status": "ok"}
 ]
-QUESTION = "比正常范围高多少？"
-EXPECTED_FILE = "A系列压缩机维修手册.md"
+RAW_QUERY = "比正常范围高多少？"
 EXPECTED_SECTION = "运行参数规格"
 
 
-async def step_query_rewrite() -> None:
-    """指代消解：把「比正常范围高多少？」改写成自包含查询，再对比检索命中。"""
+def check_prerequisites() -> None:
+    """失败时给可操作的错误，不往下跑成一半。"""
+    if not os.getenv("ZHIPUAI_API_KEY"):
+        print("❌ 环境变量 ZHIPUAI_API_KEY 未设置")
+        print("   请设置：export ZHIPUAI_API_KEY=your_key")
+        sys.exit(1)
+
+    import httpx
+
+    try:
+        response = httpx.get(HEALTH_URL, timeout=3)
+    except httpx.HTTPError:
+        print("❌ 服务未启动或端口不是 8000")
+        print("   请运行：python scripts/run_server.py")
+        sys.exit(1)
+    if response.status_code != 200:
+        print(f"❌ 服务 /health 返回 {response.status_code}")
+        print("   请运行：python scripts/run_server.py")
+        sys.exit(1)
+
+
+async def demo_query_rewrite() -> None:
+    """演示 Query Rewrite：raw vs rewritten 的检索命中对比（直接调改写器，不发 HTTP）。"""
+    print("\n✅ 第 1 步（Day 22 骨架）：Query Rewrite")
+    print("─" * 60)
+
     from app.api.deps import get_query_rewriter, get_retriever
 
     rewriter = get_query_rewriter()
     retriever = await get_retriever()
     filters = {"device_type": "compressor"}
 
-    print(f"  对话历史：用户「{HISTORY[0]['user_input']}」→ 助手「{HISTORY[0]['final_answer']}」")
-    print(f"  当前问题：{QUESTION}")
+    print(f"   对话历史：用户「{HISTORY[0]['user_input']}」→ 助手「{HISTORY[0]['final_answer']}」")
+    print(f"   原始 query：{RAW_QUERY}")
 
-    rewrite = await rewriter.rewrite(QUESTION, HISTORY)
-    print(f"  改写结果：{rewrite.rewritten}")
-    print(f"  skipped={rewrite.skipped}  reason={rewrite.reason}")
+    rewrite = await rewriter.rewrite(RAW_QUERY, HISTORY)
+    print(f"   改写后：    {rewrite.rewritten}")
+    print(f"   跳过判定：  {rewrite.skipped}（reason: {rewrite.reason}）")
 
-    raw_chunks = await retriever.search(QUESTION, top_k=5, filters=filters)
+    raw_chunks = await retriever.search(RAW_QUERY, top_k=5, filters=filters)
     new_chunks = await retriever.search(rewrite.rewritten, top_k=5, filters=filters)
 
-    def hit_rank(chunks) -> str:
-        for rank, chunk in enumerate(chunks, start=1):
-            if chunk.source_file == EXPECTED_FILE and EXPECTED_SECTION in chunk.section:
-                return f"命中（第 {rank} 位）"
-        return "未命中"
+    def hit(chunks) -> bool:
+        return any(EXPECTED_SECTION in chunk.section for chunk in chunks)
 
-    print(f"  目标块：{EXPECTED_FILE} §{EXPECTED_SECTION}")
-    print(f"  原 query 检索：{hit_rank(raw_chunks)}")
-    print(f"  改写后检索：{hit_rank(new_chunks)}")
+    raw_hit = hit(raw_chunks)
+    new_hit = hit(new_chunks)
+    print(f"   raw 检索命中：       {raw_hit}")
+    print(f"   rewritten 检索命中： {new_hit}")
 
+    if not raw_hit and new_hit:
+        print("   ✅ 改写有效：raw 未命中 → rewritten 命中")
+    else:
+        print("   ⚠️  改写效果中性或无效（检查语料是否变化）")
 
-# (步骤名, 说明, 函数)；函数为 None 的是 Day 21 补全的占位步骤。
-STEPS: list[tuple[str, str, Callable[[], Awaitable[None]] | None]] = [
-    ("query_rewrite", "Query Rewrite：指代消解 → 检索命中", step_query_rewrite),
-    ("device_query", "设备实时状态查询", None),
-    ("work_order", "设备工单查询", None),
-    ("rag_citation", "知识库检索与引用", None),
-    ("memory", "跨会话长期记忆", None),
-    ("hitl", "高风险操作人工确认", None),
-    ("sse_stream", "节点流 SSE 事件", None),
-    ("observability", "AgentRun / AgentEvent 可观测性", None),
-]
+    print("\n   其余 7 步（健康问答 / 知识检索引用 / 工单 / 记忆 / HITL / SSE / 可观测性）")
+    print("   将在 Day 21 补全。")
 
 
 def main() -> int:
-    completed = 0
-    for index, (name, title, step) in enumerate(STEPS, start=1):
-        print(f"\n[{index}/8] {name} —— {title}")
-        if step is None:
-            print("  （Day 21 补全）")
-            continue
-        asyncio.run(step())
-        completed += 1
-    print(f"\n本次完成 {completed} 步；其余步骤待 Day 21 补全。")
+    check_prerequisites()
+    asyncio.run(demo_query_rewrite())
     return 0
 
 

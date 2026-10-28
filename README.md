@@ -1084,15 +1084,17 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **真机回归（2026-10-27，预算追加后实耗 33 次）**：冒烟「3 号机怎么样」4 次调用通过（health 结果 145 字节不触发截断）；M1 与 Day 18 基线一致 PASS（6 次）；M2 与基线同签名 FAIL（`params_ok=False` 已知边界，非 R1 波及，5 次）；T3 首跑被 `--max-calls 8` 预算闸掐断（`BudgetExceeded`，E-5 口径半条记录=运行 bug，harness 参数问题，非模型错误、非截断引起；T3 结构上需要 8 次调用），cap=9 重跑 **verdict=1、passed、答案含 49.68、`rag_measure_hit=True`**（7 次）——`search_knowledge` 回放（4.5–9KB）被截断后模型仍答对测量差值。嵌入 API 4 次。证据：`evals/results/day20-single-turn-20261027-M1.csv`、`day20-single-turn-20261027-M2.csv`、`day20-cross-turn-20261027-T3.csv`（掐断留档）与 `day20-cross-turn-20261027-T3-rerun.csv`。
 
-### Query Rewrite（Day 22）
+### Day 22：Query Rewrite（RAG 检索前的指代消解）
 
 **实现（方案 A + 混合，裁定）**：`search_knowledge` 检索前做指代消解——[app/rag/rewrite.py](app/rag/rewrite.py) 的 `QueryRewriter` 规则先判（query 含数字设备 ID / `A-\d{3}` 编号 / 五个机型词 → `explicit_device_id`/`explicit_device_type` 跳过，0 次 LLM；无 history → `no_history` 跳过），只有既无设备锚点又有上下文时才调一次模型；失败或空输出 fail-open 用原 query（`llm_failed`）；改写结果 strip + **cap 200 字符**（与 `query` 参数上限一致）。提示词只喂最近 1–2 轮 history。`app/rag` 不 import `app.core`（§12.5 决定四）：改写器构造参数是 `complete(system, user)` 可等待函数，由组合根把 `app.core.llm.chat` 包进去注入。工具返回 dict 新增可观测块 `query_rewrite{original, rewritten, skipped, reason}`——**这是给模型和用户看的，不是审计记录**（审计看 `tool_inputs` / `tool_executed`）。依赖注入链：registry 声明 `rewriter`+`history` → `_resolve_deps` → executor/execute_approved 用 `_history_window(state)` 传 history（直读 `state["history"]` 被收口守卫拒绝）；`build_agent_graph` 与 `app/api/deps.py`、`evals/runner.py` 均已装配（runner 用同一个 `CountingLLM`，改写调用计入 `--max-calls`）。
 
 **测试**：先红后改，12 条新测试（rewrite 单元 9：指代改写 / 显式设备跳过 / 编号与机型词跳过 / 无 history 跳过 / 异常与空输出 fail-open / 200 字符截断 / 只喂最近两轮；工具级 3：`query_rewrite` 进返回且检索用改写后 query / 未装配时 `rewriter_unconfigured` / executor 注入 state history 与图级 rewriter）；全量 **551 passed**（Day 20 的 539 + 12），零真机；runner `--self-check` OK。
 
-**真机验证（2026-10-27，LLM 22 次）**：验收三件套——① T3 **verdict=1、`rag_measure_hit=True`、49.68 答对**（9 次；calls 与基线一致说明模型自带设备锚点、规则跳过按设计生效）；② T1 verdict=1 无回归（8 次，不调检索）；③ **离线对比**（4 条指代 query，raw vs rewritten）：T3 原问句「比正常范围高多少？」**原 query 未进 top-5 → 改写后命中压缩机手册 §2（第 5 位）**，其余 2 条持平、1 条名次 2→3 仍命中（1 次 demo 复核同结果）。证据：`evals/results/day22-rewrite-offline-20261027.txt`、`day22-cross-turn-20261027-T3.csv`、`day22-cross-turn-20261027-T1.csv`。演示：`python scripts/demo.py`（骨架 + Query Rewrite 一步，其余 7 步 Day 21 补全）。
+**真机验证（2026-10-27，验收账 21 / 25 次 LLM；另 demo 复核 1 次，共 22）**：验收三件套——① T3 **verdict=1、`rag_measure_hit=True`、49.68 答对**（9 次；calls 与基线一致说明模型自带设备锚点、规则跳过按设计生效）；② T1 verdict=1 无回归（8 次，不调检索）；③ **离线对比**（4 条指代 query，raw vs rewritten）：T3 原问句「比正常范围高多少？」**原 query 未进 top-5 → 改写后命中压缩机手册 §2（第 5 位）**，其余 2 条持平、1 条名次 2→3 仍命中。证据：`evals/results/day22-rewrite-offline-20261027.txt`、`day22-cross-turn-20261027-T3.csv`、`day22-cross-turn-20261027-T1.csv`。演示：`python scripts/demo.py`（前置检查 env + `/health`；骨架 + Query Rewrite 一步，其余 7 步 Day 21 补全）。
 
-**已知缺口（登记，不假装证到）**：`query_rewrite` 字段**未在 T3/T1 端到端日志观测**（跑 T3 时 runner 还没加该打印；单测覆盖注入链路，runner `--verbose` 现已支持下次真跑可见）——见已知缺口表 QR-1。
+**已知边界（QR-6，非缺陷）**：改写器与 intent 层存在功能重叠。当 intent 已解析出 `device_id` 时，模型给出的 query 自带设备锚点，改写器规则跳过。**这是分层设计的结果**：intent 层做粗粒度消解，改写器做检索前的兜底——不是"唯一防线"，是"第二道兜底"（T3 真机 calls=9 就是这个事实的直接证据）。
+
+**已知缺口（登记，不假装证到）**：`query_rewrite` 字段**未在 T3/T1 端到端日志观测**（跑 T3 时 runner 还没加该打印，且该轮规则跳过未触发改写；字段正确性由单测覆盖，runner `--verbose` 现已支持下次真跑可见）——见已知缺口表 QR-1（QR-6 是设计边界，不入缺口表）。
 
 ### 已知缺口汇总（G-1..G-17 + G-3b + G3-5 + O-1 + O-2 + S-13 + R1 + QR-1 + M-9 风险）
 
@@ -1316,7 +1318,8 @@ docs/                             # 设计文档（各份的"设计 / 实测回�
 ├── rag-design.md                 # Day 12：语料与问答对 / A 案切块 / 嵌入与检索接口 / 层 1 评测与两口径 / §12 十一轮裁定 / §14 1C 设计与冒烟
 ├── hitl-design.md                # Day 13：N-9 证伪 / 模拟工具契约 / payload / resume / 状态机 / HTTP / answer_status / N-7 三案 / 裁定与实现记录
 ├── postgres-checkpointer-design.md # Day 16 M-9：方案 A / setup 与 Alembic 双轨 / lifespan 池 / 404 语义 / 桩测 / M9-1..M9-10 风险 / 真机预算
-├── interview-notes.md            # Day 16 起草、Day 22 增至 7 段面试话术（问题→发现→修法→证据；§7 含 2 个追问预案）
+├── interview-notes.md            # Day 16 起草、Day 22 增至 7 段面试话术（问题→发现→修法→证据；§7 含 3 个追问预案）
+├── number-lockdown.md            # Day 22：数字锁定表（只填验证过的数字，其余 Day 21 补全）
 └── longterm-memory-design.md     # Day 14：user_id 数据流 / user_memory 契约 / 两个偏好 Tool / 方案 C 自动召回与结构化注入 / 跨会话评测 / 已知缺口
                                   # 各设计文档之间按小节互相引用，改编号必须同步改其余文档
 
