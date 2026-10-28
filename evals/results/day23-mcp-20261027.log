@@ -1,0 +1,17 @@
+[client→server] {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smartops-demo","version":"0.1"}}}
+[server stderr] smartops-mcp: stdio server started (protocol 2025-06-18)
+[server→client] {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"smartops-mcp","version":"0.1.0"}}}
+[client] 握手完成：protocol=2025-06-18 server=smartops-mcp
+[client→server] {"jsonrpc":"2.0","method":"notifications/initialized"}
+[client→server] {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+[server→client] {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_device_health_summary","description":"按数字设备 ID 查询健康摘要：运行状态、最新温度与压力、近 30 天告警数、未完成工单数。只读操作。","inputSchema":{"description":"工具入参契约，用于校验**模型给出的**参数（不是 Python 调用方的）。\n\nPython 侧调用仍然不做入参校验——那是 Day 5 定下的边界：device_id=0 要走到\nService 抛 DeviceNotFoundError。这里加约束只作用于 LLM Tool Calling 那条路径，\n让明显非法的参数在进数据库之前就被拦下并回喂给模型纠正。","properties":{"device_id":{"minimum":1,"title":"Device Id","type":"integer"}},"required":["device_id"],"title":"DeviceIdParams","type":"object"}},{"name":"query_work_order","description":"按数字设备 ID 查询该设备的工单明细（工单 ID、标题、状态、优先级、创建与完成时间）。只读操作，不能创建、修改或关闭工单。status 可选 pending / in_progress / completed / unfinished；unfinished 表示未完成。limit 默认 10、最多 50。","inputSchema":{"properties":{"device_id":{"minimum":1,"title":"Device Id","type":"integer"},"status":{"anyOf":[{"enum":["pending","in_progress","completed","unfinished"],"type":"string"},{"type":"null"}],"default":null,"title":"Status"},"limit":{"default":10,"maximum":50,"minimum":1,"title":"Limit","type":"integer"}},"required":["device_id"],"title":"QueryWorkOrderParams","type":"object"}}]}}
+[client] tools/list 返回 2 个工具：['get_device_health_summary', 'query_work_order']
+[client→server] {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_device_health_summary","arguments":{"device_id":3}}}
+[server→client] {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"device_id\": 3, \"status\": \"fault\", \"latest_temperature\": 109.68, \"latest_pressure\": 2.47, \"recent_alarm_count\": 6, \"active_work_order_count\": 1}"}]}}
+[client] 健康摘要：device_id=3 status=fault 温度=109.68
+[client→server] {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query_work_order","arguments":{"device_id":3,"limit":3}}}
+[server→client] {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"items\": [{\"id\": 1, \"device_id\": 3, \"title\": \"紧急维修 compressor_003\", \"description\": \"设备 A-003 发生故障，需要立即维修\", \"status\": \"pending\", \"priority\": \"critical\", \"created_at\": \"2026-09-25T09:16:25.825363+00:00\", \"completed_at\": null}], \"returned\": 1, \"has_more\": false}"}]}}
+[client] 工单查询：returned=1
+[client→server] {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"delete_all_devices","arguments":{}}}
+[server→client] {"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"Unknown tool: delete_all_devices"}}
+[client] 未知工具按预期被拒：code=-32602 message=Unknown tool: delete_all_devices

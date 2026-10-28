@@ -5,8 +5,10 @@
 
 | 数字 | 值 | 验证命令 | 最后验证 |
 |---|---|---|---|
-| 全量测试 | 551 passed | `PYTHONPATH=. python -m pytest -q` | Day 22（2026-10-27） |
+| 全量测试 | 561 passed | `PYTHONPATH=. python -m pytest -q` | Day 23（2026-10-28） |
 | Query Rewrite 离线对比 | 「比正常范围高多少」raw 未命中 → rewritten 命中压缩机手册 §2（第 5 位） | `cat evals/results/day22-rewrite-offline-20261027.txt` | Day 22（2026-10-27） |
+| MCP 暴露工具数 | 2（`get_device_health_summary` / `query_work_order`） | `PYTHONPATH=. python -m pytest tests/test_mcp_server.py -k tools_list -q` | Day 23（2026-10-28） |
+| MCP 测试数 | 10 passed | `PYTHONPATH=. python -m pytest tests/test_mcp_server.py -q` | Day 23（2026-10-28） |
 
 ## 待补全（Day 21，占位）
 

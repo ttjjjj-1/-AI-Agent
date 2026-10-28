@@ -61,3 +61,18 @@
   规则先判断，明确时零成本；不明确时才调一次 LLM（实测 5–15 秒量级）。而且实测发现，intent 层已经解析出 device_id 时改写器会跳过——这是分层的自然结果，不是优化。真正的成本控制是「让不该改写的地方不改写」，不是「让改写更快」。
 - **追问 C：「为什么不做成独立的工具或 Agent 节点？」**
   工具内做是单点收口——所有检索类工具都能复用同一个改写器；做成独立 Agent 节点会违反分层（Agent 节点不得执行业务逻辑）。改写的本质是检索前的预处理，属于 RAG 流水线的一部分（AGENTS.md §8 本来就把 Query Rewrite 列为 RAG 第一段）。
+
+## 8. MCP 的职责边界
+
+- **问题**：外部 AI 客户端想直接调用平台能力，怎么接？MCP 是不是"第二套 API"？
+- **发现**：MCP 只是**传输与发现协议**（stdio + JSON-RPC 2.0 按行分隔 + initialize/tools/list/tools/call），它不负责业务语义、权限与审计。把它做成第二套业务实现，就会和 Agent 側的工具契约漂移——同一件事两处参数校验、两处错误文案。
+- **修法**：MCP 层做成**薄适配器**——工具清单与 `inputSchema` 全部来自 `app.tools.registry`（唯一授权来源），只暴露两个只读、只依赖 `session_factory` 的工具；`tools/call` 走 `resolve()` + 同一份 Pydantic 校验。错误分两层：协议问题回 JSON-RPC error（-32600/-32601/-32602/-32700），工具失败回 `result.isError=true`。stdout 是纯协议流，诊断只走 stderr。
+- **证据**：10 条测试（含"stdout 只有 JSON 行"与 AST 打印守卫）；端到端 demo：initialize 握手 → tools/list 恰两个工具 → 真实查库返回 `device_id=3, status=fault, 109.68`，未知工具 `delete_all_devices` 按预期 `-32602`。证据 `evals/results/day23-mcp-20261027.log`。
+- **边界**：不做鉴权/审计（适配器不是边界）；不暴露 `search_knowledge`（retriever 建索引与改写调用不适合外部客户端触发）；协议版本固定 2025-06-18。
+
+### 追问预案
+
+- **追问 A：「为什么不用官方 mcp SDK？」**
+  本轮方案 B 的硬约束是零新依赖——SDK 会带进 `httpx-sse` / `sse-starlette` / `python-multipart` 三个未安装的传递依赖。而且我们只暴露两个只读工具，SDK 的传输抽象用不上；手写 ~150 行反而能讲清"行分隔、stdout 纯净、两层错误"这些协议细节。若将来要接 Streamable HTTP 或资源/提示词等完整能力，再换 SDK 是替换适配器内部实现，不影响注册表。
+- **追问 B：「MCP 暴露了工具，是不是等于绕过了 Agent 的风险闸门？」**
+  是——所以白名单只放了两个只读工具，`risk=low`、无副作用；`simulated_device_control` 这类高风险工具不会出现在 `EXPOSED_TOOLS`。真要暴露写操作，必须在 MCP 层之外单独设计审批位（HITL 的 `interrupt()` 依赖 checkpointer，stdio 单会话适配不了），那是另一天的题，当前明确不做。
