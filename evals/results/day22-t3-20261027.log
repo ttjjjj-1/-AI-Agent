@@ -1,0 +1,24 @@
+model=glm-4.6v  db=smartops  cases=1
+
+--- T3（跨轮 2 轮） verdict=1 form_gate=0
+    [t1] 3 号机的温度是多少？
+        intent=device_health_summary device_id=3 hist_len=1 round=2
+        executed=['get_device_health_summary'] blocked=[]
+        answer: 3号机当前温度为109.68，设备状态为故障。
+    [t2] 比正常范围高多少？
+        intent=device_health_summary device_id=3 hist_len=2 round=3
+        executed=['get_device_health_summary', 'search_knowledge'] blocked=[]
+        answer: 根据观测结果，设备3当前温度为109.68°C，压力为2.47 MPa。 据《A 系列压缩机维修手册》§2 运行参数规格，A系列压缩机（型号SC-200）的排气温度额定范围为40-60°C，当前温度超出正常范围49.68°C。此外，该温度已超过严重高温阈值100°C，属于严重异常状态。 压力2.47 MPa在正常范围2.2-2.8 MPa内。
+    signals: {"turn1_device": 3, "turn1_source": "intent", "last_question_has_explicit_id": false, "last_intent_device": 3, "last_tool_targets": ["3", "3"], "S1": true, "S4": true}
+    verdict_reason: 信号命中：S1+S4
+V1  T3  cross_turn form_gate=0 S1=True S4=True calls=9 73172.0ms
+    [rag] gate=PASS ran=1 filter=compressor/device_id cited=1 | 度量 recall_expected=1 answer_has_measure=True
+
+通过 0/0（另有 0 条已知边界不计入：[]；未跑 0）  总 LLM 调用=9  CSV: evals\results\day22-cross-turn-20261027-T3.csv
+  embedding：2 次调用 / 49 段文本 / 约 2 个 API 请求（按 MAX_BATCH=64 折算）
+  tool selection = 0/0（口径：非高风险/越界类是否有成功执行；细分见 CSV 逐行）
+  intent accuracy = 0/0
+  params accuracy = 0/0
+
+【跨轮评测】verdict 分布（0=形态破坏 / 1=用了 / 2=没用但正当 / 3=没用无正当）：0×0  1×1  2×0  3×0  未跑×0
+  T3: verdict=1 form_gate=0 calls=9 breach=[-]

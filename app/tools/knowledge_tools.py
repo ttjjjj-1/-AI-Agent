@@ -13,12 +13,13 @@
 两个同时给时 `device_id` 赢，理由见 §14.3。
 """
 
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.rag.retriever import Retriever
+from app.rag.rewrite import QUERY_LIMIT, QueryRewrite, QueryRewriter
 from app.services import device_service
 
 # 与层 1 的 KPI 口径同值（docs/rag-design.md §7.2）。刻意不做成入参：让模型调 k 会把
@@ -50,12 +51,28 @@ async def search_knowledge_tool(
     device_type: str | None = None,
     alarm_code: str | None = None,
     top_k: int = TOP_K,
+    rewriter: QueryRewriter | None = None,
+    history: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """检索知识库，返回可直接引用的段落。只读操作。
 
     查不到设备时**让 Service 的 DeviceNotFoundError 往外抛**，不降级成"不过滤检索"：
     降级会返回一批看起来能答问题的块，把错误藏进召回里，比一次失败难发现得多。
+
+    Day 22：检索前先做 Query Rewrite（工具内收口，规则先判、LLM 后补）。改写器与
+    history 由依赖注入而来；两者都没装配时如实记 `rewriter_unconfigured`，检索仍走
+    原 query——改写是增强，不对检索行使否决权。
     """
+    if rewriter is None:
+        rewrite = QueryRewrite(
+            original=query[:QUERY_LIMIT],
+            rewritten=query[:QUERY_LIMIT],
+            skipped=True,
+            reason="rewriter_unconfigured",
+        )
+    else:
+        rewrite = await rewriter.rewrite(query, history or [])
+
     filters: dict[str, Any] = {}
     device_type_source = "none"
 
@@ -73,7 +90,7 @@ async def search_knowledge_tool(
     if alarm_code is not None:
         filters["alarm_code"] = alarm_code
 
-    chunks = await retriever.search(query, top_k=top_k, filters=filters)
+    chunks = await retriever.search(rewrite.rewritten, top_k=top_k, filters=filters)
     results = [
         {
             "doc_title": chunk.doc_title,
@@ -92,6 +109,9 @@ async def search_knowledge_tool(
         "retrieved": len(results),
         "applied_filters": dict(filters),
         "device_type_source": device_type_source,
+        # 给模型和用户看的"改写前 → 改写后"，**不是审计记录**：只留最近一次、不含
+        # history 原文；审计请看 tool_inputs / tool_executed 事件。
+        "query_rewrite": rewrite.as_dict(),
         "results": results,
         "note": (
             ""

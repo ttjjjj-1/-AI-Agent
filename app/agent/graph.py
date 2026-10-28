@@ -68,6 +68,7 @@ def build_agent_graph(
     model: str | None = None,
     checkpointer: Any | None = None,
     retriever_provider: Callable[[], Awaitable[Any]] | None = None,
+    rewriter: Any | None = None,
     hitl: bool | None = None,
     trace: TraceStore | None = None,
     observability_factory: async_sessionmaker[AsyncSession] | None = None,
@@ -137,13 +138,14 @@ def build_agent_graph(
         graph.add_node(
             "execute_approved",
             make_execute_approved_node(
-                session_factory, retriever_provider, trace=trace
+                session_factory, retriever_provider, rewriter=rewriter, trace=trace
             ),
         )
     else:
         graph.add_node("confirm_gate", make_confirm_gate_node())
     graph.add_node("executor", make_executor_node(
-        llm, resolved_model, session_factory, retriever_provider, trace=trace
+        llm, resolved_model, session_factory, retriever_provider,
+        rewriter=rewriter, trace=trace,
     ))
     graph.add_node("analysis", make_analysis_node(llm, resolved_model, trace=trace))
     graph.add_node("turn_end", make_turn_end_node())

@@ -267,6 +267,8 @@ async def test_返回的每条结果都自带引用所需的三个字段() -> No
         "retrieved",
         "applied_filters",
         "device_type_source",
+        # Day 22：改写可观测字段（给模型和用户看，不是审计记录）。
+        "query_rewrite",
         "results",
         "note",
     }
@@ -320,9 +322,10 @@ def test_既有三个工具的依赖保持默认值不变() -> None:
 
 
 def test_知识库工具声明了_retriever_依赖() -> None:
+    """Day 22 起再加 rewriter（组合根装配）与 history（executor 从 State 注入）。"""
     spec = resolve("search_knowledge")
     assert spec is not None
-    assert spec.deps == ("session_factory", "retriever")
+    assert spec.deps == ("session_factory", "retriever", "rewriter", "history")
 
 
 # ---------------------------------------------------------------- E：注入时机
@@ -390,3 +393,108 @@ async def test_provider_缺失时记_FAILED_而不是空结果冒充查无(tool_
     assert out["tool_inputs"][0]["status"] == FAILED
     assert any("search_knowledge 失败" in error for error in out["errors"])
     assert "search_knowledge 执行失败" in out["observations"]
+
+
+# ---------------------------------------------------------------- F：Day 22 Query Rewrite
+
+
+class _StubRewriter:
+    """记录调用次数，返回固定改写结果——工具只关心「用哪条 query 去检索」。"""
+
+    def __init__(self, rewritten: str = "3 号机 排气温度 正常范围") -> None:
+        self.rewritten = rewritten
+        self.calls: list[tuple[str, Any]] = []
+
+    async def rewrite(self, query: str, history: Any):
+        from app.rag.rewrite import QueryRewrite
+
+        self.calls.append((query, list(history or [])))
+        return QueryRewrite(
+            original=query, rewritten=self.rewritten, skipped=False, reason=None
+        )
+
+
+async def test_tool_returns_query_rewrite_and_searches_with_rewritten_query(tool_db):
+    device_id = await _compressor(tool_db)
+    retriever = RecordingRetriever()
+    rewriter = _StubRewriter()
+    history = [{"user_input": "3 号机的温度是多少？", "final_answer": "109.68。", "history_status": "ok"}]
+
+    payload = await search_knowledge_tool(
+        "比正常范围高多少？",
+        retriever,
+        tool_db,
+        device_id=device_id,
+        rewriter=rewriter,
+        history=history,
+    )
+
+    assert payload["query_rewrite"] == {
+        "original": "比正常范围高多少？",
+        "rewritten": "3 号机 排气温度 正常范围",
+        "skipped": False,
+        "reason": None,
+    }
+    assert retriever.calls[0]["query"] == "3 号机 排气温度 正常范围", "检索必须用改写后的 query"
+    assert rewriter.calls[0][0] == "比正常范围高多少？"
+    assert rewriter.calls[0][1] == history, "工具必须把 history 原样交给改写器"
+
+
+async def test_tool_without_rewriter_uses_original_query_and_says_why(tool_db):
+    device_id = await _compressor(tool_db)
+    retriever = RecordingRetriever()
+
+    payload = await search_knowledge_tool(
+        "比正常范围高多少？", retriever, tool_db, device_id=device_id
+    )
+
+    assert payload["query_rewrite"] == {
+        "original": "比正常范围高多少？",
+        "rewritten": "比正常范围高多少？",
+        "skipped": True,
+        "reason": "rewriter_unconfigured",
+    }
+    assert retriever.calls[0]["query"] == "比正常范围高多少？"
+
+
+async def test_executor_injects_state_history_and_rewriter(monkeypatch):
+    """装配链路的静态事实：state["history"] 与图级 rewriter 都要到得了工具。
+
+    用一条只声明了这两个依赖的假工具来验——比盯真检索链路更直接，
+    漏接任何一条都会在这里变成 KeyError/None。
+    """
+    from pydantic import BaseModel
+
+    from app.agent import nodes as nodes_module
+    from app.tools.registry import ToolSpec
+
+    class _NoParams(BaseModel):
+        pass
+
+    seen: dict[str, Any] = {}
+
+    async def fake_fn(history: Any, rewriter: Any) -> dict[str, Any]:
+        seen["history"] = history
+        seen["rewriter"] = rewriter
+        return {"ok": True}
+
+    spec = ToolSpec(name="rewrite_probe", description="", params_model=_NoParams, fn=fake_fn, deps=("history", "rewriter"))
+    monkeypatch.setattr(nodes_module, "resolve", lambda name: spec if name == spec.name else None)
+
+    history = [{"user_input": "3 号机的温度是多少？", "final_answer": "109.68。", "history_status": "ok"}]
+    marker = object()
+    executor = nodes_module.make_executor_node(
+        StubLLM([tool_calls(("rewrite_probe", {})), text("")]),
+        "m",
+        ForbiddenSessionFactory(),
+        rewriter=marker,
+    )
+    await executor(new_agent_state("比正常范围高多少？") | {"intent": "knowledge_query", "history": history})
+
+    assert seen["history"] == history
+    assert seen["rewriter"] is marker
+
+
+class ForbiddenSessionFactory:
+    def __call__(self) -> None:
+        raise AssertionError("这条用例不该碰数据库")

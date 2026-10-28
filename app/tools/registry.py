@@ -110,7 +110,8 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         ),
         params_model=KnowledgeSearchParams,
         fn=search_knowledge_tool,
-        deps=("session_factory", "retriever"),
+        # Day 22：rewriter 由组合根注入实例，history 由 executor 从 AgentState 注入。
+        deps=("session_factory", "retriever", "rewriter", "history"),
     ),
     ToolSpec(
         name="query_work_order",

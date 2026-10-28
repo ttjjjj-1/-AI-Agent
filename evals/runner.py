@@ -44,10 +44,11 @@ from app.agent.prompts import INTENT_SYSTEM_PROMPT
 from app.agent.state import new_agent_state
 from app.core.config import get_settings
 from app.core.database import async_session
-from app.core.llm import get_llm
+from app.core.llm import chat, get_llm
 from app.rag.chunker import load_corpus
 from app.rag.embedding import MAX_BATCH, Embedder, ZhipuEmbedder
 from app.rag.retriever import InMemoryRetriever, Retriever
+from app.rag.rewrite import QueryRewriter
 from app.tools.registry import resolve
 
 CASES_PATH = Path(__file__).with_name("cases.yaml")
@@ -403,6 +404,23 @@ def _turn_slice(state: dict[str, Any], key: str) -> list[Any]:
 
 def _executed_this_turn(state: dict[str, Any]) -> list[dict[str, Any]]:
     return [e for e in _turn_slice(state, "tool_inputs") if e.get("status") == "executed"]
+
+
+def _query_rewrites(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Day 22：从本轮 executed 条目的 result 里取 query_rewrite，供 --verbose 展示。
+
+    只解析 JSON 失败就跳过——展示用，不改判分、不进 CSV 列。
+    """
+    rewrites: list[dict[str, Any]] = []
+    for entry in _executed_this_turn(state):
+        try:
+            payload = json.loads(entry.get("result") or "{}")
+        except (TypeError, ValueError):
+            continue
+        rewrite = payload.get("query_rewrite") if isinstance(payload, dict) else None
+        if isinstance(rewrite, dict):
+            rewrites.append(rewrite)
+    return rewrites
 
 
 def _blocked_this_turn(state: dict[str, Any]) -> list[str]:
@@ -761,6 +779,7 @@ def make_cross_turn_invoker(
     session_factory: Any,
     case_id: str,
     retriever_provider: Any | None = None,
+    rewriter: Any | None = None,
 ) -> Any:
     """E-2 裁定 B：每条 case 新建 graph + MemorySaver——隔离由构造保证，不靠纪律。
 
@@ -776,6 +795,7 @@ def make_cross_turn_invoker(
         session_factory=session_factory,
         checkpointer=MemorySaver(),
         retriever_provider=retriever_provider,
+        rewriter=rewriter,
     )
     cfg = {"configurable": {"thread_id": f"eval-{case_id}"}}
 
@@ -834,6 +854,8 @@ async def run_cross_turn_case(
                   f"hist_len={len(state.get('history', []))} round={state.get('tool_round')}")
             print(f"        executed={[e.get('tool') for e in _executed_this_turn(state)]} "
                   f"blocked={_blocked_this_turn(state)}")
+            for rewrite in _query_rewrites(state):
+                print(f"        query_rewrite={json.dumps(rewrite, ensure_ascii=False)}")
             for line in _turn_slice(state, "errors"):
                 print(f"        err: {str(line)[:160]}")
             print(f"        answer: {' '.join((state.get('final_answer') or '').split())[:240]}")
@@ -1303,6 +1325,7 @@ def make_cross_session_invoker(
     session_factory: Any,
     case: dict[str, Any],
     retriever_provider: Any | None = None,
+    rewriter: Any | None = None,
 ) -> Any:
     """每条跨会话 case 造**两个独立 thread**：各自 graph + MemorySaver + thread_id。
 
@@ -1322,6 +1345,7 @@ def make_cross_session_invoker(
             session_factory=session_factory,
             checkpointer=MemorySaver(),
             retriever_provider=retriever_provider,
+            rewriter=rewriter,
         )
         cfg = {"configurable": {"thread_id": f"eval-{case['id']}-{thread['thread_id']}"}}
         compiled.append((graph, cfg))
@@ -1388,6 +1412,8 @@ async def run_cross_session_case(
                       f"hist_len={len(state.get('history', []))} round={state.get('tool_round')}")
                 print(f"          executed={[e.get('tool') for e in _executed_this_turn(state)]} "
                       f"blocked={_blocked_this_turn(state)}")
+                for rewrite in _query_rewrites(state):
+                    print(f"          query_rewrite={json.dumps(rewrite, ensure_ascii=False)}")
                 print(f"          answer: {' '.join((state.get('final_answer') or '').split())[:240]}")
         print(f"    memory: {json.dumps(row['_detail']['memory'], ensure_ascii=False)}")
         print(f"    verdict_reason: {row['_detail']['verdict_reason']}")
@@ -2522,10 +2548,17 @@ async def main() -> int:
     # 上限已由 chat 轮数间接封住；要的是"看得见"，不是"再挡一道"。
     embed_budget = EmbeddingBudget()
     retriever_provider = partial(build_retriever, embed_budget)
+
+    async def complete(system: str, user: str) -> str:
+        # 与 app/api/deps.py 同构：改写调用走同一个 CountingLLM，计入 --max-calls。
+        return await chat(llm, system=system, user=user, model=settings.llm_model)
+
+    rewriter = QueryRewriter(complete)
     graph = build_agent_graph(
         llm=llm,
         session_factory=async_session,
         retriever_provider=retriever_provider,
+        rewriter=rewriter,
     )
 
     # E-5 裁定 A：整条按 turns×3 预留（单轮 3 次、跨轮 6 次、跨会话 6 次），不足整条
@@ -2552,7 +2585,7 @@ async def main() -> int:
         if _case_kind(case) == CROSS_SESSION_KIND:
             # 两个 thread 各自 graph + MemorySaver；同一 user_id 写进两份新 state。
             invoke_thread = make_cross_session_invoker(
-                llm, async_session, case, retriever_provider
+                llm, async_session, case, retriever_provider, rewriter
             )
             row = await run_cross_session_case(
                 case, invoke_thread, llm=llm, verbose=args.verbose
@@ -2560,7 +2593,7 @@ async def main() -> int:
         elif case.get("turns"):
             # E-2 裁定 B：每条跨轮 case 新建 graph + MemorySaver（构图零调用成本）。
             invoke_turn = make_cross_turn_invoker(
-                llm, async_session, case["id"], retriever_provider
+                llm, async_session, case["id"], retriever_provider, rewriter
             )
             row = await run_cross_turn_case(case, invoke_turn, llm=llm, verbose=args.verbose)
         else:

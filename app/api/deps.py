@@ -17,10 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent.graph import build_agent_graph
 from app.core.config import get_settings
 from app.core.database import async_session, get_db
-from app.core.llm import get_llm
+from app.core.llm import chat, get_llm
 from app.rag.chunker import load_corpus
 from app.rag.embedding import Embedder, ZhipuEmbedder
 from app.rag.retriever import InMemoryRetriever, Retriever
+from app.rag.rewrite import QueryRewriter
 
 DEFAULT_PAGE_SIZE = 20
 MAX_PAGE_SIZE = 100
@@ -130,6 +131,18 @@ async def get_retriever() -> Retriever:
 
 
 @lru_cache
+def get_query_rewriter() -> QueryRewriter:
+    """Day 22：检索前置改写器。app/rag 不 import app.core（§12.5 决定四），
+    所以模型调用在这里装配成 `complete(system, user)` 注入进去。"""
+    settings = get_settings()
+
+    async def complete(system: str, user: str) -> str:
+        return await chat(get_llm(), system=system, user=user, model=settings.llm_model)
+
+    return QueryRewriter(complete)
+
+
+@lru_cache
 def get_agent_graph() -> CompiledStateGraph:
     return build_agent_graph(
         llm=get_llm(),
@@ -137,6 +150,7 @@ def get_agent_graph() -> CompiledStateGraph:
         checkpointer=_agent_saver,
         # 传的是**工厂函数本身**而不是索引实例：构图期不编码，第一轮真的用到检索才付钱。
         retriever_provider=get_retriever,
+        rewriter=get_query_rewriter(),
         # C 线路由在请求结束后用这个工厂写 AgentRun/AgentEvent；图只把它挂成属性。
         observability_factory=async_session,
     )

@@ -8,7 +8,7 @@ app.core.database / openai**：LLM 客户端、会话工厂、模型名一律由
 import hashlib
 import json
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -664,6 +664,8 @@ async def _resolve_deps(
     session_factory: Callable[[], Any],
     retriever_provider: Callable[[], Awaitable[Any]] | None,
     user_id: str | None,
+    history: Sequence[dict[str, Any]] | None = None,
+    rewriter: Any | None = None,
 ) -> dict[str, Any]:
     """按注册表的声明注入执行期依赖；没声明的不注，未知名字当场报错。
 
@@ -672,6 +674,10 @@ async def _resolve_deps(
 
     `user_id` 只来自 AgentState（会话级），不是模型参数；记忆 Tool 靠它把数据
     限定在当前用户命名空间，模型无法通过工具参数指定别人的身份（G-13）。
+
+    `history` 与 `rewriter` 是 Day 22 加的：前者同样只来自 AgentState；后者由组合根
+    装配。未装配改写器时注入 None（工具如实记 `rewriter_unconfigured`）——改写是增强，
+    不为它升级成"检索不可用"。
     """
     out: dict[str, Any] = {}
     for name in spec.deps:
@@ -683,6 +689,10 @@ async def _resolve_deps(
             out["retriever"] = await retriever_provider()
         elif name == "user_id":
             out["user_id"] = user_id
+        elif name == "history":
+            out["history"] = list(history or [])
+        elif name == "rewriter":
+            out["rewriter"] = rewriter
         else:
             raise RuntimeError(f"工具 {spec.name} 声明了未知依赖 {name!r}")
     return out
@@ -697,6 +707,8 @@ async def _execute_tool_call(
     session_factory: Callable[[], Any],
     retriever_provider: Callable[[], Awaitable[Any]] | None,
     user_id: str | None,
+    history: Sequence[dict[str, Any]] | None = None,
+    rewriter: Any | None = None,
     trace: TraceStore | None = None,
     node: str = "executor",
 ) -> tuple[dict[str, Any], str, str | None]:
@@ -744,7 +756,7 @@ async def _execute_tool_call(
 
     try:
         injected = await _resolve_deps(
-            spec, session_factory, retriever_provider, user_id
+            spec, session_factory, retriever_provider, user_id, history, rewriter
         )
         payload = await spec.fn(**params.model_dump(), **injected)
     except Exception as exc:
@@ -764,6 +776,7 @@ def make_executor_node(
     session_factory: Callable[[], Any],
     retriever_provider: Callable[[], Awaitable[Any]] | None = None,
     *,
+    rewriter: Any | None = None,
     trace: TraceStore | None = None,
 ) -> NodeFn:
     """执行器：模型决定调哪个工具，这里负责授权判定、风险判定与留痕。
@@ -887,6 +900,8 @@ def make_executor_node(
                 session_factory=session_factory,
                 retriever_provider=retriever_provider,
                 user_id=state.get("user_id"),
+                history=_history_window(state),
+                rewriter=rewriter,
                 trace=trace,
                 node="executor",
             )
@@ -920,6 +935,7 @@ def make_execute_approved_node(
     session_factory: Callable[[], Any],
     retriever_provider: Callable[[], Awaitable[Any]] | None = None,
     *,
+    rewriter: Any | None = None,
     trace: TraceStore | None = None,
 ) -> NodeFn:
     """执行人工批准的那一条 blocked 调用；不调用 LLM，也不回到 executor。
@@ -988,6 +1004,8 @@ def make_execute_approved_node(
             session_factory=session_factory,
             retriever_provider=retriever_provider,
             user_id=state.get("user_id"),
+            history=_history_window(state),
+            rewriter=rewriter,
             trace=trace,
             node="execute_approved",
         )

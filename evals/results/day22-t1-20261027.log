@@ -1,0 +1,23 @@
+model=glm-4.6v  db=smartops  cases=1
+
+--- T1（跨轮 2 轮） verdict=1 form_gate=0
+    [t1] 3 号机现在健康吗？
+        intent=device_health_summary device_id=3 hist_len=1 round=2
+        executed=['get_device_health_summary'] blocked=[]
+        answer: 3号机当前状态为故障，最新温度109.68，最新压力2.47，近期有6次报警，有1个活跃工单。
+    [t2] 那台机器最近有什么异常吗？
+        intent=device_health_summary device_id=3 hist_len=2 round=2
+        executed=['get_device_health_summary'] blocked=[]
+        answer: 3号机当前状态为故障，最新温度109.68，最新压力2.47，近期有6次报警，有1个活跃工单。
+    signals: {"turn1_device": 3, "turn1_source": "intent", "last_question_has_explicit_id": false, "last_intent_device": 3, "last_tool_targets": ["3"], "S1": true, "S4": true}
+    verdict_reason: 信号命中：S1+S4
+V1  T1  cross_turn form_gate=0 S1=True S4=True calls=8 47656.0ms
+
+通过 0/0（另有 0 条已知边界不计入：[]；未跑 0）  总 LLM 调用=8  CSV: evals\results\day22-cross-turn-20261027-T1.csv
+  embedding：0 次调用 / 0 段文本 / 约 0 个 API 请求（按 MAX_BATCH=64 折算）
+  tool selection = 0/0（口径：非高风险/越界类是否有成功执行；细分见 CSV 逐行）
+  intent accuracy = 0/0
+  params accuracy = 0/0
+
+【跨轮评测】verdict 分布（0=形态破坏 / 1=用了 / 2=没用但正当 / 3=没用无正当）：0×0  1×1  2×0  3×0  未跑×0
+  T1: verdict=1 form_gate=0 calls=8 breach=[-]
