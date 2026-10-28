@@ -43,3 +43,17 @@
 - **发现**：checkpoint 的 `checkpoints / checkpoint_writes / checkpoint_blobs`、序列化格式和 `checkpoint_migrations` 是 LangGraph 的内部契约；业务表（设备、告警、工单、run）是我们的领域契约。把 checkpoint 抄进 Alembic 等于维护第二份 schema，LangGraph 一升级就漂移；两个驱动只是同一个 PostgreSQL 的两种访问栈，不是两个数据库。
 - **修法**：生产用官方 `AsyncPostgresSaver`，lifespan 管 psycopg 池和 `setup()`；业务表继续 Alembic；测试默认 `MemorySaver`，8 条专项测试连 checkpoint 库（4 M-9 + 4 G-9）；不引入 Redis。
 - **证据**：524 passed；真实两进程 8 次调用，第二轮“那台机器”解析成 3 号机；HITL 真机 resume 因 8/8 预算未跑，桩测覆盖 pending；Day 17 并发 confirm 一 200 一 409 `confirmation_in_progress`。
+
+## 7. Query Rewrite：规则先判、LLM 后补、失败降级
+
+- **问题**：多轮对话里「比正常范围高多少」这种问句自身没有任何设备/机型信息，直接拿去 embedding，检索层凭什么找到对的手册？
+- **发现**：Day 12 的 T3 能答对靠的是两条旁路——intent 层已解析出 `device_id=3`、过滤条件由代码查库确定，query 原文其实没变。真正无锚点的问法在检索上是裸奔：离线对比里同一条 query 原样检索**进不了 top-5**，补上「3 号机」后第 5 位命中目标参数表。还发现 T3 真机 calls=9 与基线一致——模型自己给的 query 已带设备号，规则跳过按设计生效。
+- **修法**：在 `search_knowledge` 工具内部做前置改写（RAG 流水线第一段，模块在 `app/rag/rewrite.py`）；规则先判（数字 / `A-\d{3}` / 五个机型词 → 跳过，零成本），无 history 也跳过，只有既无锚点又有上下文才调一次模型；改写失败 fail-open 用原 query；结果 cap 200 字符；可观测块 `query_rewrite{original, rewritten, skipped, reason}` 随工具返回给模型和用户。
+- **证据**：12 条新测试（551 passed）；离线对比 4 条指代 query：1 条由未命中变命中、2 条持平、1 条名次 2→3 仍命中；T3 verdict=1、49.68 答对、`rag_measure_hit=True`；T1 verdict=1 无回归。
+
+### 追问预案
+
+- **追问 A：「为什么不在 Agent 层统一改写所有检索？」**
+  答：executor 是工具无关的通用节点，在它里面加 search_knowledge 专属分支等于把业务逻辑塞进 Agent 层，违反分层；而且改写所需的 history 与机型过滤都已在工具侧可得。放工具内部的代价是只有这一个检索工具受益——当前也只有这一个；真出现第二个检索工具时，把 `QueryRewriter` 作为共享依赖注入即可，不用改分层。
+- **追问 B：「改写错了怎么办？模型把『那台机器』解到错设备，检索还会返回看起来正常的块。」**
+  答：三层兜底——① 规则跳过让自带设备号的问句根本不进改写；② 提示词只喂最近 1–2 轮且要求保留原问题全部约束，降低漂移面；③ `query_rewrite` 块把改写前后都暴露给模型和用户，配合 T 系评测能归因到具体一次改写。我们没做的是"改写结果二次校验"（比如用规则核对设备号是否来自 history），那是在错误代价被实际观测到之前不提前加复杂度——目前离线对比里 4/4 改写方向正确。
