@@ -1094,9 +1094,9 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **已知边界（QR-6，非缺陷）**：改写器与 intent 层存在功能重叠。当 intent 已解析出 `device_id` 时，模型给出的 query 自带设备锚点，改写器规则跳过。**这是分层设计的结果**：intent 层做粗粒度消解，改写器做检索前的兜底——不是"唯一防线"，是"第二道兜底"（T3 真机 calls=9 就是这个事实的直接证据）。
 
-**已知缺口（登记，不假装证到）**：`query_rewrite` 字段**未在 T3/T1 端到端日志观测**（跑 T3 时 runner 还没加该打印，且该轮规则跳过未触发改写；字段正确性由单测覆盖，runner `--verbose` 现已支持下次真跑可见）——见已知缺口表 QR-1（QR-6 是设计边界，不入缺口表）。
+**已知缺口（登记，不假装证到）**：`query_rewrite` 字段**未在 T3/T1 端到端日志观测**（跑 T3 时 runner 还没加该打印，且该轮规则跳过未触发改写；字段正确性由单测覆盖，runner `--verbose` 现已支持下次真跑可见）——见已知缺口表 QR-7（QR-6 是设计边界，不入缺口表；QR-1 是延迟代价）。
 
-### 已知缺口汇总（G-1..G-17 + G-3b + G3-5 + O-1 + O-2 + S-13 + R1 + QR-1 + M-9 风险）
+### 已知缺口汇总（G-1..G-17 + G-3b + G3-5 + O-1 + O-2 + S-13 + R1 + QR-1 + QR-7 + M-9 风险）
 
 | 编号 | 描述 | 触发条件 | 当前处置 |
 |---|---|---|---|
@@ -1123,7 +1123,8 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 | O-2 | ~~存储层 404 覆盖缺口~~：此前 `test_api_agent` 的 404 用 fake graph，不经过 PostgresSaver；真实两进程只覆盖“已存在 thread 重启后 200”，未测 checkpoint 表被清空 / DB 不可用 / 未知 thread 在真实存储层的 404 vs 5xx 矩阵 | 客户端或监控依赖 404 区分，或更换 checkpointer/schema 时 | **已闭合（Day 17）**：`test_postgres_checkpointer.py` 新增 4 条真实 PostgresSaver HTTP 用例——未知 thread 404 且 `aget_tuple is None`、正常 200 → 无 pending 409 → `adelete_thread` 后 404、confirm/cancel 未知 404、checkpoint 池关闭 → 500。fake graph 的 404 仍只证明路由层，不再被当作存储层证明 |
 | S-13 | **SSE 无断线续传**：没有 `Last-Event-ID` / 事件缓冲，客户端断线重连只能重发请求；可能重复 LLM 调用与 run | 客户端自动重试、网络抖动、长流被代理切断 | 记录，未做（Day 19 按裁定不做）；重连语义与幂等键需单独设计 |
 | R1 | **回喂上下文膨胀**：每轮把全部历史工具结果重发给模型 | 8 工具 > 6 阈值（Day 18 起已触发） | **Day 20 已实施**：2000 字符截断（`_to_tool_messages` 单出口 + 尾缀标原长），`analysis` 读全量 observations（两条视图）；T3 真机验证截断生效后仍答对 49.68 |
-| QR-1 | **Query Rewrite 可观测未在端到端日志验证**：`query_rewrite{original, rewritten, skipped, reason}` 只经单测与离线探针断言，T3/T1 真机日志里没看到（跑 T3 时 runner 尚未打印；且该轮大概率规则跳过） | 需要端到端展示改写前后时 | 登记，不假装证到：runner `--verbose` 已加 `query_rewrite` 打印，下次真跑可见；不改结论（T3 通过、离线对比改善证据成立） |
+| QR-1 | **Query Rewrite 的延迟代价**：未跳过的检索多一次 LLM 调用（本机实测 5–15 秒量级） | 需要改写且不可跳过时 | 接受（重智能轻延迟）；规则先判是主要成本控制——自带设备锚点/无 history 的查询零成本 |
+| QR-7 | **Query Rewrite 可观测未在端到端日志验证**：`query_rewrite{original, rewritten, skipped, reason}` 只经单测与离线探针断言，T3/T1 真机日志里没看到（跑 T3 时 runner 尚未打印；且该轮大概率规则跳过） | 需要端到端展示改写前后时 | 登记，不假装证到：runner `--verbose` 已加 `query_rewrite` 打印，下次真跑可见；不改结论（T3 通过、离线对比改善证据成立） |
 
 M-9 另登记十项实施风险（M9-1..M9-10：双驱动 DSN、Windows Proactor、setup/Alembic 双轨、池生命周期、404 语义、checkpoint 表增长、HITL 跨实例并发、序列化/升级、测试双轨、数据安全/运维），详见 [docs/postgres-checkpointer-design.md](docs/postgres-checkpointer-design.md) §10；其中与既有缺口重叠的是 G-3/G-4/G-5/G-8/G-9/G-12。
 
