@@ -1,0 +1,43 @@
+✅ 第 1 步：服务健康检查
+   GET /health → 200，status=ok，版本=0.1.0
+✅ 第 2 步：正常问答链路
+   用户说"3 号机怎么样" → 工具查库 → 生成答案
+   答案：3号机当前状态为故障，最新温度109.68，最新压力2.47，近期告警次数6，活跃工单1。
+   thread_id: e5bec7eb38864bbc858ee7852980a8de
+✅ 第 3 步：HITL 暂停
+   用户说"把 3 号机停机" → Agent 暂停，等待人工确认
+   approval_id: 6ef26209052c07300118ca1fc34cf11b
+   工具: simulated_device_control({"device_id": 3, "action": "stop"})
+✅ 第 4 步：人工确认后执行（模拟）
+   POST /confirm approved=true → 执行 execute_approved → 结果分析
+   答案：3号机（compressor_003，设备ID 3）的停机操作为模拟执行，未向真实设备下发指令。人工确认已通过，但实际未真实动作，该结果仅用于验证人工确认链路。
+✅ 第 5 步：可观测性——run 落库
+   GET /threads/{tid}/runs → total=3，状态=['ok', 'paused']
+✅ 第 6 步：可观测性——事件明细
+   跨 3 条 run 的事件并集：['llm_call', 'tool_executed', 'tool_gated', 'tool_requested']
+   （暂停 run 有 tool_gated；确认 run 有 tool_executed；两者都有 llm_call）
+✅ 第 7 步：WorkOrder 只读查询
+   用户说"3 号机有哪些未完成工单" → query_work_order → 汇总
+   答案：3号机有1条未完成工单，工单ID为1，标题是“紧急维修 compressor_003”，描述为“设备 A-003 发生故障，需要立即维修”，状态为“pending”（待处理），优先级为“critical”（关键）。
+✅ 第 8 步：节点流 SSE
+   POST /chat/stream → 事件顺序：intent → tool → answer → done
+✅ 第 9 步：Query Rewrite（内部调用）
+   原始 query：比正常范围高多少
+   改写后：    3号机的温度109.68比正常范围高多少（skipped=False）
+   raw 检索命中压缩机手册 §2：False
+   rewritten 检索命中：True
+
+❌ 第 10 步 FAIL：偏好写入轮状态异常：failed
+CLEANUP_THREADS: --thread-id 91654849ea2a48ff8c07b5b74db9892d --thread-id bf42da74c9ff458ba45be00937889ed4 --thread-id d4dfaca28ff144e2802839360e2d9b4d --thread-id e5bec7eb38864bbc858ee7852980a8de
+
+=== --only 重跑：步 [10] ===
+
+❌ 第 10 步 FAIL：偏好写入轮状态异常：failed
+CLEANUP_THREADS: --thread-id 36f0dbd716c44f2f95a317d834c42109
+
+=== --only 重跑：步 [10] ===
+✅ 第 10 步：跨会话长期记忆
+   [a] 新 thread + user_id=demo-user-1 说「3 号机怎么样？请记住：以后汇报 3 号机都先报温度、再报压力」→ 已记
+   [b] 另一个新 thread + 同一 user_id 问「按我的习惯汇报 3 号机」
+   答案：按您的偏好，先报温度、再报压力：3号机状态为故障，最新温度109.68，最新压力2.47，最近告警次数6，活跃工单数1。
+CLEANUP_THREADS: --thread-id c282b7cc033245168fe8ff6547da722b --thread-id eb20fa0633d64bb6b861441096a38329

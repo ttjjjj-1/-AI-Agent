@@ -705,3 +705,4 @@ HTTP_STATUS=200
  Network ai-agent_default Removing 
  Network ai-agent_default Removed 
 NAME      IMAGE     COMMAND   SERVICE   CREATED   STATUS    PORTS
+no-env-in-image

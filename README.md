@@ -4,7 +4,7 @@ An enterprise-grade AI Agent for intelligent device operations and maintenance, 
 
 > **⚠️ 上面和下面那张图是目标蓝图，范围大于当前实现。**
 > 截至 Day 24（Docker），仓库里真正跑得起来的是：FastAPI 应用工厂与 `/health`、4 个只读设备查询端点、**Agent 聊天端点（`POST /api/v1/agent/chat`，带 `thread_id` 的多轮会话）**、PostgreSQL + SQLAlchemy 2.0 异步数据层、Alembic 迁移与复合索引、模拟数据脚本，**LangGraph Agent 图**（意图识别 → 任务规划 → 风险检查 → 工具执行 → 结果分析，带条件路由、高风险闸门与**多轮记忆**）、**跨轮记忆真机评测**（`evals/`，T1–T4 两轮对照，默认不进 pytest），以及 **RAG 的第一段落地**：`app/rag/`（A 案按 `##` 切块 + 智谱 embedding-3 + 内存余弦检索 + 元数据过滤下推）、8 份合成知识文档（48 块）与 59 条问答对、层 1 检索评测 harness，以及第 4 个只读工具 **`search_knowledge`**（已接进 Agent，`device_type` 过滤由代码查库得到）。**Day 13 再往前一步：工具级 HITL**——第 5 个工具 **`simulated_device_control`**（明确标注的模拟高风险工具）+ `confirm_gate` 的 `interrupt()/Command(resume)` + `POST /api/v1/agent/confirm` / `POST /api/v1/agent/cancel`；**注意它只覆盖工具级闸门，不是意图级 `device_control` 主场景**（见「Day 13」一节的 D-3/G-6）；以及 **长期记忆最小版（Day 14）**：`user_memory` 表（Alembic）+ `remember_preference` / `recall_preference` 两个 low-risk Tool（只存用户原话；`user_id` 从 `AgentState` 的 deps 注入，模型不可伪造；`turn_start` 每轮自动召回进 `long_term_memory` 并结构化注入 analysis）+ `AgentChatRequest.user_id`（会话级；省略继承、显式不同 409；匿名 no-op）。**Day 15：D-3 意图级 HITL + 可观测性中等版**——HITL 图新增 `propose_control`，`device_control` 走“提案 → pending → 人工确认 → 模拟执行”；新增 `agent_runs` / `agent_events` 两张 PG 表与 `GET /api/v1/agent/threads/{thread_id}/runs` / `GET /api/v1/agent/runs/{run_id}` 查询端点。**Day 16 M-9：生产 checkpointer 持久化**——官方 `langgraph-checkpoint-postgres 3.2.0` + `psycopg 3.3.6` + `psycopg-pool 3.3.3`，生产 `AsyncPostgresSaver` 在 FastAPI lifespan 中装配，重启后 history 与 HITL pending 设计上由 PostgreSQL 恢复（桩测 + 2026-10-25 真实两进程验证：8 次调用、第二轮非 404）；测试默认仍 `MemorySaver`（70+ 既有用例不连 checkpoint 库）。**Day 17：并发确认串行化 + 存储层错误矩阵**——生产 `AsyncPostgresSaver` 下 `confirm`/`cancel` 用 PostgreSQL 事务级 advisory lock（`pg_try_advisory_xact_lock(hashtextextended(thread_id, 0))`，经 SQLAlchemy async session 持有）串行化同一 thread，抢锁失败返回 409 `confirmation_in_progress`；聊天路径仍不锁（chat+confirm 竞态登记为 G3-5）。G-9/O-2 用真实 PostgresSaver HTTP 矩阵闭合：未知 thread 404 且无 checkpoint、正常 200 → 无 pending 409 → 删除后 404、confirm/cancel 未知 404、checkpoint DB 故障 500。**Day 18：WorkOrder 只读查询**——第 8 个工具 `query_work_order` + 第 6 个意图 `work_order_query`（设备必填、只读、`unfinished` 与 `active_work_order_count` 同口径）；工具集变更后 R8 全量评测按分段方式闭合（单轮 21 条核心 19/19、跨轮 T1–T4、跨会话 CS1 verdict=1）。**Day 19：节点流 SSE + R5**——新增 `POST /api/v1/agent/chat/stream`（`/chat` 不变），事件 `intent / tool / answer / done`，HITL pending 走流内事件；`assistant_content` 经旁路进入 SSE（不改 State / TraceEvent 负载）；R1 回喂压缩 Day 20 落地。**Day 22：Query Rewrite**——`search_knowledge` 检索前做指代消解（`app/rag/rewrite.py`，规则先判跳过、需要时调一次模型、失败 fail-open，结果 cap 200 字符），工具返回新增 `query_rewrite` 可观测块；12 条新测试、551 passed，离线对比证明「比正常范围高多少？」由未命中变命中。**Day 23：MCP Server（最小可讲版本）**——`mcp_server/` 手动实现 stdio JSON-RPC（零新依赖），把 `get_device_health_summary` 与 `query_work_order` 两个只读工具按 MCP 2025-06-18 暴露给外部 AI 客户端；工具清单与 `inputSchema` 全部来自注册表（唯一授权来源），10 条测试含 stdout 纯净与 AST 打印守卫，端到端 demo 已跑通。**Day 24：Docker 化**——单阶段 `Dockerfile`（python:3.12-slim，镜像 455MB）+ `.dockerignore`（`.env` 不进镜像）+ `entrypoint.sh`（`set -e` → `alembic upgrade head` → `exec uvicorn`）+ compose `app` 服务；`docker compose up -d` 后 3 秒 `/health=200`，容器内 chat 返回真实数据（1 次真机）。
-> **尚未实现**：Milvus（检索现在是进程内 `InMemoryRetriever`，接口 `Retriever` 已为替换留好边界）、Reranker、Query Rewrite、磁盘向量缓存、按文档种类拆分的检索工具（`doc_kind` 元数据）、C 案 `###` 级切块（已正式放弃）、Redis（跨会话/跨进程记忆）、**真实设备的高风险执行闭环**（Day 15 D-3 已把 `device_control` 接到模拟控制工具并走人工确认；`threshold_change` 仍只拦停；真实设备控制仍未实现，见 Day 15 节）、Prometheus/Grafana（Day 15 已有自定义 PG 事件表与查询端点，未接 Prometheus/Grafana）。图中的 `Tool[6 个工具函数]` 目前有 **5 个只读工具 + 1 个高风险模拟控制工具 + 2 个用户偏好工具**（健康摘要、按编号定位设备、按 ID 取档案、知识库检索、工单查询、模拟启停、记住/召回偏好）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint**：Day 9–15 为进程内 `MemorySaver`，Day 16 M-9 起生产改用 `AsyncPostgresSaver`（PostgreSQL），测试默认仍 `MemorySaver`；图里的 `PostgresSaver / MemorySaver / Redis` 已实现前两者，Redis 仍未引入，Day 11 起由 HTTP 端点作为生产调用方（M-9 后生产记忆设计上跨请求、跨进程重启存续；桩测 + 2026-10-25 真实两进程验证已通过，测试进程内）。Day 14 的长期记忆只做**用户偏好最小版**：`user_memory` 是 PostgreSQL 表，不是 Redis；匿名 no-op；无 TTL/删除端点、无鉴权（G-13/G-15/G-16）。
+> **尚未实现**：Milvus（检索现在是进程内 `InMemoryRetriever`，接口 `Retriever` 已为替换留好边界）、Reranker、磁盘向量缓存、按文档种类拆分的检索工具（`doc_kind` 元数据）、C 案 `###` 级切块（已正式放弃）、Redis（跨会话/跨进程记忆）、**真实设备的高风险执行闭环**（Day 15 D-3 已把 `device_control` 接到模拟控制工具并走人工确认；`threshold_change` 仍只拦停；真实设备控制仍未实现，见 Day 15 节）、Prometheus/Grafana（Day 15 已有自定义 PG 事件表与查询端点，未接 Prometheus/Grafana）。图中的 `Tool[8 个工具函数]` 目前有 **5 个只读工具 + 1 个高风险模拟控制工具 + 2 个用户偏好工具**（健康摘要、按编号定位设备、按 ID 取档案、知识库检索、工单查询、模拟启停、记住/召回偏好）；LLM 自主选工具与填参在 Day 6 接入，Day 9 的短期记忆是 **LangGraph checkpoint**：Day 9–15 为进程内 `MemorySaver`，Day 16 M-9 起生产改用 `AsyncPostgresSaver`（PostgreSQL），测试默认仍 `MemorySaver`；图里的 `PostgresSaver / MemorySaver / Redis` 已实现前两者，Redis 仍未引入，Day 11 起由 HTTP 端点作为生产调用方（M-9 后生产记忆设计上跨请求、跨进程重启存续；桩测 + 2026-10-25 真实两进程验证已通过，测试进程内）。Day 14 的长期记忆只做**用户偏好最小版**：`user_memory` 是 PostgreSQL 表，不是 Redis；匿名 no-op；无 TTL/删除端点、无鉴权（G-13/G-15/G-16）。
 > 请按"规划中"阅读该图，实现进度以下方各 Day 小节为准。
 
 ```mermaid
@@ -32,7 +32,7 @@ flowchart TD
     end
 
     subgraph Tool_Cap[Tool 能力]
-        Tool[6 个工具函数<br/>设备查询 / 报警查询 / 工单生成<br/>设备控制 / 日报生成 / 文档检索]
+        Tool[8 个工具函数<br/>设备查询 / 健康摘要 / 知识检索<br/>工单查询 / 模拟控制 / 偏好记忆]
         Biz[Business Services<br/>Device / Alarm / WorkOrder<br/>Report / Control]
         PG[(PostgreSQL<br/>业务数据)]
         Tool --> Biz
@@ -1090,7 +1090,7 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **测试**：先红后改，12 条新测试（rewrite 单元 9：指代改写 / 显式设备跳过 / 编号与机型词跳过 / 无 history 跳过 / 异常与空输出 fail-open / 200 字符截断 / 只喂最近两轮；工具级 3：`query_rewrite` 进返回且检索用改写后 query / 未装配时 `rewriter_unconfigured` / executor 注入 state history 与图级 rewriter）；全量 **551 passed**（Day 20 的 539 + 12），零真机；runner `--self-check` OK。
 
-**真机验证（2026-10-27，验收账 21 / 25 次 LLM；另 demo 复核 2 次，共 23）**：验收三件套——① T3 **verdict=1、`rag_measure_hit=True`、49.68 答对**（9 次；calls 与基线一致说明模型自带设备锚点、规则跳过按设计生效）；② T1 verdict=1 无回归（8 次，不调检索）；③ **离线对比**（4 条指代 query，raw vs rewritten）：T3 原问句「比正常范围高多少？」**原 query 未进 top-5 → 改写后命中压缩机手册 §2（第 5 位）**，其余 2 条持平、1 条名次 2→3 仍命中。证据：`evals/results/day22-rewrite-offline-20261027.txt`、`day22-cross-turn-20261027-T3.csv`、`day22-cross-turn-20261027-T1.csv`。演示：`python scripts/demo.py`（前置检查 env + `/health`；骨架 + Query Rewrite 一步，其余 7 步 Day 21 补全）。
+**真机验证（2026-10-27，验收账 21 / 25 次 LLM；另 demo 复核 2 次，共 23）**：验收三件套——① T3 **verdict=1、`rag_measure_hit=True`、49.68 答对**（9 次；calls 与基线一致说明模型自带设备锚点、规则跳过按设计生效）；② T1 verdict=1 无回归（8 次，不调检索）；③ **离线对比**（4 条指代 query，raw vs rewritten）：T3 原问句「比正常范围高多少？」**原 query 未进 top-5 → 改写后命中压缩机手册 §2（第 5 位）**，其余 2 条持平、1 条名次 2→3 仍命中。证据：`evals/results/day22-rewrite-offline-20261027.txt`、`day22-cross-turn-20261027-T3.csv`、`day22-cross-turn-20261027-T1.csv`。演示：`python scripts/demo.py`（10 步：健康 / chat / HITL 暂停与确认 / runs / 事件 / 工单 / SSE / Query Rewrite 内部调用 / 跨会话记忆；第 9 步直接调改写器）。
 
 **已知边界（QR-6，非缺陷）**：改写器与 intent 层存在功能重叠。当 intent 已解析出 `device_id` 时，模型给出的 query 自带设备锚点，改写器规则跳过。**这是分层设计的结果**：intent 层做粗粒度消解，改写器做检索前的兜底——不是"唯一防线"，是"第二道兜底"（T3 真机 calls=9 就是这个事实的直接证据）。
 
@@ -1124,7 +1124,7 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 
 **边界**：不做多阶段构建、不加 Redis/Milvus、不改 `app/` 代码；镜像内含测试依赖（+10MB，接受）；`httpx2` 等依赖由容器内 pip 按 requirements 解析。
 
-### 已知缺口汇总（G-1..G-17 + G-3b + G3-5 + O-1 + O-2 + S-13 + R1 + QR-1 + QR-7 + M-9 风险）
+### 已知缺口汇总（G-1..G-17 + G-3b + G3-5 + O-1 + O-2 + S-13 + R1 + QR-1..7 + MCP-1..9 + DK-1..12 + M-9 风险）
 
 | 编号 | 描述 | 触发条件 | 当前处置 |
 |---|---|---|---|
@@ -1152,9 +1152,44 @@ turn_boundaries: dict[str, int]       # {"tool_inputs": n, "observations": n, "e
 | S-13 | **SSE 无断线续传**：没有 `Last-Event-ID` / 事件缓冲，客户端断线重连只能重发请求；可能重复 LLM 调用与 run | 客户端自动重试、网络抖动、长流被代理切断 | 记录，未做（Day 19 按裁定不做）；重连语义与幂等键需单独设计 |
 | R1 | **回喂上下文膨胀**：每轮把全部历史工具结果重发给模型 | 8 工具 > 6 阈值（Day 18 起已触发） | **Day 20 已实施**：2000 字符截断（`_to_tool_messages` 单出口 + 尾缀标原长），`analysis` 读全量 observations（两条视图）；T3 真机验证截断生效后仍答对 49.68 |
 | QR-1 | **Query Rewrite 的延迟代价**：未跳过的检索多一次 LLM 调用（本机实测 5–15 秒量级） | 需要改写且不可跳过时 | 接受（重智能轻延迟）；规则先判是主要成本控制——自带设备锚点/无 history 的查询零成本 |
+| QR-2 | **改写可能解错指代**：错误改写会让检索返回“看起来正常”的块（K-3 同款失败形状） | 模型改写质量下降 / 历史有歧义 | 已缓解：规则跳过 + 提示词只喂最近 1–2 轮 + `query_rewrite` 前后可见；未做二次校验（离线 4/4 方向正确） |
+| QR-3 | **T1 无法度量改写改善**：T1 第 2 轮不调检索，改善无从体现 | 想把 T1 当改写收益指标时 | 已处置：T1 只做无回归验收；改善证据改用离线 raw vs rewritten 对比 |
+| QR-4 | **改写使检索轮调用数 +1**：未跳过的检索多一次 LLM 调用 | 收紧预算上限时 | 已处置：T3 以 `--max-calls 12` 跑；预算按实际计数，不按“基线 8 次”预估 |
+| QR-5 | **history 原话进改写提示词**（注入面） | 用户输入含对抗内容 | 与既有分析/记忆注入面同性质；只喂最近 1–2 轮、结果 cap 200；不新增风险等级 |
+| QR-6 | **改写器与 intent 层功能重叠**（**设计边界，非缺陷**）：intent 已解析 device_id 时模型 query 自带锚点，规则跳过 | 误以为“改写没生效”时 | 明确为“第二道兜底”；T3 calls=9 即证据；已写进 README / 面试话术 |
 | QR-7 | **Query Rewrite 可观测未在端到端日志验证**：`query_rewrite{original, rewritten, skipped, reason}` 只经单测与离线探针断言，T3/T1 真机日志里没看到（跑 T3 时 runner 尚未打印；且该轮大概率规则跳过） | 需要端到端展示改写前后时 | 登记，不假装证到：runner `--verbose` 已加 `query_rewrite` 打印，下次真跑可见；不改结论（T3 通过、离线对比改善证据成立） |
 
 M-9 另登记十项实施风险（M9-1..M9-10：双驱动 DSN、Windows Proactor、setup/Alembic 双轨、池生命周期、404 语义、checkpoint 表增长、HITL 跨实例并发、序列化/升级、测试双轨、数据安全/运维），详见 [docs/postgres-checkpointer-design.md](docs/postgres-checkpointer-design.md) §10；其中与既有缺口重叠的是 G-3/G-4/G-5/G-8/G-9/G-12。
+
+### 工程风险登记（MCP / Docker）
+
+Docker 行记为 `DK-*`，避免与 Day 7 审计的 `D-1..D-4`（`errors`/`tool_inputs` 遗留问题）编号冲突。
+
+Day 23/24 Stage 0 风险清单的最终处置；每行都有触发条件与当前处置，**已修项留档是为了说明“坑真实存在且已处理”**，不是待办。
+
+| 编号 | 描述 | 触发条件 | 当前处置 |
+|---|---|---|---|
+| MCP-1 | stdout 污染破坏 JSON-RPC 流 | 任何 `print` 到 stdout | **已修**：诊断只走 stderr；有“stdout 只有 JSON 行”测试 + AST 打印守卫 |
+| MCP-2 | 协议版本只认 `2025-06-18` | 客户端协商其他版本 | 登记：固定版本、文档标注；换版本需重测握手 |
+| MCP-3 | 错误形状分层 | 工具失败被误当协议错 | **已实现**：未知方法/工具 → JSON-RPC error（-32601/-32602）；工具失败 → `result.isError=true`；测试覆盖 |
+| MCP-4 | JSON-RPC id 类型 | number/string 混用回包 | **已修**：id 原样回带；number/string 各一条测试 |
+| MCP-5 | 行分隔/紧凑序列化 | 结果文本含换行破坏帧 | **已修**：`separators=(",",":")` + 单行测试 |
+| MCP-6 | 无鉴权/审计 | 暴露到生产 | 明确非目标（适配器不是边界）；生产前单独设计 |
+| MCP-7 | Windows 控制台编码 | 中文乱码/协议解析失败 | **已处理**：服务端 `reconfigure(utf-8)`；客户端 `PYTHONIOENCODING=utf-8` |
+| MCP-8 | 结果大小（工单最多 50 条） | 大结果返回 | 登记：接受，不分页；描述已截 200 字 |
+| MCP-9 | 规范漂移（如 `resultType`） | 升级 MCP 规范 | 登记：版本固定；升级需重测并更新 docs |
+| DK-1 | entrypoint CRLF | Windows 检出/构建 | **已修**：文件 LF + Dockerfile `sed` + `.gitattributes` |
+| DK-2 | 构建上下文过大 | 本地构建 | **已修**：`.dockerignore` 排除 `.git`/`.venv`/缓存/测试/评测 |
+| DK-3 | `.env` 进镜像层 | 构建时 `COPY . .` | **已修**：`.dockerignore` 排除；实测镜像内 `no-env-in-image` |
+| DK-4 | 迁移未跑（全新卷查表报错） | 首次启动/新卷 | **已修**：entrypoint `alembic upgrade head`，fail-fast |
+| DK-5 | app 比 PG 先就绪 | `compose up` 启动竞态 | **已修**：`depends_on: postgres: condition: service_healthy` |
+| DK-6 | lifespan 强依赖 DB | PG 不可用 | 设计使然：启动失败即暴露；无静默退回内存 |
+| DK-7 | 缺 `ZHIPUAI_API_KEY` | 宿主未设置 | 登记：compose 透传；缺失时请求期 `get_llm` fail-closed |
+| DK-8 | 镜像含测试依赖（+10MB） | 构建镜像 | 接受（不为此拆 requirements） |
+| DK-9 | compose `version:` 键已废弃 | 老式编辑 | 不添加 |
+| DK-10 | 容器编码/时区 | 中文输出 | **已处理**：`PYTHONIOENCODING=utf-8`、`LANG=C.UTF-8` |
+| DK-11 | 宿主 5432 被占 | 本地已有 PG | 不影响：容器内走服务名 `postgres:5432` |
+| DK-12 | 构建需要外网 | 断网/镜像源不可达 | 登记：`ARG PIP_INDEX_URL` 可切源；两条都不通即停（不偷偷重试） |
 
 ### 冒烟后清理（下次冒烟前）
 
@@ -1188,6 +1223,8 @@ python -m pytest -v
 ```
 
 最近一次**全绿**全量运行（2026-10-28，PostgreSQL 可用）：**562 passed, 0 failed, 0 skipped**。其中 Day 14 相关 48 条；Day 15 新增/更新了 `test_trace_store` 4、`test_trace_emit` 6、`test_api_observability` 15、`test_observability_integration` 2，`test_hitl` 36→40；M-9 新增 `test_postgres_checkpointer` 4 条（历史跨实例恢复 / HITL pending 跨实例 / lifespan 安装与恢复 holder / Windows Proactor 守卫）；**Day 17 新增 `test_thread_lock` 3 条（真实 PostgresSaver + 并发 confirm 一胜一 409 / 同库断言正反例）+ `test_postgres_checkpointer` 再增 4 条 G-9 矩阵（未知 thread 404 且无 checkpoint / 正控制与删除后 404 / confirm+cancel 未知 404 / DB 故障 500）；Day 18 新增 `test_work_order_tools` 8 条；Day 19 新增 `test_api_agent_stream` 3 条（四事件+R5+白名单 / pending 事件非 409 / 已有 pending 不再调用图）；Day 20 新增 `test_tool_message_reconstruction` 4 条 R1 压缩测试（超限截断+尾缀 / 按字符计 / 配对不变 / 边界原样）；Day 22 新增 `test_query_rewrite` 9 条（指代改写 / 三类跳过 / 两种 fail-open / 200 截断 / 只喂最近两轮）与 `test_knowledge_tools` 3 条（query_rewrite 进返回且检索用改写后 query / rewriter_unconfigured / executor 注入 history 与 rewriter）；Day 23 新增 `test_mcp_server` 10 条（协议形状 / 双层错误 / stdout 纯净 / AST 打印守卫）**，其余为既有回归。**70+ 既有用例继续用 `MemorySaver`，不连 checkpoint 库**；`test_postgres_checkpointer` 现为 8 条专项测试（4 条 M-9 + 4 条 G-9），需要 PostgreSQL（Proactor 守卫除外）；`test_thread_lock` 的并发用例需要 PostgreSQL。（Day 12 时各文件实测：业务/API 基线 99、Day 4 地基 20、Day 5/7 图 46、Day 6/7/8 Tool Calling 46、Day 7 消息重建 14、Day 8 State 契约与漂移守卫 34、Day 8 超时 6、Day 9 跨轮记忆 8、Day 10 跨轮隔离 2、Day 10 意图提示词守卫 3、Day 11 API 端点 19、**Day 12 RAG 95**；该结果已实际验证，仅代表本次运行。）
+
+> **口径说明**：各 Day 小节与历史记录里的 `N passed` 均为**当时值**（保留作演进记录，不改成当前值）；当前基线只以 [docs/number-lockdown.md](docs/number-lockdown.md) 为准（当前 562）。
 
 环境受限阶段（PostgreSQL 未启动）的过程记录：改前 259 passed / 133 errors → 改后 295 passed / 133 errors；133 个 error 全部是 `test_engine` fixture 连不上本地 PG，不是断言失败。恢复 PG 后 133 个 DB 用例全部通过；Day 13 最终 432 全绿，Day 14 方案 A 时 475 全绿，方案 C 后 481 全绿，Day 15 后 513 全绿，**M-9 后 517 全绿、Day 17 后 524、Day 18 后 532、Day 19 后 535、Day 20 后 539、Day 22 后 551、Day 23 后 561、Day 24 后 562 全绿**。**Day 13 四条核心断言单列**：`test_turn_start_resets_per_turn_fields_and_keeps_accumulated_ones`（approval 重置）、`test_executor_entry_matches_declared_contract`（`_execute_tool_call` 六键形状）、`test_new_session_returns_thread_id_and_ok_answer`（响应精确五项）、`test_route_table_is_exactly_as_declared`（11 条 OpenAPI 路由逐条）。Day 14 另加：`test_turn_start_resets_...` 的 `user_id` 不重置断言、`test_high_risk_intents_...` 的 7 工具精确集、`test_registry_generates_openai_tool_schemas` 对 `recall_preference` 全可选参数的显式例外，以及合并级 `test_graph_injects_state_user_id_into_memory_tool`。
 
@@ -1286,7 +1323,7 @@ mcp_server/                      # Day 23：MCP stdio 适配器（手动 JSON-RP
 scripts/
 ├── init_data.py         # 模拟数据初始化
 ├── mcp_client_demo.py   # Day 23：最小 MCP client（subprocess 拉起 server，跑完落证据日志）
-├── demo.py              # Day 22：一键演示骨架（Query Rewrite 已实现，其余 7 步 Day 21 补全）
+├── demo.py              # Day 21：10 步一键演示（chat+HITL / runs+事件 / 工单 / SSE / 改写 / 跨会话记忆）
 ├── run_server.py        # Day 16 M-9：Windows 设 policy + 自定义 uvicorn Selector loop factory（生产入口）
 ├── ensure_test_db.py    # 幂等创建测试库（配合安全护栏）
 └── clean_smoke_data.py  # 按显式 thread_id/user_id 清理冒烟 run/event/记忆行（不含 checkpoint）
@@ -1353,8 +1390,8 @@ docs/                             # 设计文档（各份的"设计 / 实测回�
 ├── rag-design.md                 # Day 12：语料与问答对 / A 案切块 / 嵌入与检索接口 / 层 1 评测与两口径 / §12 十一轮裁定 / §14 1C 设计与冒烟
 ├── hitl-design.md                # Day 13：N-9 证伪 / 模拟工具契约 / payload / resume / 状态机 / HTTP / answer_status / N-7 三案 / 裁定与实现记录
 ├── postgres-checkpointer-design.md # Day 16 M-9：方案 A / setup 与 Alembic 双轨 / lifespan 池 / 404 语义 / 桩测 / M9-1..M9-10 风险 / 真机预算
-├── interview-notes.md            # Day 16 起草、Day 24 增至 9 段面试话术（问题→发现→修法→证据；§7/§8/§9 含追问预案）
-├── number-lockdown.md            # Day 22：数字锁定表（只填验证过的数字，其余 Day 21 补全）
+├── interview-notes.md            # Day 16 起草、Day 21 增至 10 段（每段 ≥2 个追问预案；§10 项目不足）
+├── number-lockdown.md            # Day 21：数字锁定表（15 行，每行带可执行验证命令）
 └── longterm-memory-design.md     # Day 14：user_id 数据流 / user_memory 契约 / 两个偏好 Tool / 方案 C 自动召回与结构化注入 / 跨会话评测 / 已知缺口
                                   # 各设计文档之间按小节互相引用，改编号必须同步改其余文档
 
