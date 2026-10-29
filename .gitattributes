@@ -1,0 +1,7 @@
+# Day 24：容器相关文件固定 LF。
+# Windows 上 core.autocrlf=true 会把检出内容转成 CRLF：
+# - entrypoint.sh 带 CRLF 时 sh 报 `\r: not found`（Dockerfile 里 sed 已兜底）；
+# - .dockerignore 带 CRLF 时模式行尾变成 `\r`，可能匹配不到 `.env`（安全风险）。
+*.sh text eol=lf
+Dockerfile text eol=lf
+.dockerignore text eol=lf
