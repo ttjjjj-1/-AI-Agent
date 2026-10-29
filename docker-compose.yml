@@ -1,4 +1,19 @@
 services:
+  app:
+    build: .
+    container_name: smartops-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # 容器内连库必须走服务名——`localhost` 指 app 容器自己，不是 postgres 容器。
+      POSTGRES_HOST: postgres
+      # /chat 需要模型凭据；宿主未设置时容器里的 get_llm 会在请求期 fail-closed。
+      ZHIPUAI_API_KEY: ${ZHIPUAI_API_KEY:-}
+    ports:
+      - "8000:8000"
+
   postgres:
     image: postgres:16-alpine
     container_name: smartops-postgres

@@ -1,0 +1,707 @@
+ Image ai-agent-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 469B 0.1s done
+#1 DONE 0.1s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 1.25kB 0.0s done
+#2 DONE 0.1s
+
+#3 [internal] load metadata for docker.io/library/python:3.12-slim
+#3 ...
+
+#4 [auth] library/python:pull token for registry-1.docker.io
+#4 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.12-slim
+#3 ERROR: failed to authorize: failed to fetch oauth token: Post "https://auth.docker.io/token": dial tcp [2a03:2880:f12d:83:face:b00c:0:25de]:443: connectex: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.
+------
+ > [internal] load metadata for docker.io/library/python:3.12-slim:
+------
+Dockerfile:8
+
+--------------------
+
+   6 |     # 为什么容器里直接 uvicorn 而不复用 scripts/run_server.py：那个脚本只为 Windows 的
+
+   7 |     # Proactor 问题存在（psycopg3 不支持），Linux 容器里用不上，保留它反而多一层。
+
+   8 | >>> FROM python:3.12-slim
+
+   9 |     
+
+  10 |     ENV PYTHONIOENCODING=utf-8 \
+
+--------------------
+
+failed to solve: failed to fetch oauth token: Post "https://auth.docker.io/token": dial tcp [2a03:2880:f12d:83:face:b00c:0:25de]:443: connectex: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.
+
+ Image ai-agent-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 469B 0.3s done
+#1 DONE 0.3s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 1.25kB 0.0s done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.12-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 33B
+#4 transferring context: 515B done
+#4 DONE 0.0s
+
+#5 [1/6] FROM docker.io/library/python:3.12-slim@sha256:6b25cbe6577518889d553cdd5a5da97d259348d8f6e45b527dd731caaba27a07
+#5 resolve docker.io/library/python:3.12-slim@sha256:6b25cbe6577518889d553cdd5a5da97d259348d8f6e45b527dd731caaba27a07 0.0s done
+#5 DONE 0.1s
+
+#6 [internal] load build context
+#6 transferring context: 1.40MB 0.1s done
+#6 DONE 0.2s
+
+#5 [1/6] FROM docker.io/library/python:3.12-slim@sha256:6b25cbe6577518889d553cdd5a5da97d259348d8f6e45b527dd731caaba27a07
+#5 extracting sha256:6fc242d221a673263eabd14a9ad9584d3177c96e5cb504c891497338e2f912f5
+#5 extracting sha256:6fc242d221a673263eabd14a9ad9584d3177c96e5cb504c891497338e2f912f5 1.0s done
+#5 DONE 1.2s
+
+#5 [1/6] FROM docker.io/library/python:3.12-slim@sha256:6b25cbe6577518889d553cdd5a5da97d259348d8f6e45b527dd731caaba27a07
+#5 extracting sha256:3eb77115150676568f88e2957181b8f7e3014e797f1ce8cd640086dfbed45e35
+#5 extracting sha256:3eb77115150676568f88e2957181b8f7e3014e797f1ce8cd640086dfbed45e35 0.2s done
+#5 DONE 1.3s
+
+#5 [1/6] FROM docker.io/library/python:3.12-slim@sha256:6b25cbe6577518889d553cdd5a5da97d259348d8f6e45b527dd731caaba27a07
+#5 extracting sha256:f574edac59d9f092df596f54e5b52656c803fd3ae30825b8ee5a189ed05f63d3
+#5 extracting sha256:f574edac59d9f092df596f54e5b52656c803fd3ae30825b8ee5a189ed05f63d3 0.5s done
+#5 DONE 1.9s
+
+#5 [1/6] FROM docker.io/library/python:3.12-slim@sha256:6b25cbe6577518889d553cdd5a5da97d259348d8f6e45b527dd731caaba27a07
+#5 extracting sha256:acca7542dfc736e9ce20cbefc58b2d09822276d15d4a0c531531a6f1b057928e 0.0s done
+#5 DONE 1.9s
+
+#7 [2/6] WORKDIR /app
+#7 DONE 0.3s
+
+#8 [3/6] COPY requirements.txt ./
+#8 DONE 0.0s
+
+#9 [4/6] RUN pip install --no-cache-dir --index-url "https://pypi.org/simple" -r requirements.txt
+#9 4.370 Collecting fastapi>=0.115 (from -r requirements.txt (line 1))
+#9 7.109   Downloading fastapi-0.162.0-py3-none-any.whl.metadata (26 kB)
+#9 9.171 Collecting uvicorn>=0.30 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 9.481   Downloading uvicorn-0.54.0-py3-none-any.whl.metadata (6.6 kB)
+#9 13.10 Collecting pydantic>=2.7 (from -r requirements.txt (line 3))
+#9 13.59   Downloading pydantic-2.14.1-py3-none-any.whl.metadata (133 kB)
+#9 16.62 Collecting pydantic-settings>=2.3 (from -r requirements.txt (line 4))
+#9 16.92   Downloading pydantic_settings-2.16.1-py3-none-any.whl.metadata (4.0 kB)
+#9 24.38 Collecting sqlalchemy>=2.0 (from sqlalchemy[asyncio]>=2.0->-r requirements.txt (line 5))
+#9 24.88   Downloading sqlalchemy-2.1.6-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl.metadata (9.7 kB)
+#9 26.88 Collecting asyncpg>=0.29 (from -r requirements.txt (line 6))
+#9 27.17   Downloading asyncpg-0.32.0-cp312-cp312-manylinux_2_28_x86_64.whl.metadata (4.4 kB)
+#9 28.86 Collecting alembic>=1.13 (from -r requirements.txt (line 7))
+#9 29.36   Downloading alembic-1.20.1-py3-none-any.whl.metadata (7.3 kB)
+#9 32.20 Collecting openai>=1.40 (from -r requirements.txt (line 8))
+#9 32.65   Downloading openai-3.40.0-py3-none-any.whl.metadata (44 kB)
+#9 34.89 Collecting httpx2>=2.13 (from -r requirements.txt (line 9))
+#9 35.17   Downloading httpx2-2.16.0-py3-none-any.whl.metadata (10 kB)
+#9 37.47 Collecting langgraph>=1.2 (from -r requirements.txt (line 10))
+#9 37.77   Downloading langgraph-1.2.18-py3-none-any.whl.metadata (4.9 kB)
+#9 38.97 Collecting langgraph-checkpoint-postgres>=3.2 (from -r requirements.txt (line 13))
+#9 39.32   Downloading langgraph_checkpoint_postgres-3.2.0-py3-none-any.whl.metadata (6.8 kB)
+#9 40.83 Collecting psycopg>=3.3 (from psycopg[binary]>=3.3->-r requirements.txt (line 14))
+#9 41.49   Downloading psycopg-3.3.6-py3-none-any.whl.metadata (4.4 kB)
+#9 42.14 Collecting psycopg-pool>=3.3 (from -r requirements.txt (line 15))
+#9 42.41   Downloading psycopg_pool-3.3.3-py3-none-any.whl.metadata (2.8 kB)
+#9 43.95 Collecting PyYAML>=6.0 (from -r requirements.txt (line 18))
+#9 44.26   Downloading pyyaml-6.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl.metadata (2.4 kB)
+#9 45.52 Collecting pytest>=8.2 (from -r requirements.txt (line 20))
+#9 45.79   Downloading pytest-9.2.0-py3-none-any.whl.metadata (7.9 kB)
+#9 46.77 Collecting pytest-asyncio>=0.23 (from -r requirements.txt (line 21))
+#9 47.06   Downloading pytest_asyncio-1.4.1-py3-none-any.whl.metadata (4.4 kB)
+#9 48.27 Collecting httpx>=0.27 (from -r requirements.txt (line 22))
+#9 48.57   Downloading httpx-0.28.1-py3-none-any.whl.metadata (7.1 kB)
+#9 51.17 Collecting starlette>=0.46.0 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 51.51   Downloading starlette-1.10.0-py3-none-any.whl.metadata (6.6 kB)
+#9 53.82 Collecting typing-extensions>=4.8.0 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 54.09   Downloading typing_extensions-4.16.0-py3-none-any.whl.metadata (3.3 kB)
+#9 57.23 Collecting typing-inspection>=0.4.2 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 57.51   Downloading typing_inspection-0.4.4-py3-none-any.whl.metadata (2.6 kB)
+#9 59.37 Collecting annotated-doc>=0.0.2 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 59.72   Downloading annotated_doc-0.0.5-py3-none-any.whl.metadata (6.5 kB)
+#9 62.84 Collecting opentelemetry-api>=1.44.0 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 63.27   Downloading opentelemetry_api-1.45.1-py3-none-any.whl.metadata (1.4 kB)
+#9 64.13 Collecting click>=7.0 (from uvicorn>=0.30->uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 64.41   Downloading click-8.5.0-py3-none-any.whl.metadata (2.6 kB)
+#9 65.97 Collecting h11>=0.8 (from uvicorn>=0.30->uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 67.05   Downloading h11-0.16.0-py3-none-any.whl.metadata (8.3 kB)
+#9 69.81 Collecting annotated-types>=0.6.0 (from pydantic>=2.7->-r requirements.txt (line 3))
+#9 70.31   Downloading annotated_types-0.8.0-py3-none-any.whl.metadata (15 kB)
+#9 118.6 Collecting pydantic-core==2.50.1 (from pydantic>=2.7->-r requirements.txt (line 3))
+#9 119.1   Downloading pydantic_core-2.50.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (6.5 kB)
+#9 121.1 Collecting python-dotenv>=1.2.2 (from pydantic-settings>=2.3->-r requirements.txt (line 4))
+#9 121.4   Downloading python_dotenv-1.2.4-py3-none-any.whl.metadata (29 kB)
+#9 126.8 Collecting Mako (from alembic>=1.13->-r requirements.txt (line 7))
+#9 127.1   Downloading mako-1.4.3-py3-none-any.whl.metadata (2.9 kB)
+#9 128.3 Collecting anyio<5,>=4.10.0 (from openai>=1.40->-r requirements.txt (line 8))
+#9 128.6   Downloading anyio-4.15.1-py3-none-any.whl.metadata (4.7 kB)
+#9 133.6 Collecting jiter<1,>=0.16.0 (from openai>=1.40->-r requirements.txt (line 8))
+#9 134.1   Downloading jiter-0.18.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (5.2 kB)
+#9 136.3 Collecting sniffio (from openai>=1.40->-r requirements.txt (line 8))
+#9 136.6   Downloading sniffio-1.3.1-py3-none-any.whl.metadata (3.9 kB)
+#9 138.2 Collecting httpcore2==2.16.0 (from httpx2>=2.13->-r requirements.txt (line 9))
+#9 139.2   Downloading httpcore2-2.16.0-py3-none-any.whl.metadata (27 kB)
+#9 143.3 Collecting idna>=3.18 (from httpx2>=2.13->-r requirements.txt (line 9))
+#9 143.6   Downloading idna-3.20-py3-none-any.whl.metadata (7.2 kB)
+#9 144.9 Collecting truststore>=0.10 (from httpx2>=2.13->-r requirements.txt (line 9))
+#9 145.2   Downloading truststore-0.10.5-py3-none-any.whl.metadata (4.5 kB)
+#9 147.9 Collecting langchain-core<2,>=1.4.7 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 148.4   Downloading langchain_core-1.7.0-py3-none-any.whl.metadata (4.8 kB)
+#9 149.7 Collecting langgraph-checkpoint<5.0.0,>=4.3.0 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 150.0   Downloading langgraph_checkpoint-4.3.1-py3-none-any.whl.metadata (6.7 kB)
+#9 151.8 Collecting langgraph-prebuilt<1.2.0,>=1.1.0 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 152.0   Downloading langgraph_prebuilt-1.1.1-py3-none-any.whl.metadata (6.9 kB)
+#9 153.9 Collecting langgraph-sdk<0.5.0,>=0.4.6 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 154.2   Downloading langgraph_sdk-0.4.10-py3-none-any.whl.metadata (5.1 kB)
+#9 163.0 Collecting xxhash>=3.5.0 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 165.3   Downloading xxhash-4.0.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl.metadata (17 kB)
+#9 176.4 Collecting orjson>=3.11.5 (from langgraph-checkpoint-postgres>=3.2->-r requirements.txt (line 13))
+#9 176.8   Downloading orjson-3.13.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (42 kB)
+#9 182.8 Collecting iniconfig>=2 (from pytest>=8.2->-r requirements.txt (line 20))
+#9 183.1   Downloading iniconfig-2.3.1-py3-none-any.whl.metadata (2.8 kB)
+#9 184.0 Collecting packaging>=24 (from pytest>=8.2->-r requirements.txt (line 20))
+#9 184.3   Downloading packaging-26.3-py3-none-any.whl.metadata (3.5 kB)
+#9 186.8 Collecting pluggy<2,>=1.6 (from pytest>=8.2->-r requirements.txt (line 20))
+#9 187.4   Downloading pluggy-1.7.0-py3-none-any.whl.metadata (5.0 kB)
+#9 189.9 Collecting pygments>=2.15 (from pytest>=8.2->-r requirements.txt (line 20))
+#9 190.3   Downloading pygments-2.21.0-py3-none-any.whl.metadata (2.5 kB)
+#9 193.0 Collecting certifi (from httpx>=0.27->-r requirements.txt (line 22))
+#9 193.5   Downloading certifi-2026.10.23-py3-none-any.whl.metadata (2.5 kB)
+#9 194.6 Collecting httpcore==1.* (from httpx>=0.27->-r requirements.txt (line 22))
+#9 195.1   Downloading httpcore-1.0.9-py3-none-any.whl.metadata (21 kB)
+#9 208.5 Collecting psycopg-binary==3.3.6 (from psycopg[binary]>=3.3->-r requirements.txt (line 14))
+#9 209.1   Downloading psycopg_binary-3.3.6-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl.metadata (2.7 kB)
+#9 217.8 Collecting greenlet>=1 (from sqlalchemy[asyncio]>=2.0->-r requirements.txt (line 5))
+#9 218.2   Downloading greenlet-3.5.6-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl.metadata (3.8 kB)
+#9 220.9 Collecting httptools>=0.8.0 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 221.4   Downloading httptools-0.9.0-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl.metadata (3.5 kB)
+#9 225.6 Collecting uvloop>=0.15.1 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 229.0   Downloading uvloop-0.23.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl.metadata (5.1 kB)
+#9 234.0 Collecting watchfiles>=0.20 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 235.6   Downloading watchfiles-1.3.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (4.9 kB)
+#9 242.8 Collecting websockets>=13.0 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 243.2   Downloading websockets-17.3-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl.metadata (6.3 kB)
+#9 244.6 Collecting jsonpatch<2.0.0,>=1.33.0 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 244.9   Downloading jsonpatch-1.38-py3-none-any.whl.metadata (3.7 kB)
+#9 245.6 Collecting langchain-protocol>=0.0.20 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 245.9   Downloading langchain_protocol-0.0.20-py3-none-any.whl.metadata (2.4 kB)
+#9 249.4 Collecting langsmith<1.0.0,>=0.14.9 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 251.1   Downloading langsmith-0.14.14-py3-none-any.whl.metadata (38 kB)
+#9 255.6 Collecting tenacity!=8.4.0,<10.0.0,>=8.1.0 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 256.3   Downloading tenacity-9.2.1-py3-none-any.whl.metadata (1.4 kB)
+#9 261.6 Collecting uuid-utils<1.0,>=0.12.0 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 262.0   Downloading uuid_utils-0.19.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (6.4 kB)
+#9 265.1 Collecting ormsgpack>=1.12.0 (from langgraph-checkpoint<5.0.0,>=4.3.0->langgraph>=1.2->-r requirements.txt (line 10))
+#9 265.5   Downloading ormsgpack-1.13.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (3.2 kB)
+#9 268.2 Collecting MarkupSafe>=2.0 (from Mako->alembic>=1.13->-r requirements.txt (line 7))
+#9 268.6   Downloading markupsafe-3.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl.metadata (2.7 kB)
+#9 269.5 Collecting jsonpointer>=3.2 (from jsonpatch<2.0.0,>=1.33.0->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 269.8   Downloading jsonpointer-3.6-py3-none-any.whl.metadata (2.6 kB)
+#9 271.4 Collecting distro<2,>=1.7.0 (from langsmith<1.0.0,>=0.14.9->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 271.8   Downloading distro-1.9.0-py3-none-any.whl.metadata (6.8 kB)
+#9 273.1 Collecting requests-toolbelt>=1.0.0 (from langsmith<1.0.0,>=0.14.9->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 273.4   Downloading requests_toolbelt-1.0.0-py2.py3-none-any.whl.metadata (14 kB)
+#9 277.0 Collecting requests>=2.0.0 (from langsmith<1.0.0,>=0.14.9->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 277.3   Downloading requests-2.34.2-py3-none-any.whl.metadata (4.8 kB)
+#9 280.3 Collecting zstandard>=0.23.0 (from langsmith<1.0.0,>=0.14.9->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 281.6   Downloading zstandard-0.25.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl.metadata (3.3 kB)
+#9 287.7 Collecting charset_normalizer<4,>=2 (from requests>=2.0.0->langsmith<1.0.0,>=0.14.9->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 288.1   Downloading charset_normalizer-3.5.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl.metadata (46 kB)
+#9 293.7 Collecting urllib3<3,>=1.26 (from requests>=2.0.0->langsmith<1.0.0,>=0.14.9->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 294.0   Downloading urllib3-2.8.0-py3-none-any.whl.metadata (7.4 kB)
+#9 295.3 Downloading fastapi-0.162.0-py3-none-any.whl (148 kB)
+#9 305.6 Downloading uvicorn-0.54.0-py3-none-any.whl (87 kB)
+#9 310.6 Downloading pydantic-2.14.1-py3-none-any.whl (488 kB)
+#9 324.2 Downloading pydantic_core-2.50.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (2.2 MB)
+#9 368.2    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 2.2/2.2 MB 46.2 kB/s eta 0:00:00
+#9 368.6 Downloading pydantic_settings-2.16.1-py3-none-any.whl (80 kB)
+#9 370.6 Downloading sqlalchemy-2.1.6-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (4.7 MB)
+#9 473.7    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 4.7/4.7 MB 35.9 kB/s eta 0:00:00
+#9 474.0 Downloading asyncpg-0.32.0-cp312-cp312-manylinux_2_28_x86_64.whl (3.8 MB)
+#9 866.8    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 3.8/3.8 MB 6.8 kB/s eta 0:00:00
+#9 867.2 Downloading alembic-1.20.1-py3-none-any.whl (270 kB)
+#9 909.2 Downloading openai-3.40.0-py3-none-any.whl (2.4 MB)
+#9 942.2                                             0.0/2.4 MB ? eta -:--:--
+#9 942.2 ERROR: Exception:
+#9 942.2 Traceback (most recent call last):
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_vendor/urllib3/response.py", line 438, in _error_catcher
+#9 942.2     yield
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_vendor/urllib3/response.py", line 561, in read
+#9 942.2     data = self._fp_read(amt) if not fp_closed else b""
+#9 942.2            ^^^^^^^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_vendor/urllib3/response.py", line 527, in _fp_read
+#9 942.2     return self._fp.read(amt) if amt is not None else self._fp.read()
+#9 942.2            ^^^^^^^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/http/client.py", line 494, in read
+#9 942.2     s = self.fp.read(amt)
+#9 942.2         ^^^^^^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/socket.py", line 720, in readinto
+#9 942.2     return self._sock.recv_into(b)
+#9 942.2            ^^^^^^^^^^^^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/ssl.py", line 1264, in recv_into
+#9 942.2     return self.read(nbytes, buffer)
+#9 942.2            ^^^^^^^^^^^^^^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/ssl.py", line 1116, in read
+#9 942.2     return self._sslobj.read(len, buffer)
+#9 942.2            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+#9 942.2 TimeoutError: The read operation timed out
+#9 942.2 
+#9 942.2 During handling of the above exception, another exception occurred:
+#9 942.2 
+#9 942.2 Traceback (most recent call last):
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_internal/cli/base_command.py", line 106, in _run_wrapper
+#9 942.2     status = _inner_run()
+#9 942.2              ^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_internal/cli/base_command.py", line 97, in _inner_run
+#9 942.2     return self.run(options, args)
+#9 942.2            ^^^^^^^^^^^^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_internal/cli/req_command.py", line 67, in wrapper
+#9 942.2     return func(self, options, args)
+#9 942.2            ^^^^^^^^^^^^^^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_internal/commands/install.py", line 386, in run
+#9 942.2     requirement_set = resolver.resolve(
+#9 942.2                       ^^^^^^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_internal/resolution/resolvelib/resolver.py", line 179, in resolve
+#9 942.2     self.factory.preparer.prepare_linked_requirements_more(reqs)
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_internal/operations/prepare.py", line 554, in prepare_linked_requirements_more
+#9 942.2     self._complete_partial_requirements(
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_internal/operations/prepare.py", line 469, in _complete_partial_requirements
+#9 942.2     for link, (filepath, _) in batch_download:
+#9 942.2                                ^^^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_internal/network/download.py", line 184, in __call__
+#9 942.2     for chunk in chunks:
+#9 942.2                  ^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_internal/cli/progress_bars.py", line 55, in _rich_progress_bar
+#9 942.2     for chunk in iterable:
+#9 942.2                  ^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_internal/network/utils.py", line 65, in response_chunks
+#9 942.2     for chunk in response.raw.stream(
+#9 942.2                  ^^^^^^^^^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_vendor/urllib3/response.py", line 622, in stream
+#9 942.2     data = self.read(amt=amt, decode_content=decode_content)
+#9 942.2            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_vendor/urllib3/response.py", line 560, in read
+#9 942.2     with self._error_catcher():
+#9 942.2          ^^^^^^^^^^^^^^^^^^^^^
+#9 942.2   File "/usr/local/lib/python3.12/contextlib.py", line 158, in __exit__
+#9 942.2     self.gen.throw(value)
+#9 942.2   File "/usr/local/lib/python3.12/site-packages/pip/_vendor/urllib3/response.py", line 443, in _error_catcher
+#9 942.2     raise ReadTimeoutError(self._pool, None, "Read timed out.")
+#9 942.2 pip._vendor.urllib3.exceptions.ReadTimeoutError: HTTPSConnectionPool(host='files.pythonhosted.org', port=443): Read timed out.
+#9 ERROR: process "/bin/sh -c pip install --no-cache-dir --index-url \"${PIP_INDEX_URL}\" -r requirements.txt" did not complete successfully: exit code: 2
+------
+ > [4/6] RUN pip install --no-cache-dir --index-url "https://pypi.org/simple" -r requirements.txt:
+942.2     data = self.read(amt=amt, decode_content=decode_content)
+942.2            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+942.2   File "/usr/local/lib/python3.12/site-packages/pip/_vendor/urllib3/response.py", line 560, in read
+942.2     with self._error_catcher():
+942.2          ^^^^^^^^^^^^^^^^^^^^^
+942.2   File "/usr/local/lib/python3.12/contextlib.py", line 158, in __exit__
+942.2     self.gen.throw(value)
+942.2   File "/usr/local/lib/python3.12/site-packages/pip/_vendor/urllib3/response.py", line 443, in _error_catcher
+942.2     raise ReadTimeoutError(self._pool, None, "Read timed out.")
+942.2 pip._vendor.urllib3.exceptions.ReadTimeoutError: HTTPSConnectionPool(host='files.pythonhosted.org', port=443): Read timed out.
+------
+Dockerfile:22
+
+--------------------
+
+  20 |     #   docker compose build app --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
+  21 |     ARG PIP_INDEX_URL=https://pypi.org/simple
+
+  22 | >>> RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" -r requirements.txt
+
+  23 |     
+
+  24 |     COPY . .
+
+--------------------
+
+failed to solve: process "/bin/sh -c pip install --no-cache-dir --index-url \"${PIP_INDEX_URL}\" -r requirements.txt" did not complete successfully: exit code: 2
+
+ Image ai-agent-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 469B 0.1s done
+#1 DONE 0.1s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 1.25kB done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.12-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 515B done
+#4 DONE 0.0s
+
+#5 [1/6] FROM docker.io/library/python:3.12-slim@sha256:6b25cbe6577518889d553cdd5a5da97d259348d8f6e45b527dd731caaba27a07
+#5 resolve docker.io/library/python:3.12-slim@sha256:6b25cbe6577518889d553cdd5a5da97d259348d8f6e45b527dd731caaba27a07 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 12.38kB 0.0s done
+#6 DONE 0.0s
+
+#7 [2/6] WORKDIR /app
+#7 CACHED
+
+#8 [3/6] COPY requirements.txt ./
+#8 CACHED
+
+#9 [4/6] RUN pip install --no-cache-dir --index-url "https://pypi.org/simple" -r requirements.txt
+#9 4.881 Collecting fastapi>=0.115 (from -r requirements.txt (line 1))
+#9 9.340   Downloading fastapi-0.162.0-py3-none-any.whl.metadata (26 kB)
+#9 11.40 Collecting uvicorn>=0.30 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 11.92   Downloading uvicorn-0.54.0-py3-none-any.whl.metadata (6.6 kB)
+#9 16.11 Collecting pydantic>=2.7 (from -r requirements.txt (line 3))
+#9 16.43   Downloading pydantic-2.14.1-py3-none-any.whl.metadata (133 kB)
+#9 19.34 Collecting pydantic-settings>=2.3 (from -r requirements.txt (line 4))
+#9 19.63   Downloading pydantic_settings-2.16.1-py3-none-any.whl.metadata (4.0 kB)
+#9 29.25 Collecting sqlalchemy>=2.0 (from sqlalchemy[asyncio]>=2.0->-r requirements.txt (line 5))
+#9 30.31   Downloading sqlalchemy-2.1.6-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl.metadata (9.7 kB)
+#9 32.51 Collecting asyncpg>=0.29 (from -r requirements.txt (line 6))
+#9 33.01   Downloading asyncpg-0.32.0-cp312-cp312-manylinux_2_28_x86_64.whl.metadata (4.4 kB)
+#9 34.57 Collecting alembic>=1.13 (from -r requirements.txt (line 7))
+#9 35.64   Downloading alembic-1.20.1-py3-none-any.whl.metadata (7.3 kB)
+#9 37.51 Collecting openai>=1.40 (from -r requirements.txt (line 8))
+#9 37.92   Downloading openai-3.40.0-py3-none-any.whl.metadata (44 kB)
+#9 44.13 Collecting httpx2>=2.13 (from -r requirements.txt (line 9))
+#9 44.43   Downloading httpx2-2.16.0-py3-none-any.whl.metadata (10 kB)
+#9 46.77 Collecting langgraph>=1.2 (from -r requirements.txt (line 10))
+#9 47.27   Downloading langgraph-1.2.18-py3-none-any.whl.metadata (4.9 kB)
+#9 48.96 Collecting langgraph-checkpoint-postgres>=3.2 (from -r requirements.txt (line 13))
+#9 49.26   Downloading langgraph_checkpoint_postgres-3.2.0-py3-none-any.whl.metadata (6.8 kB)
+#9 50.21 Collecting psycopg>=3.3 (from psycopg[binary]>=3.3->-r requirements.txt (line 14))
+#9 50.50   Downloading psycopg-3.3.6-py3-none-any.whl.metadata (4.4 kB)
+#9 51.25 Collecting psycopg-pool>=3.3 (from -r requirements.txt (line 15))
+#9 51.56   Downloading psycopg_pool-3.3.3-py3-none-any.whl.metadata (2.8 kB)
+#9 53.18 Collecting PyYAML>=6.0 (from -r requirements.txt (line 18))
+#9 53.49   Downloading pyyaml-6.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl.metadata (2.4 kB)
+#9 54.78 Collecting pytest>=8.2 (from -r requirements.txt (line 20))
+#9 55.07   Downloading pytest-9.2.0-py3-none-any.whl.metadata (7.9 kB)
+#9 58.88 Collecting pytest-asyncio>=0.23 (from -r requirements.txt (line 21))
+#9 59.76   Downloading pytest_asyncio-1.4.1-py3-none-any.whl.metadata (4.4 kB)
+#9 61.09 Collecting httpx>=0.27 (from -r requirements.txt (line 22))
+#9 61.41   Downloading httpx-0.28.1-py3-none-any.whl.metadata (7.1 kB)
+#9 62.83 Collecting starlette>=0.46.0 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 63.12   Downloading starlette-1.10.0-py3-none-any.whl.metadata (6.6 kB)
+#9 65.06 Collecting typing-extensions>=4.8.0 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 65.37   Downloading typing_extensions-4.16.0-py3-none-any.whl.metadata (3.3 kB)
+#9 66.22 Collecting typing-inspection>=0.4.2 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 66.54   Downloading typing_inspection-0.4.4-py3-none-any.whl.metadata (2.6 kB)
+#9 66.96 Collecting annotated-doc>=0.0.2 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 67.37   Downloading annotated_doc-0.0.5-py3-none-any.whl.metadata (6.5 kB)
+#9 68.83 Collecting opentelemetry-api>=1.44.0 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 69.14   Downloading opentelemetry_api-1.45.1-py3-none-any.whl.metadata (1.4 kB)
+#9 70.85 Collecting click>=7.0 (from uvicorn>=0.30->uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 71.26   Downloading click-8.5.0-py3-none-any.whl.metadata (2.6 kB)
+#9 72.07 Collecting h11>=0.8 (from uvicorn>=0.30->uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 72.38   Downloading h11-0.16.0-py3-none-any.whl.metadata (8.3 kB)
+#9 73.26 Collecting annotated-types>=0.6.0 (from pydantic>=2.7->-r requirements.txt (line 3))
+#9 73.57   Downloading annotated_types-0.8.0-py3-none-any.whl.metadata (15 kB)
+#9 107.7 Collecting pydantic-core==2.50.1 (from pydantic>=2.7->-r requirements.txt (line 3))
+#9 108.1   Downloading pydantic_core-2.50.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (6.5 kB)
+#9 110.2 Collecting python-dotenv>=1.2.2 (from pydantic-settings>=2.3->-r requirements.txt (line 4))
+#9 110.4   Downloading python_dotenv-1.2.4-py3-none-any.whl.metadata (29 kB)
+#9 113.1 Collecting Mako (from alembic>=1.13->-r requirements.txt (line 7))
+#9 113.4   Downloading mako-1.4.3-py3-none-any.whl.metadata (2.9 kB)
+#9 115.4 Collecting anyio<5,>=4.10.0 (from openai>=1.40->-r requirements.txt (line 8))
+#9 116.4   Downloading anyio-4.15.1-py3-none-any.whl.metadata (4.7 kB)
+#9 121.3 Collecting jiter<1,>=0.16.0 (from openai>=1.40->-r requirements.txt (line 8))
+#9 121.7   Downloading jiter-0.18.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (5.2 kB)
+#9 122.3 Collecting sniffio (from openai>=1.40->-r requirements.txt (line 8))
+#9 122.8   Downloading sniffio-1.3.1-py3-none-any.whl.metadata (3.9 kB)
+#9 123.6 Collecting httpcore2==2.16.0 (from httpx2>=2.13->-r requirements.txt (line 9))
+#9 123.9   Downloading httpcore2-2.16.0-py3-none-any.whl.metadata (27 kB)
+#9 126.1 Collecting idna>=3.18 (from httpx2>=2.13->-r requirements.txt (line 9))
+#9 126.7   Downloading idna-3.20-py3-none-any.whl.metadata (7.2 kB)
+#9 127.4 Collecting truststore>=0.10 (from httpx2>=2.13->-r requirements.txt (line 9))
+#9 128.1   Downloading truststore-0.10.5-py3-none-any.whl.metadata (4.5 kB)
+#9 130.0 Collecting langchain-core<2,>=1.4.7 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 130.4   Downloading langchain_core-1.7.0-py3-none-any.whl.metadata (4.8 kB)
+#9 131.5 Collecting langgraph-checkpoint<5.0.0,>=4.3.0 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 132.2   Downloading langgraph_checkpoint-4.3.1-py3-none-any.whl.metadata (6.7 kB)
+#9 133.8 Collecting langgraph-prebuilt<1.2.0,>=1.1.0 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 134.2   Downloading langgraph_prebuilt-1.1.1-py3-none-any.whl.metadata (6.9 kB)
+#9 135.4 Collecting langgraph-sdk<0.5.0,>=0.4.6 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 135.7   Downloading langgraph_sdk-0.4.10-py3-none-any.whl.metadata (5.1 kB)
+#9 144.9 Collecting xxhash>=3.5.0 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 145.2   Downloading xxhash-4.0.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl.metadata (17 kB)
+#9 156.6 Collecting orjson>=3.11.5 (from langgraph-checkpoint-postgres>=3.2->-r requirements.txt (line 13))
+#9 157.0   Downloading orjson-3.13.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (42 kB)
+#9 159.7 Collecting iniconfig>=2 (from pytest>=8.2->-r requirements.txt (line 20))
+#9 160.0   Downloading iniconfig-2.3.1-py3-none-any.whl.metadata (2.8 kB)
+#9 161.5 Collecting packaging>=24 (from pytest>=8.2->-r requirements.txt (line 20))
+#9 161.7   Downloading packaging-26.3-py3-none-any.whl.metadata (3.5 kB)
+#9 163.1 Collecting pluggy<2,>=1.6 (from pytest>=8.2->-r requirements.txt (line 20))
+#9 163.4   Downloading pluggy-1.7.0-py3-none-any.whl.metadata (5.0 kB)
+#9 165.7 Collecting pygments>=2.15 (from pytest>=8.2->-r requirements.txt (line 20))
+#9 166.1   Downloading pygments-2.21.0-py3-none-any.whl.metadata (2.5 kB)
+#9 167.6 Collecting certifi (from httpx>=0.27->-r requirements.txt (line 22))
+#9 168.0   Downloading certifi-2026.10.23-py3-none-any.whl.metadata (2.5 kB)
+#9 168.9 Collecting httpcore==1.* (from httpx>=0.27->-r requirements.txt (line 22))
+#9 169.2   Downloading httpcore-1.0.9-py3-none-any.whl.metadata (21 kB)
+#9 176.8 Collecting psycopg-binary==3.3.6 (from psycopg[binary]>=3.3->-r requirements.txt (line 14))
+#9 177.2   Downloading psycopg_binary-3.3.6-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl.metadata (2.7 kB)
+#9 183.8 Collecting greenlet>=1 (from sqlalchemy[asyncio]>=2.0->-r requirements.txt (line 5))
+#9 184.6   Downloading greenlet-3.5.6-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl.metadata (3.8 kB)
+#9 186.4 Collecting httptools>=0.8.0 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 186.7   Downloading httptools-0.9.0-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl.metadata (3.5 kB)
+#9 188.5 Collecting uvloop>=0.15.1 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 189.0   Downloading uvloop-0.23.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl.metadata (5.1 kB)
+#9 192.3 Collecting watchfiles>=0.20 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 192.8   Downloading watchfiles-1.3.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (4.9 kB)
+#9 198.6 Collecting websockets>=13.0 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 199.0   Downloading websockets-17.3-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl.metadata (6.3 kB)
+#9 201.3 Collecting jsonpatch<2.0.0,>=1.33.0 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 202.0   Downloading jsonpatch-1.38-py3-none-any.whl.metadata (3.7 kB)
+#9 206.1 Collecting langchain-protocol>=0.0.20 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 206.6   Downloading langchain_protocol-0.0.20-py3-none-any.whl.metadata (2.4 kB)
+#9 209.2 Collecting langsmith<1.0.0,>=0.14.9 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 209.8   Downloading langsmith-0.14.14-py3-none-any.whl.metadata (38 kB)
+#9 215.2 Collecting tenacity!=8.4.0,<10.0.0,>=8.1.0 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 215.5   Downloading tenacity-9.2.1-py3-none-any.whl.metadata (1.4 kB)
+#9 220.1 Collecting uuid-utils<1.0,>=0.12.0 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 220.6   Downloading uuid_utils-0.19.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (6.4 kB)
+#9 222.7 Collecting ormsgpack>=1.12.0 (from langgraph-checkpoint<5.0.0,>=4.3.0->langgraph>=1.2->-r requirements.txt (line 10))
+#9 223.3   Downloading ormsgpack-1.13.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (3.2 kB)
+ Image ai-agent-app Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 562B 0.1s done
+#1 DONE 0.1s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 1.28kB done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/python:3.12-slim
+#3 DONE 0.1s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 33B
+#4 transferring context: 515B done
+#4 DONE 0.0s
+
+#5 [1/6] FROM docker.io/library/python:3.12-slim@sha256:6b25cbe6577518889d553cdd5a5da97d259348d8f6e45b527dd731caaba27a07
+#5 resolve docker.io/library/python:3.12-slim@sha256:6b25cbe6577518889d553cdd5a5da97d259348d8f6e45b527dd731caaba27a07 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 13.64kB 0.0s done
+#6 DONE 0.0s
+
+#7 [2/6] WORKDIR /app
+#7 CACHED
+
+#8 [3/6] COPY requirements.txt ./
+#8 CACHED
+
+#9 [4/6] RUN pip install --no-cache-dir --timeout 60 --retries 3     --index-url "https://pypi.tuna.tsinghua.edu.cn/simple" -r requirements.txt
+#9 1.543 Looking in indexes: https://pypi.tuna.tsinghua.edu.cn/simple
+#9 4.235 Collecting fastapi>=0.115 (from -r requirements.txt (line 1))
+#9 4.491   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/b4/4f/3f2c25c9b43970b5e9a08beb5e04776247edea684ddc0930f4f02f0bb6cb/fastapi-0.162.0-py3-none-any.whl (148 kB)
+#9 5.059 Collecting uvicorn>=0.30 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 5.312   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/38/0c/b54a4fdd7f90a3af8b02ebc9ce6712c2c208b7926a2f7bad95c33ebbe943/uvicorn-0.54.0-py3-none-any.whl (87 kB)
+#9 6.472 Collecting pydantic>=2.7 (from -r requirements.txt (line 3))
+#9 6.741   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/35/ea/a56b9fe5066f3537b7882f77e9c5dfb26d8c2eefdaed9b5fc73d57b4dc22/pydantic-2.14.1-py3-none-any.whl (488 kB)
+#9 7.307 Collecting pydantic-settings>=2.3 (from -r requirements.txt (line 4))
+#9 7.563   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/39/88/4131c51ff87b7cd7f82a1194d0c0a2b7ca68c72d9da04c3b7e69ab91a79f/pydantic_settings-2.16.2-py3-none-any.whl (81 kB)
+#9 9.198 Collecting sqlalchemy>=2.0 (from sqlalchemy[asyncio]>=2.0->-r requirements.txt (line 5))
+#9 9.467   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/ad/d8/8fbe61673b1bb9f5e98d9a9b28455d408ed8bbf6efaf0b03db13357c763d/sqlalchemy-2.1.6-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (4.7 MB)
+#9 10.41      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 4.7/4.7 MB 4.9 MB/s eta 0:00:00
+#9 10.74 Collecting asyncpg>=0.29 (from -r requirements.txt (line 6))
+#9 11.03   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/30/30/4fd8d1155b3d7a32a2c241dcb9c5d9e9bd74a59ae71ed25ef8ddb8e038e1/asyncpg-0.32.0-cp312-cp312-manylinux_2_28_x86_64.whl (3.8 MB)
+#9 11.59      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 3.8/3.8 MB 6.6 MB/s eta 0:00:00
+#9 11.86 Collecting alembic>=1.13 (from -r requirements.txt (line 7))
+#9 12.11   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/11/3c/8740f5b4e1bd57333e4f84265b9b6363da4f7cf70f5622dd1e2fde7a0bd5/alembic-1.20.1-py3-none-any.whl (270 kB)
+#9 12.46 Collecting openai>=1.40 (from -r requirements.txt (line 8))
+#9 12.72   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/83/23/089333ff950ee07c30762160f4eff5ac5d376934c2d6797abf6da9cd06a5/openai-3.41.0-py3-none-any.whl (2.4 MB)
+#9 13.27      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 2.4/2.4 MB 4.0 MB/s eta 0:00:00
+#9 13.44 Collecting httpx2>=2.13 (from -r requirements.txt (line 9))
+#9 13.63   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/7b/3d/2e4bc4fd1ef9770871669adb348d612a6e4786b303a23f9935b81c48dd60/httpx2-2.16.0-py3-none-any.whl (97 kB)
+#9 13.90 Collecting langgraph>=1.2 (from -r requirements.txt (line 10))
+#9 14.14   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/64/ee/c0548039e6523b97891b97e9fe7ce567385673cbbd6e817b735100484a42/langgraph-1.2.18-py3-none-any.whl (260 kB)
+#9 14.40 Collecting langgraph-checkpoint-postgres>=3.2 (from -r requirements.txt (line 13))
+#9 14.63   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/e7/af/07090322c0ac00429ff7f4789b0855e72cbd3c47026ce6b8575f39cd0f9a/langgraph_checkpoint_postgres-3.2.0-py3-none-any.whl (55 kB)
+#9 14.89 Collecting psycopg>=3.3 (from psycopg[binary]>=3.3->-r requirements.txt (line 14))
+#9 15.13   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/4e/de/748bd7609c71cae5d737f0ba9192f19329f70180ecda8fff3cac02c5abe3/psycopg-3.3.6-py3-none-any.whl (215 kB)
+#9 15.36 Collecting psycopg-pool>=3.3 (from -r requirements.txt (line 15))
+#9 15.58   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/5d/b4/452c6607a0f479465cd8a9b0d9956919fcb150050c1f83f9f11e6b8ee8dc/psycopg_pool-3.3.3-py3-none-any.whl (40 kB)
+#9 15.83 Collecting PyYAML>=6.0 (from -r requirements.txt (line 18))
+#9 16.06   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/8b/9d/b3589d3877982d4f2329302ef98a8026e7f4443c765c46cfecc8858c6b4b/pyyaml-6.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (807 kB)
+#9 16.09      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 807.9/807.9 kB 30.4 MB/s eta 0:00:00
+#9 16.36 Collecting pytest>=8.2 (from -r requirements.txt (line 20))
+#9 16.59   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl (411 kB)
+#9 16.87 Collecting pytest-asyncio>=0.23 (from -r requirements.txt (line 21))
+#9 17.10   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/46/d7/cd9e2708afdbf059658adaf08bdb0792ca52489871051d6ce7d498b51277/pytest_asyncio-1.4.1-py3-none-any.whl (17 kB)
+#9 17.34 Collecting httpx>=0.27 (from -r requirements.txt (line 22))
+#9 17.57   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/2a/39/e50c7c3a983047577ee07d2a9e53faf5a69493943ec3f6a384bdc792deb2/httpx-0.28.1-py3-none-any.whl (73 kB)
+#9 17.83 Collecting starlette>=0.46.0 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 18.05   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/88/2e/947cfe02def9371c07cd5bf5b6b61c829e9aecb9904db02a66cfafbc1eec/starlette-1.10.0-py3-none-any.whl (80 kB)
+#9 18.30 Collecting typing-extensions>=4.8.0 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 18.52   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl (45 kB)
+#9 18.74 Collecting typing-inspection>=0.4.2 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 18.97   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/67/81/4add07e5172b7ac40d8ed5ff580409a7801a4fe26d529bdd915401dabfbe/typing_inspection-0.4.4-py3-none-any.whl (14 kB)
+#9 19.20 Collecting annotated-doc>=0.0.2 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 19.45   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/3e/30/e900b21425a860e195f32e37657aa1f7c7f2b1bfb26f03ca209b90933c06/annotated_doc-0.0.5-py3-none-any.whl (5.3 kB)
+#9 19.71 Collecting opentelemetry-api>=1.44.0 (from fastapi>=0.115->-r requirements.txt (line 1))
+#9 19.95   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/1e/41/f7dcf80b81ee8e71c1a2b59f14208bc723edbd89ed027a73b175abf6348e/opentelemetry_api-1.45.1-py3-none-any.whl (60 kB)
+#9 20.22 Collecting click>=7.0 (from uvicorn>=0.30->uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 20.48   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/58/50/6c0d534c5f134586a8e1ba4e330569e32f057e33372ae556463212fb4cd3/click-8.5.0-py3-none-any.whl (125 kB)
+#9 20.74 Collecting h11>=0.8 (from uvicorn>=0.30->uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 20.99   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl (37 kB)
+#9 21.26 Collecting annotated-types>=0.6.0 (from pydantic>=2.7->-r requirements.txt (line 3))
+#9 21.52   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/99/91/8acff4f5e50511b911bbccb72b8628a49c68ce14148cd9f6431094859a90/annotated_types-0.8.0-py3-none-any.whl (13 kB)
+#9 22.98 Collecting pydantic-core==2.50.1 (from pydantic>=2.7->-r requirements.txt (line 3))
+#9 23.25   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/90/24/48cd98388e4ac2c08d0800af36d15413db15e20387f1038123a2c86cb2f6/pydantic_core-2.50.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (2.2 MB)
+#9 23.34      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 2.2/2.2 MB 26.2 MB/s eta 0:00:00
+#9 23.55 Collecting python-dotenv>=1.2.2 (from pydantic-settings>=2.3->-r requirements.txt (line 4))
+#9 23.68   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/60/d1/38f3a3405989a89ac18390803e70c6ad7c7760da4f9b83cbeca0c44a0c72/python_dotenv-1.2.4-py3-none-any.whl (23 kB)
+#9 23.86 Collecting Mako (from alembic>=1.13->-r requirements.txt (line 7))
+#9 24.05   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/6d/a0/053d6af3e8f871e0073b4a36732d9e65be77a72e5434c31b94f6af78a6bb/mako-1.4.3-py3-none-any.whl (80 kB)
+#9 24.33 Collecting anyio<5,>=4.10.0 (from openai>=1.40->-r requirements.txt (line 8))
+#9 24.61   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/12/b8/4bd346e22b28902df4d651910f5242c28d84e4a5c2435ca5c3f797ed7e2e/anyio-4.15.1-py3-none-any.whl (132 kB)
+#9 25.02 Collecting jiter<1,>=0.16.0 (from openai>=1.40->-r requirements.txt (line 8))
+#9 25.30   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/74/6a/b13407f609ddaf9a1f0cdf1336326dc5c8c7fc56943e8450a04a542f5edf/jiter-0.18.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (336 kB)
+#9 25.61 Collecting sniffio (from openai>=1.40->-r requirements.txt (line 8))
+#9 25.87   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/e9/44/75a9c9421471a6c4805dbf2356f7c181a29c1879239abab1ea2cc8f38b40/sniffio-1.3.1-py3-none-any.whl (10 kB)
+#9 26.15 Collecting httpcore2==2.16.0 (from httpx2>=2.13->-r requirements.txt (line 9))
+#9 26.41   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/af/c2/ce417c397afa5181f0e3c6ff01a4d01639414e1adef08730d97571297151/httpcore2-2.16.0-py3-none-any.whl (85 kB)
+#9 26.69 Collecting idna>=3.18 (from httpx2>=2.13->-r requirements.txt (line 9))
+#9 26.95   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/58/a2/bb081bab032533a855d44de1d56f8e8426114ff1ba5d1f07a438a0a654f8/idna-3.20-py3-none-any.whl (69 kB)
+#9 27.22 Collecting truststore>=0.10 (from httpx2>=2.13->-r requirements.txt (line 9))
+#9 27.48   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/51/e9/3a7820be2bb0fe53b6bc9c3be26d3d1158004e4c3ab953aa6840b955b1e9/truststore-0.10.5-py3-none-any.whl (19 kB)
+#9 27.83 Collecting langchain-core<2,>=1.4.7 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 28.14   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/f3/87/50fa7f000065502ce76ec6b701a13adec62c32171785d5bebb0345219a0f/langchain_core-1.7.1-py3-none-any.whl (575 kB)
+#9 28.17      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 575.5/575.5 kB 44.0 MB/s eta 0:00:00
+#9 28.49 Collecting langgraph-checkpoint<5.0.0,>=4.3.0 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 28.80   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/f3/40/4251d676b5c585d42175c901175d4bff56e22939625e18bcef781fc3e893/langgraph_checkpoint-4.3.1-py3-none-any.whl (58 kB)
+#9 29.11 Collecting langgraph-prebuilt<1.2.0,>=1.1.0 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 29.40   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/38/26/4da2c6ae8b9fe73c3c09cf32c058415c5041e773fd00219c5e0d76588c23/langgraph_prebuilt-1.1.1-py3-none-any.whl (42 kB)
+#9 29.70 Collecting langgraph-sdk<0.5.0,>=0.4.6 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 30.10   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/36/0c/c14a178c018fffdb818a7e098cb28d6ecead53a07e161a03c083003ff137/langgraph_sdk-0.4.10-py3-none-any.whl (167 kB)
+#9 30.71 Collecting xxhash>=3.5.0 (from langgraph>=1.2->-r requirements.txt (line 10))
+#9 31.00   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/b2/c6/3a85fc0b821ed2dfcf6fb7cfdf07e0b261ada40374583a50abb3480f2863/xxhash-4.0.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (261 kB)
+#9 31.66 Collecting orjson>=3.11.5 (from langgraph-checkpoint-postgres>=3.2->-r requirements.txt (line 13))
+#9 31.95   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/ea/8c/bb07c368abbf4021c4cd01c12edb526e00090f7f750ff1b88da6e6b6c7a6/orjson-3.13.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (130 kB)
+#9 32.26 Collecting iniconfig>=2 (from pytest>=8.2->-r requirements.txt (line 20))
+#9 32.54   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl (7.6 kB)
+#9 32.84 Collecting packaging>=24 (from pytest>=8.2->-r requirements.txt (line 20))
+#9 33.14   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/63/34/ba1c580383c9eada3711951fef0795c80b829a078d72188184bcab9dd527/packaging-26.3-py3-none-any.whl (129 kB)
+#9 33.45 Collecting pluggy<2,>=1.6 (from pytest>=8.2->-r requirements.txt (line 20))
+#9 33.78   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl (27 kB)
+#9 34.07 Collecting pygments>=2.15 (from pytest>=8.2->-r requirements.txt (line 20))
+#9 34.25   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl (1.3 MB)
+#9 34.29      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 1.3/1.3 MB 35.4 MB/s eta 0:00:00
+#9 34.47 Collecting certifi (from httpx>=0.27->-r requirements.txt (line 22))
+#9 34.69   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/32/d1/a3652fe2c19134d0d15922177821d863cbd7e842d53a21bbe7e8e3a1b5ac/certifi-2026.10.23-py3-none-any.whl (135 kB)
+#9 34.98 Collecting httpcore==1.* (from httpx>=0.27->-r requirements.txt (line 22))
+#9 35.41   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/7e/f5/f66802a942d491edb555dd61e3a9961140fd64c90bce1eafd741609d334d/httpcore-1.0.9-py3-none-any.whl (78 kB)
+#9 35.93 Collecting psycopg-binary==3.3.6 (from psycopg[binary]>=3.3->-r requirements.txt (line 14))
+#9 36.22   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/0a/42/948bb3d2617795093512613fd96ba380e922992c7908fbc073858147d196/psycopg_binary-3.3.6-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (5.2 MB)
+#9 36.64      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 5.2/5.2 MB 12.5 MB/s eta 0:00:00
+#9 37.16 Collecting greenlet>=1 (from sqlalchemy[asyncio]>=2.0->-r requirements.txt (line 5))
+#9 37.49   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/66/6a/1594f3869c57c149abdb380492529e04d4c0229b5e4d79572c5bd0aaa673/greenlet-3.5.6-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl (621 kB)
+#9 37.53      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 621.4/621.4 kB 23.0 MB/s eta 0:00:00
+#9 37.89 Collecting httptools>=0.8.0 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 38.21   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/85/3f/642113e9882f53158ecddf58003d25f18ded2c210ed23bf6eb663d4d51c3/httptools-0.9.0-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl (552 kB)
+#9 38.25      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 552.8/552.8 kB 27.3 MB/s eta 0:00:00
+#9 38.66 Collecting uvloop>=0.15.1 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 39.01   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/51/27/c1d2f9fa977f8f42ea294604166df10e0027e6dc6cd17f85ede386c9bf36/uvloop-0.23.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (4.5 MB)
+#9 39.38      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 4.5/4.5 MB 12.0 MB/s eta 0:00:00
+#9 39.83 Collecting watchfiles>=0.20 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 40.18   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/8a/cf/e3ad894ed5909a7c44b0707e89bc25d19a3d78b3a7aec846119443b6ae56/watchfiles-1.3.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (458 kB)
+#9 40.70 Collecting websockets>=13.0 (from uvicorn[standard]>=0.30->-r requirements.txt (line 2))
+#9 41.05   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/3d/9c/91889c8c62fb7d16cd58e3074473a259303d6229bf0ce496aec87e66f3dc/websockets-17.3-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl (225 kB)
+#9 41.44 Collecting jsonpatch>=1.33.0 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 41.80   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/c7/67/3589e1fae8c43bcb2b3ca28afca742ed7cded199dd9d95bc74f67b1e1991/jsonpatch-1.38-py3-none-any.whl (17 kB)
+#9 42.15 Collecting langchain-protocol>=0.0.20 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 42.50   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/02/4b/f1c99a0b27c5ff8b4b131c0d6e62012c17cc424089efe213767db927afd2/langchain_protocol-0.0.20-py3-none-any.whl (7.3 kB)
+#9 42.97 Collecting langsmith<1.0.0,>=0.14.9 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 43.30   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/b1/ec/6b10f9a34cd95e7b81ab513195dd0a5c109e1bafe46e5b692f9f30c3fa81/langsmith-0.14.14-py3-none-any.whl (911 kB)
+#9 43.34      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 911.8/911.8 kB 31.3 MB/s eta 0:00:00
+#9 43.70 Collecting tenacity!=8.4.0,>=8.1.0 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 44.03   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/d6/26/1ff2b0721ac66a3ec5b1402b333110b352ab0a8724052ac279a7b82d40c4/tenacity-9.2.1-py3-none-any.whl (32 kB)
+#9 44.53 Collecting uuid-utils>=0.12.0 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 44.79   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/00/23/2b68f9ffa7da1b344140b4f013fc56270e1fe43310da815104e6db886e58/uuid_utils-1.2.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (331 kB)
+#9 45.02 Collecting ormsgpack>=1.12.0 (from langgraph-checkpoint<5.0.0,>=4.3.0->langgraph>=1.2->-r requirements.txt (line 10))
+#9 45.16   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/49/f1/1bc3710e6f1b8d4da288d949aa8c04d12d5265c23004799f0b102778ee2c/ormsgpack-1.13.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (254 kB)
+#9 45.57 Collecting MarkupSafe>=2.0 (from Mako->alembic>=1.13->-r requirements.txt (line 7))
+#9 45.85   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/4f/a7/aeedb5140afa41fc74c225e9184ab96723a6e873b6ee1c9fede7283456d8/markupsafe-3.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (22 kB)
+#9 46.15 Collecting jsonpointer>=3.2 (from jsonpatch>=1.33.0->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 46.43   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/6e/34/cee746fb30473bfaa92f19267fcc102a1118eaec83e7e2b5652a91ead01c/jsonpointer-3.6-py3-none-any.whl (9.3 kB)
+#9 46.73 Collecting distro<2,>=1.7.0 (from langsmith<1.0.0,>=0.14.9->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 47.00   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/12/b3/231ffd4ab1fc9d679809f356cebee130ac7daa00d6d6f3206dd4fd137e9e/distro-1.9.0-py3-none-any.whl (20 kB)
+#9 47.34 Collecting requests-toolbelt>=1.0.0 (from langsmith<1.0.0,>=0.14.9->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 47.61   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/3f/51/d4db610ef29373b879047326cbf6fa98b6c1969d6f6dc423279de2b1be2c/requests_toolbelt-1.0.0-py2.py3-none-any.whl (54 kB)
+#9 47.90 Collecting requests>=2.0.0 (from langsmith<1.0.0,>=0.14.9->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 48.17   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl (73 kB)
+#9 48.18 Collecting uuid-utils>=0.12.0 (from langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 48.44   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/be/45/8238eac588b668e5c500cb187fd74a9f6d984c09f3f3f2fa4161d3c07eb7/uuid_utils-0.19.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (330 kB)
+#9 48.81 Collecting zstandard>=0.23.0 (from langsmith<1.0.0,>=0.14.9->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 49.08   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/53/60/7be26e610767316c028a2cbedb9a3beabdbe33e2182c373f71a1c0b88f36/zstandard-0.25.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (5.5 MB)
+#9 49.49      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 5.5/5.5 MB 13.4 MB/s eta 0:00:00
+#9 49.99 Collecting charset_normalizer<4,>=2 (from requests>=2.0.0->langsmith<1.0.0,>=0.14.9->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 50.29   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/7f/c5/38806a25ab5e65fc178f39affeda20858efafede2fce1ffc2556cfc9fe73/charset_normalizer-3.5.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (257 kB)
+#9 50.65 Collecting urllib3<3,>=1.26 (from requests>=2.0.0->langsmith<1.0.0,>=0.14.9->langchain-core<2,>=1.4.7->langgraph>=1.2->-r requirements.txt (line 10))
+#9 50.97   Downloading https://pypi.tuna.tsinghua.edu.cn/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl (135 kB)
+#9 51.12 Installing collected packages: zstandard, xxhash, websockets, uvloop, uuid-utils, urllib3, typing-extensions, truststore, tenacity, sniffio, PyYAML, python-dotenv, pygments, psycopg-binary, pluggy, packaging, ormsgpack, orjson, MarkupSafe, jsonpointer, jiter, iniconfig, idna, httptools, h11, greenlet, distro, click, charset_normalizer, certifi, asyncpg, annotated-types, annotated-doc, uvicorn, typing-inspection, sqlalchemy, requests, pytest, pydantic-core, psycopg-pool, psycopg, opentelemetry-api, Mako, langchain-protocol, jsonpatch, httpcore2, httpcore, anyio, watchfiles, starlette, requests-toolbelt, pytest-asyncio, pydantic, httpx2, httpx, alembic, pydantic-settings, openai, langsmith, fastapi, langchain-core, langgraph-sdk, langgraph-checkpoint, langgraph-prebuilt, langgraph-checkpoint-postgres, langgraph
+#9 59.82 Successfully installed Mako-1.4.3 MarkupSafe-3.0.4 PyYAML-6.0.3 alembic-1.20.1 annotated-doc-0.0.5 annotated-types-0.8.0 anyio-4.15.1 asyncpg-0.32.0 certifi-2026.10.23 charset_normalizer-3.5.2 click-8.5.0 distro-1.9.0 fastapi-0.162.0 greenlet-3.5.6 h11-0.16.0 httpcore-1.0.9 httpcore2-2.16.0 httptools-0.9.0 httpx-0.28.1 httpx2-2.16.0 idna-3.20 iniconfig-2.3.1 jiter-0.18.0 jsonpatch-1.38 jsonpointer-3.6 langchain-core-1.7.1 langchain-protocol-0.0.20 langgraph-1.2.18 langgraph-checkpoint-4.3.1 langgraph-checkpoint-postgres-3.2.0 langgraph-prebuilt-1.1.1 langgraph-sdk-0.4.10 langsmith-0.14.14 openai-3.41.0 opentelemetry-api-1.45.1 orjson-3.13.0 ormsgpack-1.13.0 packaging-26.3 pluggy-1.7.0 psycopg-3.3.6 psycopg-binary-3.3.6 psycopg-pool-3.3.3 pydantic-2.14.1 pydantic-core-2.50.1 pydantic-settings-2.16.2 pygments-2.21.0 pytest-9.2.0 pytest-asyncio-1.4.1 python-dotenv-1.2.4 requests-2.34.2 requests-toolbelt-1.0.0 sniffio-1.3.1 sqlalchemy-2.1.6 starlette-1.10.0 tenacity-9.2.1 truststore-0.10.5 typing-extensions-4.16.0 typing-inspection-0.4.4 urllib3-2.8.0 uuid-utils-0.19.0 uvicorn-0.54.0 uvloop-0.23.0 watchfiles-1.3.0 websockets-17.3 xxhash-4.0.2 zstandard-0.25.0
+#9 59.82 WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.
+#9 DONE 60.4s
+
+#10 [5/6] COPY . .
+#10 DONE 0.2s
+
+#11 [6/6] RUN chmod +x entrypoint.sh && sed -i 's/\r$//' entrypoint.sh
+#11 DONE 0.2s
+
+#12 exporting to image
+#12 exporting layers
+#12 exporting layers 6.0s done
+#12 exporting manifest sha256:4c39fc83456d0b5568ce1a2e111a7a585258add52a6c4a88584a8ce69e14b055 0.0s done
+#12 exporting config sha256:e79a0a4b19e931e8b264c68c4c76cc3c1340b239d1642824f9c2551019c1cd7f 0.0s done
+#12 exporting attestation manifest sha256:c8213c46caf3cfb37bc1d55c907092ffa05662377a0d21a24a2ea6bacef04a4d 0.0s done
+#12 exporting manifest list sha256:e25ee3d3c5e9cb9928def492f2ed5e049ae35b712c97a41929f1a8ab8b552bdd 0.0s done
+#12 naming to docker.io/library/ai-agent-app:latest done
+#12 unpacking to docker.io/library/ai-agent-app:latest
+#12 unpacking to docker.io/library/ai-agent-app:latest 3.2s done
+#12 DONE 9.4s
+
+#13 resolving provenance for metadata file
+#13 DONE 0.0s
+ Image ai-agent-app Built 
+ Container smartops-postgres Running 
+ Container smartops-app Creating 
+ Container smartops-app Created 
+ Container smartops-postgres Waiting 
+ Container smartops-postgres Healthy 
+ Container smartops-app Starting 
+ Container smartops-app Started 
+{"status":"ok","app_name":"SmartOps-Agent","version":"0.1.0"}{"detail":"There was an error parsing the body"}
+HTTP_STATUS=400
+{"thread_id":"7a33b56011cf48568facae595163409c","answer":"\n3号机当前状态为故障，最新温度109.68，最新压力2.47，近期告警次数6，活跃工单1个。","answer_status":"ok","errors":[],"pending_confirmation":null}
+HTTP_STATUS=200
+ Container smartops-app Stopping 
+ Container smartops-app Stopped 
+ Container smartops-app Removing 
+ Container smartops-app Removed 
+ Container smartops-postgres Stopping 
+ Container smartops-postgres Stopped 
+ Container smartops-postgres Removing 
+ Container smartops-postgres Removed 
+ Network ai-agent_default Removing 
+ Network ai-agent_default Removed 
+NAME      IMAGE     COMMAND   SERVICE   CREATED   STATUS    PORTS

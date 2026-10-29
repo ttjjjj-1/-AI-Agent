@@ -208,3 +208,12 @@ def test_server_source_prints_only_to_stderr():
             if not files or not isinstance(files[0].value, ast.Attribute):
                 offenders.append(node.lineno)
     assert offenders == [], f"stdout 打印会破坏协议流：行 {offenders}"
+
+
+def test_exposed_tools_all_exist_in_registry():
+    """白名单与注册表不许漂移：写错名字会在启动前就暴露，而不是等客户端 tools/call。"""
+    from app.tools.registry import resolve
+
+    missing = [name for name in mcp_server.EXPOSED_TOOLS if resolve(name) is None]
+    assert missing == []
+    assert len(mcp_server.EXPOSED_TOOLS) == 2

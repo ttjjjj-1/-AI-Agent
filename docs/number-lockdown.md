@@ -5,10 +5,13 @@
 
 | 数字 | 值 | 验证命令 | 最后验证 |
 |---|---|---|---|
-| 全量测试 | 561 passed | `PYTHONPATH=. python -m pytest -q` | Day 23（2026-10-28） |
+| 全量测试 | 562 passed | `PYTHONPATH=. python -m pytest -q` | Day 24（2026-10-28） |
 | Query Rewrite 离线对比 | 「比正常范围高多少」raw 未命中 → rewritten 命中压缩机手册 §2（第 5 位） | `cat evals/results/day22-rewrite-offline-20261027.txt` | Day 22（2026-10-27） |
 | MCP 暴露工具数 | 2（`get_device_health_summary` / `query_work_order`） | `PYTHONPATH=. python -m pytest tests/test_mcp_server.py -k tools_list -q` | Day 23（2026-10-28） |
-| MCP 测试数 | 10 passed | `PYTHONPATH=. python -m pytest tests/test_mcp_server.py -q` | Day 23（2026-10-28） |
+| MCP 测试数 | 11 passed | `PYTHONPATH=. python -m pytest tests/test_mcp_server.py -q` | Day 24（2026-10-28） |
+| Docker 镜像大小 | 455MB（压缩 98MB） | `docker images ai-agent-app --format "{{.Size}}"` | Day 24（2026-10-28） |
+| 容器 /health 就绪 | up 后 3 秒 200 | `docker compose up -d` 后轮询 `curl /health` | Day 24（2026-10-28） |
+| 容器内 chat | 1 次真机，200，answer 含 109.68 | `evals/results/day24-docker-20261028.log` | Day 24（2026-10-28） |
 
 ## 待补全（Day 21，占位）
 

@@ -76,3 +76,18 @@
   本轮方案 B 的硬约束是零新依赖——SDK 会带进 `httpx-sse` / `sse-starlette` / `python-multipart` 三个未安装的传递依赖。而且我们只暴露两个只读工具，SDK 的传输抽象用不上；手写 ~150 行反而能讲清"行分隔、stdout 纯净、两层错误"这些协议细节。若将来要接 Streamable HTTP 或资源/提示词等完整能力，再换 SDK 是替换适配器内部实现，不影响注册表。
 - **追问 B：「MCP 暴露了工具，是不是等于绕过了 Agent 的风险闸门？」**
   是——所以白名单只放了两个只读工具，`risk=low`、无副作用；`simulated_device_control` 这类高风险工具不会出现在 `EXPOSED_TOOLS`。真要暴露写操作，必须在 MCP 层之外单独设计审批位（HITL 的 `interrupt()` 依赖 checkpointer，stdio 单会话适配不了），那是另一天的题，当前明确不做。
+
+## 9. Docker 化踩的坑
+
+- **问题**：本地 `python scripts/run_server.py` 跑得好好的，容器里怎么起？一键 `docker compose up` 需要哪些东西齐备？
+- **发现**：三个真会咬人的点——① 容器里 `localhost` 指 app 自己，连库必须用服务名 `postgres`（`POSTGRES_HOST` 显式覆盖）；② Windows 上写的 `entrypoint.sh` 若带 CRLF，`sh` 会报 `\r: not found`（Dockerfile 里 `sed -i 's/\r$//'` 兜底）；③ 迁移时机——全新卷不跑 `alembic upgrade head` 时应用能启动、但一查表就报 `relation does not exist`，所以入口脚本里先迁移再 `exec uvicorn`。
+- **修法**：单阶段 `python:3.12-slim` 镜像（依赖全是纯 wheel，多阶段无收益）；`.dockerignore` 排除 `.env`（密钥不进镜像层，实测镜像内 `no-env-in-image`）；`entrypoint.sh` 用 `set -e` + 迁移 + `exec`（fail-fast：`upgrade head` 幂等，“已跑过”不是失败，真失败该让容器退出）；compose `depends_on` 等 `pg_isready` healthy；Windows 本地保留 `run_server.py`，容器内直接 uvicorn——两个入口因平台差异刻意不同。
+- **证据**：镜像 455MB；`compose up -d` 后 3 秒 `/health=200`；容器内 chat 真机 1 次返回 `device 3 fault/109.68`；`compose down` 后 `ps` 清空；全量 562 passed。构建网络：直连 PyPI 942s 超时 → 清华源一次成功（build arg 切源）。
+- **边界**：不做多阶段、不加 Redis/Milvus、不改 app 代码；镜像里带测试依赖（接受）。
+
+### 追问预案
+
+- **追问 A：「为什么迁移放 entrypoint 而不是 compose 里单起一个 migrate 服务？」**
+  entrypoint 更小：单容器单入口，`up -d` 一次到位；代价是 app 重启会多跑一次幂等的 `upgrade head`（毫秒级）。独立 migrate 服务更适合多副本/需要“迁移一次、应用多实例”的场景——那时才值得拆，现在只有一个 app 实例。
+- **追问 B：「构建网络不通时怎么办？镜像构建依赖外网。」**
+  Dockerfile 用 `ARG PIP_INDEX_URL` 把源做成构建参数（默认官方 PyPI），失败时 `--build-arg` 切清华源一次；基础镜像拉取（Docker Hub）与 pip 拉包是两条独立的网络路径，本次前者重试成功、后者切源成功。两条都不通就停，不在构建脚本里偷偷重试多次——构建失败必须显式暴露。

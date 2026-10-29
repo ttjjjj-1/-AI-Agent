@@ -1,0 +1,25 @@
+# Day 24：构建上下文排除清单。
+# 安全项：.env 绝不许进镜像层（本地密钥），因此这里不是可选项。
+.env
+.git
+.gitignore
+
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 测试与评测不进运行时镜像（evals 会拉 LLM，不该在容器里被误跑）
+tests/
+evals/
+*.log
+
+# data/knowledge 必须保留：检索语料随镜像走；data/ 其余内容由 .gitignore 管
