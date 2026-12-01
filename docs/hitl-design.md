@@ -872,7 +872,7 @@ snapshot.history 长度 1`；analysis prompt 含 `simulated`、`dispatched_to_de
 | 1 | `hitl=None` 自动模式要有测试：有 checkpointer 时 `execute_approved` 在，没有时不在 | 两个独立守卫：`test_auto_mode_with_checkpointer_has_execute_approved` + `test_auto_mode_without_checkpointer_has_no_execute_approved` |
 | 2 | executor 与 execute_approved 共用校验逻辑 | 抽出模块级 `_execute_tool_call`；AST 测试只钉两个调用点，行为测试 `test_executor_and_approved_executor_emit_same_entry_shape` 比较两条路径的六键形状与值类型 |
 | 3 | `approval_id` 的 `args_raw` 必须来自持久化 blocked 条目 | `_build_pending_payload` 只读 blocked 条目；`test_hitl_payload_approval_id_comes_from_persisted_blocked_args` 另证"换一组 args 算出的 id 会被拒" |
-| 4 | G-7 写进 README 已知缺口 | README Day 13 节；"评测集加高风险 case 前必须先解决自动批准桩" |
+| 4 | G-7 写进已知缺口 | `docs/development-log.md` Day 13 节（完整缺口表在该文「已知缺口汇总」）；"评测集加高风险 case 前必须先解决自动批准桩" |
 
 ### 12.3 仍未闭合
 
